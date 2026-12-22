@@ -14,7 +14,8 @@
   },
   "scripts": {
     "test": "node index.test.js",
-    "example": "node example.mjs"
+    "example": "node example.mjs",
+    "bench": "node bench.mjs"
   },
   "description": "Trace which derived artifacts require review when versioned inputs change.",
   "license": "MIT",
@@ -23,6 +24,7 @@
   "files": [
     "index.js",
     "index.d.ts",
+    "src",
     "docs",
     "example.mjs"
   ]
