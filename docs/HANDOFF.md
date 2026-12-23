@@ -139,8 +139,8 @@ While the preview was built, the browser check also caught a lost click (leaving
 
 - **The largest generation.** An edge or a tombstone may claim `Number.MAX_SAFE_INTEGER - 1`. A node that comes back then gets the largest safe integer, and the next call refuses that snapshot with `invalid node`. 0.2 did the same, and a test pins it. It needs a hand-written claim.
 
-- **CI has not run on this branch.** The workflow passed on `ubuntu-latest` with Node `22.12.0`, `22` and `24` at `3ec04fd` (`main`) and at `5f0d468` (EG-14b, EG-14) on 2026-12-23. EG-15 and EG-16 have local runs only.
-- **No person with assistive technology has used the explorer.** The browser check reads names, roles, focus and live regions in Chromium and WebKit. It cannot tell how a screen reader says them. Native Safari, Firefox, a phone and forced colors were not tested.
+- **Linux.** The workflow passed on `ubuntu-latest` with Node `22.12.0`, `22` and `24` at `3ec04fd` (`main`), at `5f0d468` (EG-14b, EG-14) and at `78d06f9` (EG-15, EG-16). The first Linux run of EG-16 found what macOS did not show: in WebKit a long option widened the page, and text typed less than half a second before the tab was closed was lost without a question, in every browser. Both are fixed and kept as checks.
+- **No person with assistive technology has used the explorer.** The browser check reads names, roles, focus and live regions in Chromium, Firefox and WebKit. It cannot tell how a screen reader says them. Native Safari, Firefox on macOS and Windows, a phone and forced colors were not tested.
 - **An edited copy can look convincing.** It is marked in the heading, a banner, every panel, the page title and the export. A screenshot of one panel still carries only its small tag.
 - **Large copies are slow to edit.** Each edit evaluates the whole copy on the main thread: one to a few seconds at 20,000 nodes.
 - **Evidence is the host's word.** The library checks that a statement does not contradict the node or the manifest. It cannot check that a dependency list marked `'observed'` is really the full one, or that a removal was really confirmed. A wrong statement gives a wrong certificate.

@@ -42,9 +42,10 @@ Install the tarball in an empty ESM project, run the package-name smoke test, an
 | 0.2.0: Linux x64, Node `v22.12.0` (official binary, checksum verified) | `npm test` (138/138), `node example.mjs` |
 | 0.2.0: GitHub Actions, `ubuntu-latest`, Node `22.12.0`, `22`, `24` | push workflow passed at `3ec04fd` on 2026-12-23 |
 | 0.3.0: macOS arm64, Node `v22.12.0`, `v22.23.5`, `v24.22.3` | every step of `ci.yml` on a clean clone: `npm ci`, `npm test` (223/223), `node example.mjs`, and the packed consumer (core, `open-evidence-graph/ledger-file` and the packed explorer) with strict TypeScript |
-| 0.3.0: GitHub Actions, `ubuntu-latest`, Node `22.12.0`, `22`, `24` | EG-14b and EG-14: passed at `5f0d468` on 2026-12-23. EG-15 and EG-16: not run, that branch is not pushed |
+| 0.3.0: GitHub Actions, `ubuntu-latest`, Node `22.12.0`, `22`, `24` | EG-14b and EG-14: passed at `5f0d468` on 2026-12-23. EG-15 and EG-16: passed at `78d06f9` on 2026-12-24 |
+| Explorer, EG-16: Linux | GitHub Actions, ubuntu-24.04, at `78d06f9`: Chromium 138.0.7204.15, Firefox 139.0 and WebKit 18.5 each pass 20 of 20 checks, 33 axe states, 0 violations |
 | Explorer, EG-16: Playwright 1.53.0 on macOS arm64 | `scripts/browser-check.mjs`: Chromium 138.0.7204.15 and WebKit 18.5, 20 of 20 checks each, 33 axe states each, no violation (axe-core 4.10.3-canary.344c65b). axe could not judge the contrast of text that is drawn in the graph, because its background is an SVG shape. The same script on the explorer before EG-16 fails; see below |
-| Explorer, EG-16: not run | Firefox (it does not start on that Mac; the Linux job in `browsers.yml` has not run yet), native Safari, any screen reader, voice control, a phone or other touch device, forced colors, Windows |
+| Explorer, EG-16: not run | Firefox on macOS (it does not start on that Mac) and on Windows, native Safari, any screen reader, voice control, a phone or other touch device, forced colors, Windows |
 | Explorer before EG-16 | 0.2.0: headless Chrome screenshots only. 0.3.0: a pasted EG-14 snapshot, a pasted 0.2 ledger and the restore scenario in headless Playwright Chromium and WebKit, by text checks and screenshots. Playwright Firefox did not start on that machine. No screen reader and no native Safari run |
 
 ## Acceptance cases

@@ -148,7 +148,7 @@ Acceptance tests —
 - Fixed error messages never leak caller paths, commit IDs, scopes, node IDs, versions, or option keys. Unsupported environments (network file systems, disks that lie about `fsync`) are documented explicitly.
 
 ### EG-16 | Explorer review pass and editable preview
-*(Status: implemented; verified in Playwright Chromium and WebKit on macOS; Firefox has a job in `browsers.yml` that has not run yet; no native Safari and no real assistive technology)*
+*(Status: implemented; verified in Playwright Chromium and WebKit on macOS and Linux and in Firefox on Linux; no native Safari and no real assistive technology)*
 
 Review the explorer for keyboard use, focus, names, announcements, visible uncertainty and recovery. Show what EG-14 and EG-14b added. Add a safe local editable preview of a snapshot.
 
