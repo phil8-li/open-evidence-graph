@@ -79,3 +79,5 @@ holds the loading state until "Continue loading" is pressed.
   the witness search starts from the tombstones of that revision instead.
 - A pasted standard snapshot has no approved versions, so every node with
   inputs is shown as unknown.
+- A pasted ledger that 0.2 recorded is migrated on load. The explorer cannot
+  declare dependencies, so a node with unresolved lineage stays unknown there.

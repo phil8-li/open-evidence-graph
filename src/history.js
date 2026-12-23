@@ -9,13 +9,21 @@
 // Reconstruction replays events on a private working snapshot, in place, from
 // the nearest cached checkpoint. The cache is bounded and is not part of the
 // ledger: every result is identical with or without it.
+//
+// EG-14b: a ledger that 0.2 recorded (`history@1`) dropped the dependencies of a
+// deleted node and gave none back. `migrateHistoryLedger` appends one
+// `migration` event. A view that does not know about it replays the old events
+// by the old rule, so what 0.2 answered never changes. A view that does treats
+// every node that came back in them as having unresolved lineage.
 // Trust boundary: never include caller identifiers or input values in Error messages.
 
 import { evaluateAlternatives } from './alternatives.js'
 import { impact } from './impact.js'
 import {
+  LINEAGE_RULES,
   applyChangesInPlace,
   declareInPlace,
+  markReturnedWithoutDeps,
   readSnapshot,
   reverifyInPlace,
   rewireInPlace,
@@ -25,7 +33,8 @@ import {
 import { isBudgetInteger, isNonEmptyCode, isRecord } from './validation.js'
 import { validateSnapshot } from './versioned.js'
 
-const FORMAT = 'open-evidence-graph/history@1'
+const FORMAT = 'open-evidence-graph/history@2'
+const FORMAT_V1 = 'open-evidence-graph/history@1'
 const DEFAULT_CHECKPOINT_INTERVAL = 64
 // Hard bound on cached checkpoints per ledger lineage. Oldest are evicted first.
 const MAX_CACHED_CHECKPOINTS = 16
@@ -156,17 +165,21 @@ function normalizeEvent(input, allowCorrection) {
   return event
 }
 
-function applyEvent(ws, event) {
+function applyEvent(ws, event, rules = LINEAGE_RULES.current) {
   switch (event.type) {
     case 'change':
-      applyChangesInPlace(ws, event.changes)
+      applyChangesInPlace(ws, event.changes, rules)
       return
     case 'reverify':
       reverifyInPlace(ws, event.inputs === undefined ? { id: event.id } : { id: event.id, inputs: event.inputs })
       return
-    case 'declare':
-      declareInPlace(ws, event.nodes)
+    case 'declare': {
+      const added = declareInPlace(ws, event.nodes)
+      if (rules === LINEAGE_RULES.distrustV1) {
+        markReturnedWithoutDeps(ws, added.map((id) => ws.byId.get(id)))
+      }
       return
+    }
     case 'rewire':
       rewireInPlace(ws, event.id, event.inputs, event.groups)
       return
@@ -174,7 +187,8 @@ function applyEvent(ws, event) {
       setCoverageInPlace(ws, event.complete)
       return
     default:
-      // A correction changes how earlier revisions are read, not the state.
+      // A correction or a migration changes how earlier revisions are read, not
+      // the state.
       return
   }
 }
@@ -183,6 +197,9 @@ function applyEvent(ws, event) {
 function readLedger(ledger) {
   if (!isRecord(ledger)) throw new Error('invalid ledger')
   const { format, checkpointInterval, shape, baseline, events } = ledger
+  // Known, but recorded by a rule that lost dependencies. Refused until the
+  // caller migrates it, so nobody reads its answers as if 0.3 had given them.
+  if (format === FORMAT_V1) throw new Error('ledger needs migration')
   if (
     format !== FORMAT ||
     !isBudgetInteger(checkpointInterval) ||
@@ -195,7 +212,7 @@ function readLedger(ledger) {
   }
   let cache = caches.get(ledger)
   if (cache === undefined) {
-    cache = { checkpoints: new Map(), corrections: [], scanned: 0 }
+    cache = { checkpoints: new Map(), corrections: [], scanned: 0, migratedAt: null }
     // Only a deeply frozen ledger is guaranteed to keep matching its cache. A
     // deserialized or hand-built ledger is re-read on every call.
     if (Object.isFrozen(ledger) && Object.isFrozen(events)) caches.set(ledger, cache)
@@ -209,8 +226,13 @@ function readLedger(ledger) {
         throw new Error('invalid ledger')
       }
       const target = events[e.corrects - 1]
-      if (!isRecord(target) || target.type === 'correction') throw new Error('invalid ledger')
+      if (!isRecord(target) || target.type === 'correction' || target.type === 'migration') {
+        throw new Error('invalid ledger')
+      }
       cache.corrections.push({ revision: e.revision, corrects: e.corrects, replacement: e.replacement })
+    } else if (e.type === 'migration') {
+      if (e.from !== FORMAT_V1 || cache.migratedAt !== null) throw new Error('invalid ledger')
+      cache.migratedAt = e.revision
     }
   }
   cache.scanned = events.length
@@ -218,7 +240,9 @@ function readLedger(ledger) {
 }
 
 // The view (revision, knownAt) sees corrections recorded at or before `knownAt`.
-// `epoch` counts them; views with the same epoch read the same timeline.
+// `epoch` counts them, and a migration known by then; views with the same epoch
+// read the same timeline. `legacyThrough` is the last revision that 0.2
+// recorded, and `legacyRules` says how this view reads those revisions.
 function viewOf(L, knownAt) {
   const overlay = new Map()
   const applied = []
@@ -234,7 +258,16 @@ function viewOf(L, knownAt) {
     applied.push({ revision: c.revision, corrects: c.corrects, voided: c.replacement === null })
   }
   applied.sort((a, b) => a.corrects - b.corrects)
-  return { overlay, epoch, firstCorrected, applied }
+  const { migratedAt } = L.cache
+  const legacyThrough = migratedAt === null ? -1 : migratedAt - 1
+  const migrated = migratedAt !== null && migratedAt <= knownAt
+  if (migrated) {
+    // The baseline itself reads differently once the migration is known.
+    epoch++
+    firstCorrected = 0
+  }
+  const legacyRules = migrated ? LINEAGE_RULES.distrustV1 : LINEAGE_RULES.recordedV1
+  return { overlay, epoch, firstCorrected, applied, legacyThrough, legacyRules }
 }
 
 function effectiveEvent(L, view, revision) {
@@ -282,7 +315,7 @@ function replay(L, view, ws, start, revision, useCache) {
     const event = effectiveEvent(L, view, r)
     if (event !== null) {
       try {
-        applyEvent(ws, event)
+        applyEvent(ws, event, r <= view.legacyThrough ? view.legacyRules : LINEAGE_RULES.current)
       } catch {
         // Every stored event was validated when it was appended, so a failure
         // here means the ledger was altered after the fact.
@@ -296,7 +329,11 @@ function replay(L, view, ws, start, revision, useCache) {
 
 function stateAt(L, view, revision, useCache) {
   const from = useCache ? nearestCheckpoint(L, view, revision) : { revision: 0, snapshot: L.baseline }
-  return replay(L, view, openSnapshot(L, from.snapshot), from.revision, revision, useCache)
+  const ws = openSnapshot(L, from.snapshot)
+  if (from.revision === 0 && view.legacyThrough >= 0 && view.legacyRules === LINEAGE_RULES.distrustV1) {
+    markReturnedWithoutDeps(ws)
+  }
+  return replay(L, view, ws, from.revision, revision, useCache)
 }
 
 function inDeclaredOrder(snapshot, set) {
@@ -306,7 +343,15 @@ function inDeclaredOrder(snapshot, set) {
 }
 
 // One normalized impact summary for any snapshot shape.
+// EG-14b: `unresolvedLineage` is present only when a node has one.
 function summarize(shape, snapshot) {
+  const summary = summarizeShape(shape, snapshot)
+  const unresolved = snapshot.nodes.filter((n) => n.lineage === 'unresolved').map((n) => n.id)
+  if (unresolved.length > 0) summary.unresolvedLineage = unresolved
+  return summary
+}
+
+function summarizeShape(shape, snapshot) {
   const graph = { ...snapshot, lifecycle: true }
   const tombstones = snapshot.nodes.filter((n) => n.state === 'deleted').map((n) => n.id)
   if (shape === 'alternatives') {
@@ -402,7 +447,7 @@ function pointAt(L, revision, knownAt, useCache) {
   } catch {
     throw new Error('invalid ledger')
   }
-  return {
+  const point = {
     revision,
     knownAt,
     head: L.head,
@@ -410,6 +455,10 @@ function pointAt(L, revision, knownAt, useCache) {
     impact: summary,
     appliedCorrections: view.applied.filter((c) => c.corrects <= revision),
   }
+  // The answer 0.2 gave, by the rule 0.2 used. Say so: under it, a node that came
+  // back can be listed as fresh although its dependencies were lost.
+  if (knownAt <= view.legacyThrough) point.recordedUnder = FORMAT_V1
+  return point
 }
 
 const LEDGER_OPTION_KEYS = new Set(['checkpointInterval', 'shape'])
@@ -464,7 +513,8 @@ export function appendHistory(ledger, events) {
   for (const event of normalized) {
     const revision = stored.length + 1
     if (event.type === 'correction') {
-      if (event.corrects >= revision || stored[event.corrects - 1].type === 'correction') {
+      const target = event.corrects < revision ? stored[event.corrects - 1].type : 'correction'
+      if (target === 'correction' || target === 'migration') {
         throw new Error('invalid correction')
       }
       corrections.push({ revision, corrects: event.corrects, replacement: event.replacement })
@@ -474,7 +524,12 @@ export function appendHistory(ledger, events) {
         ...L,
         events: stored,
         head: stored.length,
-        cache: { checkpoints: new Map(), corrections, scanned: stored.length },
+        cache: {
+          checkpoints: new Map(),
+          corrections,
+          scanned: stored.length,
+          migratedAt: L.cache.migratedAt,
+        },
       }
       try {
         ws = stateAt(probe, viewOf(probe, revision), revision, false)
@@ -505,7 +560,38 @@ export function appendHistory(ledger, events) {
     checkpoints: new Map(L.cache.checkpoints),
     corrections,
     scanned: stored.length,
+    migratedAt: L.cache.migratedAt,
   })
+  return next
+}
+
+// EG-14b. Upgrade a ledger that 0.2 recorded. Nothing in it is edited: one
+// `migration` event is appended. Every view up to the old head still gives the
+// answer 0.2 gave, marked `recordedUnder`. From the migration on, and in any
+// later-known view of the old revisions, a node that came back has unresolved
+// lineage until it is rewired. A current ledger is returned as it is.
+export function migrateHistoryLedger(ledger) {
+  if (!isRecord(ledger)) throw new Error('invalid ledger')
+  if (ledger.format !== FORMAT_V1) {
+    readLedger(ledger)
+    return ledger
+  }
+  const copy = cloneJson(ledger, 'invalid ledger')
+  if (!Array.isArray(copy.events)) throw new Error('invalid ledger')
+  const head = copy.events.length
+  // 0.2 had no such event, so one here was put in by hand.
+  if (copy.events.some((e) => isRecord(e) && e.type === 'migration')) throw new Error('invalid ledger')
+  const next = deepFreeze({
+    format: FORMAT,
+    checkpointInterval: copy.checkpointInterval,
+    shape: copy.shape,
+    baseline: copy.baseline,
+    events: [...copy.events, { revision: head + 1, type: 'migration', from: FORMAT_V1 }],
+  })
+  const L = readLedger(next)
+  // Both readings must replay before the caller gets the ledger.
+  pointAt(L, head, head, false)
+  pointAt(L, head + 1, head + 1, false)
   return next
 }
 
@@ -564,7 +650,7 @@ function wasReverified(id, inputs, beforeNodes, afterNodes) {
 }
 
 function dependencyKey(node) {
-  return JSON.stringify(node.groups ?? node.inputs ?? [])
+  return JSON.stringify([node.groups ?? node.inputs ?? [], node.lineage ?? null])
 }
 
 export function compareHistoryPoints(ledger, from, to) {

@@ -70,10 +70,12 @@ jobs:
             explainImpact,
             impact,
             iterateCausalPaths,
+            migrateHistoryLedger,
             migrateToTombstoneSnapshot,
             reconstructAsOf,
             replayCorrections,
             reverifyInputs,
+            rewireInputs,
             validateSnapshot,
             verifyHistoryLedger,
           } from 'open-evidence-graph'
@@ -229,6 +231,34 @@ jobs:
           const verification = verifyHistoryLedger(replay.ledger)
           assert.equal(verification.ok, true)
 
+          // EG-14b: a derived node that comes back is never a source.
+          const stored = JSON.stringify(applyChanges(vgraph, [{ scope: 'demo', id: 'plot', kind: 'delete', from: '1' }]))
+          const again = applyChanges(JSON.parse(stored), [{ scope: 'demo', id: 'plot', kind: 'restore', to: '1' }])
+          assert.deepEqual(again.nodes[1].inputs, [{ id: 'data', consumedVersion: '1' }])
+          const edited = validateSnapshot(again, [{ scope: 'demo', id: 'data', from: '1', to: '2' }])
+          assert.deepEqual(edited.affected.map((a) => a.id).sort(), ['data', 'plot', 'report'])
+          const lost = applyChanges(JSON.parse(stored), [{ scope: 'demo', id: 'plot', kind: 'reappear', to: '1' }])
+          const l6 = validateSnapshot(lost)
+          assert.deepEqual(l6.unresolvedLineageNodes, ['plot'])
+          const resolved = rewireInputs(lost, { id: 'plot', inputs: [{ id: 'data', consumedVersion: '1' }] })
+          assert.equal('unresolvedLineageNodes' in validateSnapshot(resolved), false)
+          const old = {
+            format: 'open-evidence-graph/history@1',
+            checkpointInterval: 64,
+            shape: 'versioned',
+            baseline: vgraph,
+            events: [
+              { revision: 1, type: 'change', changes: [{ scope: 'demo', id: 'plot', kind: 'delete', from: '1' }] },
+              { revision: 2, type: 'change', changes: [{ scope: 'demo', id: 'plot', kind: 'restore', to: '1' }] },
+            ],
+          }
+          assert.throws(() => reconstructAsOf(old, 2), { message: 'ledger needs migration' })
+          const migratedLedger = migrateHistoryLedger(old)
+          const oldPoint = reconstructAsOf(migratedLedger, 2)
+          assert.equal(oldPoint.recordedUnder, 'open-evidence-graph/history@1')
+          assert.deepEqual(oldPoint.impact.affected, ['report'])
+          assert.deepEqual(reconstructAsOf(migratedLedger, 3).impact.unresolvedLineage, ['plot'])
+
           // Emit actual runtime JSON outputs as TypeScript object literals so tsc
           // performs non-tautological excess-property and missing-property checks.
           writeFileSync(
@@ -260,6 +290,11 @@ jobs:
               `export const lt4: LifecycleAlternativeEvaluationResult = ${JSON.stringify(l4)}`,
               `export const lt5: LifecycleExplainImpactResult = ${JSON.stringify(l5)}`,
               `export const lt6: LifecycleVersionedGraph = ${JSON.stringify(restored)}`,
+              `export const lt7: LifecycleVersionedGraph = ${stored}`,
+              `export const lt8: LifecycleVersionedGraph = ${JSON.stringify(lost)}`,
+              `export const lt9: LifecycleSnapshotValidationResult = ${JSON.stringify(l6)}`,
+              `export const ht0: HistoryLedger = ${JSON.stringify(migratedLedger)}`,
+              `export const ht0b: HistoryPoint = ${JSON.stringify(oldPoint)}`,
               `export const ht1: HistoryLedger = ${JSON.stringify(ledger)}`,
               `export const ht2: HistoryPoint = ${JSON.stringify(point)}`,
               `export const ht3: HistoryComparison = ${JSON.stringify(comparison)}`,
@@ -300,10 +335,12 @@ jobs:
             explainImpact,
             impact,
             iterateCausalPaths,
+            migrateHistoryLedger,
             migrateToTombstoneSnapshot,
             reconstructAsOf,
             replayCorrections,
             reverifyInputs,
+            rewireInputs,
             validateSnapshot,
             verifyHistoryLedger,
             type AlternativeEvaluationResult,
@@ -317,6 +354,7 @@ jobs:
             type GraphNode,
             type HistoryEventInput,
             type HistoryLedger,
+            type HistoryLedgerV1,
             type ImpactResult,
             type LifecycleAlternativeEvaluationResult,
             type LifecycleAlternativeGraph,
@@ -462,6 +500,19 @@ jobs:
           const restoredIds: string[] = compareHistoryPoints(ledger, 0, { revision: 1, knownAt: 1 }).nodes.restored
           const changed: boolean | undefined = replayCorrections(ledger, [{ corrects: 1, replacement: null }]).revisions[0]?.changed
           const ok: boolean = verifyHistoryLedger(ledger).ok
+          // EG-14b types
+          const remembered: Tombstone = { scope: 'demo', id: 'gone', state: 'deleted', deletedFromVersion: '1', formerInputs: [{ id: 'a', consumedVersion: '1' }], formerGroups: undefined }
+          // @ts-expect-error a tombstone has no lineage state: a missing record says it
+          const badTombstone: Tombstone = { scope: 'demo', id: 'gone', state: 'deleted', lineage: 'unresolved' }
+          const unresolvedGraph: LifecycleVersionedGraph = { scope: 'demo', complete: true, nodes: [remembered, { scope: 'demo', id: 'b', version: '1', lineage: 'unresolved', inputs: [] }] }
+          const unresolvedIds: string[] | undefined = validateSnapshot(unresolvedGraph).unresolvedLineageNodes
+          const rewired: LifecycleVersionedGraph = rewireInputs(unresolvedGraph, { id: 'b', inputs: [] })
+          const rewiredAlt: LifecycleAlternativeGraph = rewireInputs(lag, { id: 'b', groups: [] })
+          const v1: HistoryLedgerV1 = { format: 'open-evidence-graph/history@1', checkpointInterval: 64, shape: 'alternatives', baseline: lag, events: [] }
+          // @ts-expect-error a ledger that 0.2 recorded must be migrated first
+          const notMigrated: HistoryLedger = v1
+          const upgraded: HistoryLedger = migrateHistoryLedger(v1)
+          void [badTombstone, unresolvedIds, rewired, rewiredAlt, notMigrated, upgraded]
           void r1
           void r2
           void r3

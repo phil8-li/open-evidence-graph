@@ -16,21 +16,21 @@ A changed dataset feeds two plots and one shared report. Return each node once a
 ## Deliverables (EG-05 through EG-07)
 
 ### EG-05 | Versioned edges
-*(Status: implemented; verified locally on Node v26.8.2; Node 22/24 CI matrix configured, not yet executed)*
+*(Status: implemented; verified locally on Node v26.8.2; CI passed on Node 22.12.0, 22 and 24 (ubuntu-latest, `3ec04fd`, 2026-12-23))*
 
 Add a separate snapshot validator for consumed input versions. Explain stale edges before propagating proposed changes.
 
 Acceptance test — A report built against input A1 when the snapshot already contains A2 must be flagged even without a change list. Distinguish stale from unknown version.
 
 ### EG-06 | Independent alternatives
-*(Status: implemented; verified locally on Node v26.8.2; Node 22/24 CI matrix configured, not yet executed)*
+*(Status: implemented; verified locally on Node v26.8.2; CI passed on Node 22.12.0, 22 and 24 (ubuntu-latest, `3ec04fd`, 2026-12-23))*
 
 Specify all-of and any-of edge groups in a new API. Define behavior of unresolved cycles before implementing.
 
 Acceptance test — A second fresh alternative may preserve a derived item. Missing coverage must not count as a fresh alternative. Compare small acyclic graphs with a brute-force oracle.
 
 ### EG-07 | Bounded explanations
-*(Status: implemented; verified locally on Node v26.8.2; Node 22/24 CI matrix configured, not yet executed)*
+*(Status: implemented; verified locally on Node v26.8.2; CI passed on Node 22.12.0, 22 and 24 (ubuntu-latest, `3ec04fd`, 2026-12-23))*
 
 Offer an optional causal path iterator with root, depth and output budgets.
 
@@ -102,6 +102,22 @@ Acceptance tests —
 - Replay corrections as appended events. An earlier as-recorded answer never changes.
 - The checkpointed reconstruction of every revision equals a full from-scratch recomputation, bit for bit.
 
+### EG-14b | Dependencies of a restored node
+*(Status: implemented; see [testing](TESTING.md#what-was-run) for the environments)*
+
+A derived node that is deleted and comes back must never look like a source.
+
+Acceptance tests —
+
+- With `data -> plot -> report`, `plot` is deleted and restored at the same version, through JSON. It has its edge to `data` again, and an edit of `data` reaches `plot` and `report`. In all three shapes.
+- `data` changed, deleted, or deleted and restored while `plot` was absent: the edge that comes back is stale, deleted-input, or restored-input. Identical version strings with different generations do not match.
+- Several changes in one batch, a second deletion and restoration, a self-reference, a cycle through the restored node.
+- Without a usable record (0.2 snapshot, hand-written or migrated tombstone, another version, unknown deleted version) and after every `reappear`, the node has unresolved lineage. It is visible in the snapshot and in every result, is never fresh, and certifies no consumer.
+- "It was a source" and "nobody recorded it" are different, and neither is guessed from an id.
+- A restored `any-of` member that is the only surviving alternative does not carry its consumer until re-verified, and an edit of its own input reaches the consumer afterwards.
+- A ledger recorded by 0.2 keeps every answer byte for byte and is not trusted from the migration on.
+- Compare random walks of deletions, returns, updates, re-verifications and rewirings with an independent model that keeps its own full history.
+
 ## Requirement-to-test matrix
 
 EG-01..EG-07: 36 tests live in [`index.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/index.test.js) in the source repository (not packed in the consumer tarball):
@@ -112,11 +128,11 @@ EG-01..EG-07: 36 tests live in [`index.test.js`](https://github.com/phil8-li/ope
 | EG-02 | verified locally (Node v26.8.2) | `EG-02: diamond records one shortest witness; unrelated node untouched`; `EG-02: multiple roots retain null witnesses` |
 | EG-03 | verified locally (Node v26.8.2) | `EG-03: cycles terminate`; `EG-03: long chain is iterative (20,000 nodes)` |
 | EG-04 | verified locally (Node v26.8.2) | `EG-04: unknown coverage survives no-op`; `EG-04: frozen inputs are never mutated and prototype-key IDs are safe` |
-| EG-05 | verified locally (Node v26.8.2); CI Node 22/24 configured, not yet executed | `EG-05 acceptance: report built against A1 when snapshot has A2 is stale with empty change list`; `EG-05: explains stale edges before proposed changes and propagates downstream transitively`; `EG-05: distinguishes stale from unknownVersion across all missing-version reasons`; `EG-05: rejects invalid boundaries including missing version on complete:true and change on unknown version`; `EG-05: 20,000-node versioned chain is iterative without recursion`; `EG-05 oracle: matches independent reachability oracle on 60 random versioned graphs`; `Prototype-key node IDs and frozen inputs work across EG-05, EG-06, and EG-07`; `Regression EG-05: via chains terminate at null within affected for mutually stale, self-stale, and cyclic snapshots` |
-| EG-06 | verified locally (Node v26.8.2); CI Node 22/24 configured, not yet executed | `EG-06 acceptance: fresh alternative in any-of preserves derived item when coverage is complete`; `EG-06 acceptance: missing coverage (complete:false or unknown input version) MUST NOT count as fresh alternative`; `EG-06: unresolved cycles cannot self-justify freshness; grounded escapes resolve cycles`; `EG-06: rejects invalid groups (empty inputs, duplicates, conflicting versions, bad mode)`; `EG-06: 20,000-node alternatives chain is iterative without recursion`; `EG-06 oracle: matches independent brute-force recursive oracle on 100 small acyclic graphs`; `EG-06 oracle: matches independent finite derivation-tree proof-search oracle on 80 cyclic graphs`; `Regression EG-06: via chains terminate at null within affected for pure cycles, self-loops, and random cyclic graphs` |
-| EG-07 | verified locally (Node v26.8.2); CI Node 22/24 configured, not yet executed | `EG-07 acceptance: diamond yields two distinct simple causal witnesses when requested`; `EG-07 acceptance: stops deterministically on cycles (simple paths only) without false truncation`; `EG-07 acceptance: exposes truncation explicitly for every budget and never falsely truncates exact fit`; `EG-07: handles 20,000-node chain iteratively without stack overflow`; `EG-07: rejects invalid options eagerly`; `EG-07 oracle: matches independent recursive simple-path enumerator on 60 random cyclic graphs`; `Zero-budget boundaries and no-op changes behave deterministically in EG-07`; `Regression EG-07: maxDepth pops after first witness so examinedEdges stays bounded regardless of hub out-degree`; `Regression EG-07: targets prune dead branches so exact fit does not falsely report maxDepth`; `Regression EG-07: iterator return()/throw() before first next() and truncated while !done` |
+| EG-05 | verified locally (Node v26.8.2); CI passed on Node 22.12.0, 22 and 24 (ubuntu-latest, `3ec04fd`, 2026-12-23) | `EG-05 acceptance: report built against A1 when snapshot has A2 is stale with empty change list`; `EG-05: explains stale edges before proposed changes and propagates downstream transitively`; `EG-05: distinguishes stale from unknownVersion across all missing-version reasons`; `EG-05: rejects invalid boundaries including missing version on complete:true and change on unknown version`; `EG-05: 20,000-node versioned chain is iterative without recursion`; `EG-05 oracle: matches independent reachability oracle on 60 random versioned graphs`; `Prototype-key node IDs and frozen inputs work across EG-05, EG-06, and EG-07`; `Regression EG-05: via chains terminate at null within affected for mutually stale, self-stale, and cyclic snapshots` |
+| EG-06 | verified locally (Node v26.8.2); CI passed on Node 22.12.0, 22 and 24 (ubuntu-latest, `3ec04fd`, 2026-12-23) | `EG-06 acceptance: fresh alternative in any-of preserves derived item when coverage is complete`; `EG-06 acceptance: missing coverage (complete:false or unknown input version) MUST NOT count as fresh alternative`; `EG-06: unresolved cycles cannot self-justify freshness; grounded escapes resolve cycles`; `EG-06: rejects invalid groups (empty inputs, duplicates, conflicting versions, bad mode)`; `EG-06: 20,000-node alternatives chain is iterative without recursion`; `EG-06 oracle: matches independent brute-force recursive oracle on 100 small acyclic graphs`; `EG-06 oracle: matches independent finite derivation-tree proof-search oracle on 80 cyclic graphs`; `Regression EG-06: via chains terminate at null within affected for pure cycles, self-loops, and random cyclic graphs` |
+| EG-07 | verified locally (Node v26.8.2); CI passed on Node 22.12.0, 22 and 24 (ubuntu-latest, `3ec04fd`, 2026-12-23) | `EG-07 acceptance: diamond yields two distinct simple causal witnesses when requested`; `EG-07 acceptance: stops deterministically on cycles (simple paths only) without false truncation`; `EG-07 acceptance: exposes truncation explicitly for every budget and never falsely truncates exact fit`; `EG-07: handles 20,000-node chain iteratively without stack overflow`; `EG-07: rejects invalid options eagerly`; `EG-07 oracle: matches independent recursive simple-path enumerator on 60 random cyclic graphs`; `Zero-budget boundaries and no-op changes behave deterministically in EG-07`; `Regression EG-07: maxDepth pops after first witness so examinedEdges stays bounded regardless of hub out-degree`; `Regression EG-07: targets prune dead branches so exact fit does not falsely report maxDepth`; `Regression EG-07: iterator return()/throw() before first next() and truncated while !done` |
 
-`npm test` runs 138 tests in ten files. `index.test.js` is unchanged since 0.1.
+`npm test` runs 160 tests in eleven files. `index.test.js` is unchanged since 0.1.
 
 | ID | Status | Test file | Tests |
 | --- | --- | --- | --- |
@@ -126,6 +142,7 @@ EG-01..EG-07: 36 tests live in [`index.test.js`](https://github.com/phil8-li/ope
 | EG-11 | model verified locally; pages checked with headless Chrome only | [`test/eg-11-demo.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-11-demo.test.js): scenarios, deterministic view-model, truncation banners, explanation data, server allowlist | 24 |
 | EG-12 | verified locally (Linux, Node v22.23.2, v24.23.0) | [`test/eg-12-stress.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-12-stress.test.js): 25,000-node chain, 10,000-edge fan-out, dense diamonds, truncation determinism, 20,000-node ledger | 5 |
 | EG-09, EG-13 | verified locally | [`test/eg-review-regressions.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-review-regressions.test.js): one test per finding of the independent review and the black-box audit | 9 |
+| EG-14b | verified locally (macOS arm64, Node v22.12.0, v22.23.5, v24.22.3) | [`test/eg-14b-lineage.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-14b-lineage.test.js): three `EG-14b acceptance:` tests (one per shape); input changed, deleted or restored meanwhile; batches; deleted twice; no usable record; source or unknown; `rewireInputs`; migration; cycles; `any-of`; remembered approvals; contradictions; 0.2 ledgers from `test/fixtures/history-v1.json`; the explorer; two oracle tests, 1,100 random walks | 22 |
 | EG-13 | verified locally (Linux, Node v22.23.2, v24.23.0) | [`test/eg-13-history.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-13-history.test.js): as-of reconstruction, append-only, corrections, comparison, all event types, tampering, 180 random ledgers compared bit for bit with a from-scratch replay | 13 |
 
 ## Non-functional requirements

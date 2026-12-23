@@ -4,7 +4,7 @@ Run these commands in a clean clone with Node.js 22.12 or later. No installation
 
 ~~~sh
 npm ci                 # installs nothing: there are no dependencies
-npm test               # 138 tests, about 12 s
+npm test               # 160 tests, about 5 to 12 s
 node example.mjs
 npm run bench
 npm pack --dry-run
@@ -25,11 +25,13 @@ Install the tarball in an empty ESM project, run the package-name smoke test, an
 
 | Environment | Result |
 | --- | --- |
-| Linux x64, Node `v22.23.2` | `npm ci`, `npm test` (138/138), `node example.mjs`, `node bench.mjs`, `npm pack --dry-run`, `npm pack`, the CI consumer step (tarball install, smoke test, runtime-shape check, `tsc` strict NodeNext with `typescript@~5.8.0`), and a second unrelated ESM consumer |
-| Linux x64, Node `v24.23.0` | `npm test` (138/138), `node example.mjs`, the CI consumer step |
+| 0.2.0: Linux x64, Node `v22.23.2` | `npm ci`, `npm test` (138/138), `node example.mjs`, `node bench.mjs`, `npm pack --dry-run`, `npm pack`, the CI consumer step (tarball install, smoke test, runtime-shape check, `tsc` strict NodeNext with `typescript@~5.8.0`), and a second unrelated ESM consumer |
+| 0.2.0: Linux x64, Node `v24.23.0` | `npm test` (138/138), `node example.mjs`, the CI consumer step |
 | macOS arm64, Node `v26.8.2` | EG-01..EG-07 only, before this work (36/36) |
-| Linux x64, Node `v22.12.0` (official binary, checksum verified) | `npm test` (138/138), `node example.mjs` |
-| GitHub Actions | configured for Node `22.12.0`, `22`, `24`; not executed, because nothing has been pushed |
+| 0.2.0: Linux x64, Node `v22.12.0` (official binary, checksum verified) | `npm test` (138/138), `node example.mjs` |
+| 0.2.0: GitHub Actions, `ubuntu-latest`, Node `22.12.0`, `22`, `24` | push workflow passed at `3ec04fd` on 2026-12-23 |
+| 0.3.0: macOS arm64, Node `v22.12.0`, `v22.23.5`, `v24.22.3` | every step of `ci.yml` on a clean clone: `npm ci`, `npm test`, `node example.mjs`, and the packed consumer with strict TypeScript |
+| 0.3.0: GitHub Actions | not run; the branch is not pushed |
 | Explorer in a browser | headless Chrome screenshots only. No screen reader, Firefox or Safari run |
 
 ## Acceptance cases
@@ -46,10 +48,11 @@ Install the tarball in an empty ESM project, run the package-name smoke test, an
 - **EG-11:** Each built-in scenario produces a deterministic view-model. The stress scenarios report what was cut. The explanation shown for a selected node equals the library's output. The demo server refuses anything outside its allowlist.
 - **EG-12:** 25,000-node chains run in every API without recursion. A hub with 10,000 consumers is evaluated in linear time and explained in three steps when a target is given. Dense diamonds with 9,960 edges return exactly the path budget and say so. Truncated output is identical on repeated runs.
 - **EG-13:** A ledger reconstructs the snapshot and impact of every revision. Appending never changes an earlier as-recorded answer. A correction is appended, changes only views with a later `knownAt`, and is refused when it would leave a history that cannot replay.
+- **EG-14b:** `data -> plot -> report`; `plot` is deleted and restored at the same version, with a JSON round trip after every step. The edge to `data` is back as it was approved, and an edit of `data` reaches `plot` and `report`. What happened to `data` meanwhile shows on that edge. A return without a usable record is unresolved, in the snapshot and in every result, until `rewireInputs`.
 
 ## Oracle & property verification
 
-`npm test` runs 138 tests in ten files: 36 in [`index.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/index.test.js) (EG-01..EG-07, unchanged since 0.1) and 102 under [`test/`](https://github.com/phil8-li/open-evidence-graph/blob/main/test) (EG-08..EG-13). Test files are in the source repository and are not included in the consumer tarball.
+`npm test` runs 160 tests in eleven files: 36 in [`index.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/index.test.js) (EG-01..EG-07, unchanged since 0.1) and 124 under [`test/`](https://github.com/phil8-li/open-evidence-graph/blob/main/test) (EG-08..EG-14b). Test files are in the source repository and are not included in the consumer tarball.
 
 - **EG-08 oracle (`test/eg-08-oracle.test.js`):** an independent reference that shares no code or algorithm with `src/`. It enumerates every subset of nodes to find fixed points (least fixed point = intersection of all closed subsets, greatest = union of all consistent ones), uses a Floyd-Warshall matrix for reachability and shortest distance, and plain recursion for simple paths. Four seeded sweeps cover 1,200 graphs of at most 6 nodes:
   - 400 complete manifests with tombstones, deletions, updates, `all-of`/`any-of` groups, and cycles;
@@ -63,6 +66,9 @@ Install the tarball in an empty ESM project, run the package-name smoke test, an
 
 - **EG-09 and EG-10 oracle (`test/eg-10-alternatives.test.js`):** a second subset-enumeration oracle, written separately from the EG-08 one, that adds generations, restorations and reappearances. Over 500 seeded graphs it checks the fresh and proven-invalid sets, the four-class partition, `approvalInvalidated` on every affected entry, that no preserved node is carried by an unapproved input, and every grounding step (the edge is approved now, the input is fresh, the depth is one more than the input's, and the chain ends at a node with no dependencies). Over 600 more graphs it checks that evaluating a proposed restoration agrees with applying it and evaluating the result.
 - **EG-13 equivalence (`test/eg-13-history.test.js`):** a from-scratch replay written in the test from the public helpers `applyChanges` and `reverifyInputs` and plain object edits. It keeps no checkpoints and shares nothing with `src/history.js`. For 120 random ledgers (about 1,500 revisions, with corrections, coverage changes, restorations, rewiring and visibility changes, at checkpoint intervals 1, 2, 3, 5 and 64) the serialized snapshot of every revision, as recorded and as corrected, is identical to the replay. Reading revisions in a scrambled order, and through a JSON round trip, gives the same bytes. For 60 more ledgers, the as-recorded answer of every revision is compared with the answer the shorter ledger gave when that revision was the head.
+- **EG-14b oracle (`test/eg-14b-lineage.test.js`):** a model that shares nothing with `src/` and never stores a tombstone. It keeps the dependencies of every version of every node, and numbers incarnations itself. 800 random walks of batched updates, deletions, restorations and reappearances, re-verifications and rewirings, with a JSON round trip after each step, are compared with it at 9,600 points: the fresh set and the unresolved set must match exactly. 300 more walks in the versioned and standard shapes check that an edit of any live node reaches everything that really depends on it, by the model's own record, or that the lost lineage is exposed on the way.
+- **EG-14b, 0.2 ledgers:** `test/fixtures/history-v1.json` was written by the packed 0.2.0 (`test/fixtures/make-history-v1.mjs`). It holds three ledgers and the 109 answers 0.2.0 gave for every `(revision, knownAt)`. After the migration each one is identical as serialized JSON.
+- **EG-14b compatibility:** a differential run compared 390,000 generated calls that use no new field with the packed 0.2.0 (179,566 results and 210,434 errors). No difference. The script needs the 0.2.0 tarball and is not part of `npm test`.
 - **EG-12 stress (`test/eg-12-stress.test.js`):** exact step counts, not timings, wherever possible. One wall-clock bound is asserted (bounded enumeration of dense diamonds under 2 s; it takes about 5 ms).
 - **Fault injection:** 21 deliberate faults were put into `src/` one at a time (9 for EG-08, 12 for EG-09..EG-13) and the suite was run against each. It caught 18. Two of the three misses are equivalent mutants in EG-08 that change no output (a redundant edge label and a redundant seed). The third was a real gap: two ledgers appended from the same parent sharing one checkpoint cache. That is now pinned as `EG-13 regression: ledgers forked from one parent never read each other's checkpoints`, and the suite catches the fault.
 
@@ -95,6 +101,7 @@ Sizes, runtime, memory, environment and limitations are in [docs/BENCHMARKS.md](
 - Reject a deletion with a `to`, an empty `from` or an unknown `kind`; a deletion on an incomplete manifest (`unconfirmed deletion`); any change that targets a tombstone except `restore` and `reappear`; a restoration of a live node or with a `from`; a visibility change on a complete manifest or on the standard shape.
 - Reject a tombstone with a version or dependencies, an unknown `state`, a negative or non-integer `generation`, a `restoration` on generation 0, and a `consumedGeneration` that differs between two groups of one node.
 - Reject a re-verification against an input that is deleted, undeclared, of unknown version, or not an input of the consumer.
+- Reject a `lineage` other than `'unresolved'`, an unresolved node that declares dependencies, former dependencies on a live node, a tombstone with both `formerInputs` and `formerGroups`, and a record in another shape than the snapshot. Reject a `history@1` ledger with `ledger needs migration`, a `migration` event from a caller, and a correction of one.
 - Reject an unknown event type or key, an event that does not apply to the state before it, a correction of a correction, a correction that leaves a history that cannot replay, and an altered stored ledger (`invalid ledger`).
 
 ## Before a release

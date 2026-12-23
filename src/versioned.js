@@ -11,6 +11,7 @@
 
 import { tombstoneRecord } from './alternatives.js'
 import {
+  forEachFormerEdge,
   isNonEmptyCode,
   isOptionalVersion,
   isRecord,
@@ -18,6 +19,7 @@ import {
   nextGeneration,
   normalizeOptionalVersion,
   parseGeneration,
+  parseLineage,
   parseRestoration,
   parseTombstone,
   validateChanges,
@@ -146,6 +148,11 @@ function propagateVersionedImpact(
       parent.set(id, null)
       originMap.set(id, { kind: 'unknownVersionEdge', from: unknownList[0].from })
       queue.push(id)
+    } else if (lifecycle !== null && lifecycle.unresolvedSet.has(id)) {
+      // EG-14b: no edge triggers this. What the node depends on is not known.
+      parent.set(id, null)
+      originMap.set(id, null)
+      queue.push(id)
     }
   }
 
@@ -208,6 +215,7 @@ function propagateVersionedImpact(
     if (deletedInputs.length > 0) causes.push('deletedInput')
     if (danglingInputs.length > 0) causes.push('danglingReference')
     if (lifecycle.rootCause.has(id)) causes.push(lifecycle.rootCause.get(id))
+    if (lifecycle.unresolvedSet.has(id)) causes.push('unresolvedLineage')
     if (restoredInputs.length > 0) causes.push('restoredInput')
     if (staleInputs.length > 0) causes.push('staleEdge')
     if (unknownVersionInputs.length > 0) causes.push('unknownVersionEdge')
@@ -254,6 +262,8 @@ export function validateSnapshot(graph, changes = []) {
   const tombstones = new Map()
   const generations = new Map()
   const restorationKinds = new Map()
+  // EG-14b: live nodes whose dependencies are not known, in declaration order.
+  const unresolvedSet = new Set()
   let usesGenerations = false
 
   for (const n of nodes) {
@@ -269,6 +279,9 @@ export function validateSnapshot(graph, changes = []) {
       tombstoneAt,
       generation: rawGeneration,
       restoration: rawRestoration,
+      lineage,
+      formerInputs,
+      formerGroups,
     } = n
     if (rawGeneration !== undefined || rawRestoration !== undefined) usesGenerations = true
     if (isTombstoneState(state)) {
@@ -281,6 +294,9 @@ export function validateSnapshot(graph, changes = []) {
         deletedFromVersion,
         tombstoneAt,
         generation: rawGeneration,
+        lineage,
+        formerInputs,
+        formerGroups,
       })
       if (versions.has(id) || rawRestoration !== undefined) throw new Error('invalid node')
       if (tombstone.generation !== 0) generations.set(id, tombstone.generation)
@@ -308,6 +324,7 @@ export function validateSnapshot(graph, changes = []) {
     }
     const generation = parseGeneration(rawGeneration, 'invalid node')
     const restoration = parseRestoration(rawRestoration, generation)
+    if (parseLineage({ lineage, formerInputs, formerGroups }, rawInputs, groups)) unresolvedSet.add(id)
 
     const seenInputs = new Set()
     const normalizedInputs = []
@@ -430,7 +447,12 @@ export function validateSnapshot(graph, changes = []) {
     tombstones,
   )
   const lifecycleAware =
-    usesKinds || tombstones.size > 0 || reportDangling || lifecycleOptIn || usesGenerations
+    usesKinds ||
+    tombstones.size > 0 ||
+    unresolvedSet.size > 0 ||
+    reportDangling ||
+    lifecycleOptIn ||
+    usesGenerations
 
   if (!lifecycleAware) {
     // Phase 1: Explain stale and unknown-version snapshot impact BEFORE proposed changes.
@@ -496,6 +518,7 @@ export function validateSnapshot(graph, changes = []) {
       nodeDeletedInputs,
       nodeDanglingInputs,
       nodeRestoredInputs,
+      unresolvedSet,
     },
   )
 
@@ -531,14 +554,16 @@ export function validateSnapshot(graph, changes = []) {
   let affectedRestoredInputs = nodeRestoredInputs
   const highestConsumed = new Map()
   if (restorationById.size > 0) {
-    for (const id of nodeOrder) {
-      for (const inp of normalizedInputsByNode.get(id)) {
-        if (!restorationById.has(inp.id)) continue
-        if (inp.consumedGeneration > (highestConsumed.get(inp.id) ?? 0)) {
-          highestConsumed.set(inp.id, inp.consumedGeneration)
-        }
+    const visit = (inp) => {
+      if (!restorationById.has(inp.id)) return
+      if (inp.consumedGeneration > (highestConsumed.get(inp.id) ?? 0)) {
+        highestConsumed.set(inp.id, inp.consumedGeneration)
       }
     }
+    for (const id of nodeOrder) normalizedInputsByNode.get(id).forEach(visit)
+    // An approval that a tombstone remembers may be reinstated later, so the
+    // new generation has to be above that claim too.
+    for (const t of tombstones.values()) forEachFormerEdge(t, visit)
   }
   if (deletionById.size > 0 || restorationById.size > 0) {
     affectedDeletedInputs = new Map()
@@ -605,10 +630,11 @@ export function validateSnapshot(graph, changes = []) {
       nodeDeletedInputs: affectedDeletedInputs,
       nodeDanglingInputs,
       nodeRestoredInputs: affectedRestoredInputs,
+      unresolvedSet,
     },
   )
 
-  return {
+  const result = {
     complete,
     hasStaleEdges: staleEdges.length > 0,
     hasUnknownVersions: unknownVersionEdges.length > 0,
@@ -625,4 +651,6 @@ export function validateSnapshot(graph, changes = []) {
     proposedChanges,
     affected,
   }
+  if (unresolvedSet.size > 0) result.unresolvedLineageNodes = [...unresolvedSet]
+  return result
 }

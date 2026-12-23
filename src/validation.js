@@ -46,6 +46,105 @@ export function parseRestoration(value, generation) {
   return value
 }
 
+export function parseEdge(inp) {
+  if (!isRecord(inp)) throw new Error('invalid edge')
+  const { id, consumedVersion, consumedGeneration } = inp
+  if (!isNonEmptyCode(id) || !isOptionalVersion(consumedVersion)) throw new Error('invalid edge')
+  return {
+    id,
+    consumedVersion: normalizeOptionalVersion(consumedVersion),
+    consumedGeneration: parseGeneration(consumedGeneration, 'invalid edge'),
+  }
+}
+
+// Dependencies of one live node, validated to the same rules as the evaluators.
+export function parseDeps(shape, rawInputs, rawGroups) {
+  if (shape === 'alternatives') {
+    if (!Array.isArray(rawGroups)) throw new Error('invalid node')
+    const consumedByInput = new Map()
+    return rawGroups.map((g) => {
+      if (!isRecord(g)) throw new Error('invalid group')
+      const { mode, inputs } = g
+      if ((mode !== 'all-of' && mode !== 'any-of') || !Array.isArray(inputs) || inputs.length === 0) {
+        throw new Error('invalid group')
+      }
+      const seen = new Set()
+      return {
+        mode,
+        inputs: inputs.map((inp) => {
+          const edge = parseEdge(inp)
+          if (seen.has(edge.id)) throw new Error('invalid group')
+          seen.add(edge.id)
+          const prior = consumedByInput.get(edge.id)
+          if (prior === undefined) {
+            consumedByInput.set(edge.id, edge)
+          } else if (
+            prior.consumedVersion !== edge.consumedVersion ||
+            prior.consumedGeneration !== edge.consumedGeneration
+          ) {
+            throw new Error('invalid group')
+          }
+          return edge
+        }),
+      }
+    })
+  }
+  if (!Array.isArray(rawInputs)) throw new Error('invalid node')
+  const seen = new Set()
+  return rawInputs.map((inp) => {
+    if (shape === 'standard') {
+      if (!isNonEmptyCode(inp)) throw new Error('invalid edge')
+      if (seen.has(inp)) throw new Error('invalid node')
+      seen.add(inp)
+      return inp
+    }
+    const edge = parseEdge(inp)
+    if (seen.has(edge.id)) throw new Error('invalid node')
+    seen.add(edge.id)
+    return edge
+  })
+}
+
+// EG-14b: what a tombstone remembers about the dependencies of the version that
+// was deleted. `null` means nothing was recorded, which is not the same as an
+// empty record: an empty record says the deleted node was a source.
+// `shape` is `null` for an empty record, which fits every snapshot shape.
+function parseFormerDeps(formerInputs, formerGroups) {
+  if (formerInputs !== undefined && formerGroups !== undefined) throw new Error('invalid node')
+  if (formerGroups !== undefined) {
+    const deps = parseDeps('alternatives', undefined, formerGroups)
+    return { shape: deps.length === 0 ? null : 'alternatives', deps }
+  }
+  if (formerInputs === undefined) return null
+  if (!Array.isArray(formerInputs)) throw new Error('invalid node')
+  if (formerInputs.length === 0) return { shape: null, deps: [] }
+  const shape = typeof formerInputs[0] === 'string' ? 'standard' : 'versioned'
+  return { shape, deps: parseDeps(shape, formerInputs, undefined) }
+}
+
+// Every approval a tombstone remembers. The standard shape records none.
+export function forEachFormerEdge(tombstone, visit) {
+  const { former } = tombstone
+  if (former === null) return
+  if (former.shape === 'versioned') former.deps.forEach(visit)
+  else if (former.shape === 'alternatives') for (const g of former.deps) g.inputs.forEach(visit)
+}
+
+// EG-14b: `lineage: 'unresolved'` on a live node says its dependencies are not
+// known. Such a node declares none, and is never read as a source. Returns
+// `true` when unresolved.
+export function parseLineage(node, inputs, groups) {
+  const { lineage, formerInputs, formerGroups } = node
+  // Former dependencies belong to a tombstone. On a live node they would be a
+  // second, contradicting dependency list.
+  if (formerInputs !== undefined || formerGroups !== undefined) throw new Error('invalid node')
+  if (lineage === undefined) return false
+  if (lineage !== 'unresolved' || !isAbsentOrEmptyArray(inputs) || !isAbsentOrEmptyArray(groups)) {
+    throw new Error('invalid node')
+  }
+  return true
+}
+
 export function validateGraphShell(graph, changes, invalidChangesMessage = 'invalid change') {
   if (!isRecord(graph)) throw new Error('invalid graph')
   const { scope, nodes, complete, danglingReferences, lifecycle } = graph
@@ -91,10 +190,22 @@ function isAbsentOrEmptyArray(value) {
 }
 
 // A tombstone records that a node existed and was removed. It carries no
-// current version and no dependencies of its own.
+// current version and no live dependencies. What it depended on may be recorded
+// apart, as `formerInputs` or `formerGroups` (EG-14b).
 export function parseTombstone(scope, fields) {
-  const { nodeScope, id, version, inputs, groups, deletedFromVersion, tombstoneAt, generation } =
-    fields
+  const {
+    nodeScope,
+    id,
+    version,
+    inputs,
+    groups,
+    deletedFromVersion,
+    tombstoneAt,
+    generation,
+    lineage,
+    formerInputs,
+    formerGroups,
+  } = fields
   if (
     nodeScope !== scope ||
     !isNonEmptyCode(id) ||
@@ -102,7 +213,8 @@ export function parseTombstone(scope, fields) {
     !isOptionalVersion(deletedFromVersion) ||
     !isOptionalVersion(tombstoneAt) ||
     !isAbsentOrEmptyArray(inputs) ||
-    !isAbsentOrEmptyArray(groups)
+    !isAbsentOrEmptyArray(groups) ||
+    lineage !== undefined
   ) {
     throw new Error('invalid node')
   }
@@ -111,6 +223,7 @@ export function parseTombstone(scope, fields) {
     deletedFromVersion: normalizeOptionalVersion(deletedFromVersion),
     tombstoneAt: normalizeOptionalVersion(tombstoneAt),
     generation: parseGeneration(generation, 'invalid node'),
+    former: parseFormerDeps(formerInputs, formerGroups),
   }
 }
 

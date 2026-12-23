@@ -8,6 +8,7 @@ import {
   isRecord,
   isTombstoneState,
   parseGeneration,
+  parseLineage,
   parseRestoration,
   parseTombstone,
   validateChanges,
@@ -25,6 +26,8 @@ export function buildStandardGraph(graph, changes, invalidChangesMessage = 'inva
   const inputsByNode = new Map()
   const nodeOrder = []
   const tombstones = new Map()
+  // EG-14b: live nodes whose dependencies are not known, in declaration order.
+  const unresolvedSet = new Set()
   let usesGenerations = false
 
   for (const n of nodes) {
@@ -40,6 +43,9 @@ export function buildStandardGraph(graph, changes, invalidChangesMessage = 'inva
       tombstoneAt,
       generation: rawGeneration,
       restoration: rawRestoration,
+      lineage,
+      formerInputs,
+      formerGroups,
     } = n
     if (rawGeneration !== undefined || rawRestoration !== undefined) usesGenerations = true
     if (isTombstoneState(state)) {
@@ -52,6 +58,9 @@ export function buildStandardGraph(graph, changes, invalidChangesMessage = 'inva
         deletedFromVersion,
         tombstoneAt,
         generation: rawGeneration,
+        lineage,
+        formerInputs,
+        formerGroups,
       })
       if (versions.has(id) || rawRestoration !== undefined) throw new Error('invalid node')
       versions.set(id, null)
@@ -73,6 +82,7 @@ export function buildStandardGraph(graph, changes, invalidChangesMessage = 'inva
     // EG-09: the standard shape records no approvals, so a generation is only
     // validated here, never compared.
     parseRestoration(rawRestoration, parseGeneration(rawGeneration, 'invalid node'))
+    if (parseLineage({ lineage, formerInputs, formerGroups }, rawInputs, groups)) unresolvedSet.add(id)
     const uniqueInputs = new Set()
     const normalizedInputs = []
     for (let j = 0; j < rawInputs.length; j++) {
@@ -128,7 +138,12 @@ export function buildStandardGraph(graph, changes, invalidChangesMessage = 'inva
     false,
   )
   const lifecycle =
-    usesKinds || tombstones.size > 0 || reportDangling || lifecycleOptIn || usesGenerations
+    usesKinds ||
+    tombstones.size > 0 ||
+    unresolvedSet.size > 0 ||
+    reportDangling ||
+    lifecycleOptIn ||
+    usesGenerations
 
   // Deletion roots: proposed deletions in change order, then recorded tombstones
   // in declaration order. Update roots keep change order. A recorded tombstone
@@ -201,6 +216,7 @@ export function buildStandardGraph(graph, changes, invalidChangesMessage = 'inva
     updateIds,
     danglingReferences,
     danglingByNode,
+    unresolvedSet,
   }
 }
 
@@ -251,7 +267,9 @@ function lifecycleImpact(g) {
   const restorationReached = new Set()
   for (const id of queue) if (!deletionReached.has(id)) restorationReached.add(id)
 
-  // Phase 3: updates and dangling consumers claim only what is left.
+  // Phase 3: updates, dangling consumers and nodes of unresolved lineage claim
+  // only what is left. EG-14b: any change upstream of an unresolved node could
+  // reach it unseen, so the node and its consumers always need review.
   const updateSet = new Set(g.updateIds)
   for (const id of g.updateIds) {
     if (parent.has(id)) continue
@@ -259,7 +277,7 @@ function lifecycleImpact(g) {
     queue.push(id)
   }
   for (const id of g.nodeOrder) {
-    if (parent.has(id) || !g.danglingByNode.has(id)) continue
+    if (parent.has(id) || !(g.danglingByNode.has(id) || g.unresolvedSet.has(id))) continue
     parent.set(id, null)
     queue.push(id)
   }
@@ -278,6 +296,7 @@ function lifecycleImpact(g) {
       if (cause === null) {
         if (updateSet.has(id)) cause = 'proposedChange'
         else if (g.danglingByNode.has(id)) cause = 'danglingReference'
+        else if (g.unresolvedSet.has(id)) cause = 'unresolvedLineage'
         else cause = 'transitive'
       }
       return { id, via: parent.get(id), cause }
@@ -286,6 +305,7 @@ function lifecycleImpact(g) {
     danglingReferences: g.danglingReferences.map((r) => ({ ...r })),
   }
   if (g.restorations.length > 0) result.restorations = g.restorations.map((r) => ({ ...r }))
+  if (g.unresolvedSet.size > 0) result.unresolvedLineageNodes = [...g.unresolvedSet]
   return result
 }
 

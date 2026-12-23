@@ -6,9 +6,96 @@
 | --- | --- | --- |
 | `0.1.0` | tag `v0.1.0` at `597447f` | EG-01..EG-04 |
 | `0.1.0` (unreleased) | `c232beb` on `main`, no tag | EG-05..EG-07 were merged without a version bump |
-| `0.2.0` | not tagged yet | EG-05..EG-13 |
+| `0.2.0` | `3ec04fd` on `main`, no tag | EG-05..EG-13 |
+| `0.3.0` | not tagged yet | EG-14b |
 
 `package.json` said `0.1.0` both at the tag and two commits later, with five more exports. `0.2.0` ends that ambiguity: the tag `v0.1.0` stays where it is, no history is rewritten, and everything after it is `0.2.0`. A maintainer creates the tag `v0.2.0` at release.
+
+## 0.2 to 0.3: dependencies of a node that comes back (EG-14b)
+
+This corrects a false clearance, so it is on by default. In 0.2, a derived node that was deleted and restored came back with no dependencies. It looked like a source, could be certified `fresh`, and an edit of its former inputs no longer reached it.
+
+### What changes
+
+| Case | 0.2 | 0.3 |
+| --- | --- | --- |
+| Tombstone written by `applyDeletion`, `applyChanges` or a ledger | no trace of the dependencies | adds `formerInputs` or `formerGroups`; an empty list for a source |
+| `restore` to the deleted version, dependencies recorded | node has none | node has the recorded ones, as they were approved |
+| `restore` to another version, or without a record | node looks like a source | `lineage: 'unresolved'` |
+| `reappear` | node looks like a source | `lineage: 'unresolved'` |
+| `format` of a new ledger | `open-evidence-graph/history@1` | `open-evidence-graph/history@2` |
+| Reading a `history@1` ledger | | throws `ledger needs migration` |
+
+A node with unresolved lineage is affected, is listed in `unresolvedLineageNodes`, and is never fresh. Its consumers are not certified through it. Everything else is unchanged: a call on a snapshot with none of the new fields, and without `restore` or `reappear` applied, returns a result deep-equal to 0.2.
+
+If you compare tombstones or restored nodes with strict equality, expect the new keys.
+
+### What to do
+
+1. **Restore a derived node to the version that was deleted.** Nothing to do, if the deletion was recorded by 0.3.
+2. **After any other return, say what the node depends on.**
+
+   ~~~js
+   let next = applyChanges(snapshot, [{ scope, id: 'plot', kind: 'reappear', to: '1' }])
+   validateSnapshot(next).unresolvedLineageNodes // ['plot']
+   next = rewireInputs(next, { id: 'plot', inputs: [{ id: 'data', consumedVersion: '2' }] })
+   // or, when you know that it is a source:
+   next = rewireInputs(next, { id: 'plot', inputs: [] })
+   ~~~
+
+   In a ledger, append a `rewire` event.
+3. **Write tombstones by hand?** Add `formerInputs: []` for a node that was a source, or the edges it had. A tombstone without the field is valid, and restoring it gives an unresolved lineage.
+4. **Stored 0.2 snapshots.** Tombstones in them have no record, so restoring one gives an unresolved lineage. A node that 0.2 had *already* restored cannot be told from a real source, so 0.3 reads it as 0.2 did. Mark those nodes once:
+
+   ~~~js
+   const { graph } = migrateToTombstoneSnapshot(stored, { unresolvedRestorations: true })
+   validateSnapshot(graph).unresolvedLineageNodes // review these, then rewireInputs
+   ~~~
+
+   Do this before you use a 0.2 snapshot as the baseline of a new ledger.
+5. **Stored 0.2 ledgers.** Migrate once and store the result:
+
+   ~~~js
+   ledger = migrateHistoryLedger(JSON.parse(text))
+   ~~~
+
+   Every answer that 0.2 gave stays byte for byte the same and carries `recordedUnder`. From the migration on, nodes that came back are unresolved until a `rewire` event. The call returns a current ledger unchanged, so it is safe on every load.
+
+Do not hand a 0.3 snapshot to 0.2. It ignores `lineage` and `formerInputs`, and would call an unresolved node a source. A 0.3 ledger is safe there: 0.2 refuses its format.
+
+### Reserved keys
+
+| Key | Where | Accepted values | Otherwise |
+| --- | --- | --- | --- |
+| `lineage` | live node | absent, `'unresolved'` on a node that declares no dependencies | `invalid node` |
+| `formerInputs`, `formerGroups` | tombstone | absent, or one of the two with a valid dependency list | `invalid node`, `invalid edge`, `invalid group` |
+
+`migrateToTombstoneSnapshot` accepts the option `unresolvedRestorations`. New fixed errors: `ledger needs migration`. A `restore` whose recorded dependencies name an undeclared node fails with `unresolved edge`, unless the snapshot has `danglingReferences: 'report'`.
+
+### Types
+
+`HistoryLedger['format']` is the literal `'open-evidence-graph/history@2'`, `HistoryLedgerV1` describes the old one, and `HistoryEvent` has one more member, `HistoryMigrationEvent`. A `switch` over `event.type`, over `LifecycleImpactCause`, or over `reasons` that must be exhaustive needs a case for `'migration'` and for `'unresolvedLineage'`.
+
+### Old assertions that changed
+
+These tests in this repository pinned the defect or the bytes that carried it. Nothing else in them changed.
+
+| File, test | Before | After |
+| --- | --- | --- |
+| `eg-08-deletion`, `EG-08 acceptance: data -> plot -> report` | tombstone of `data` ends with `inputs: []` | adds `formerInputs: []` |
+| `eg-08-deletion`, `applyDeletion keeps declaration order` | tombstone of `mid` ends with `groups: []` | adds `formerGroups` with its edge to `src` |
+| `eg-09-restoration`, both `a reappear at the identical version` tests | the reappeared node is a fresh source at once | it is unresolved first; the old assertions hold after `rewireInputs` |
+| `eg-09-restoration`, `every deletion and return is a new incarnation` | tombstone without a record; `affected[0]` is `plot` | adds `formerInputs: []`; the reappeared `data` is listed before `plot` |
+| `eg-09-restoration`, `applyChanges applies every kind atomically` | `b` has no record; `c`, from a tombstone without one, is a source | `b` has `formerInputs`; `c` has `lineage: 'unresolved'` |
+| `eg-13-history`, `a ledger reconstructs the snapshot` | `history@1` | `history@2` |
+| `eg-13-history`, helper `fromScratch` | a `rewire` replaces the edges | also drops `lineage` |
+| `eg-review-regressions`, F1 and F1b | `x`, from a tombstone without a record, is `fresh` | `x` is unresolved; F1 ends with `x` declared a source |
+| `eg-review-regressions`, F2 | tombstone without a record | the fixture says that `x` was a source; assertions unchanged |
+| `eg-review-regressions`, F4 | the restored stale `x` is `fresh`, and `rewire` changes its dependencies | `x` is not fresh, and the same `rewire` changes nothing |
+
+### Fixtures
+
+[`test/eg-14b-lineage.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-14b-lineage.test.js). `test/fixtures/history-v1.json` holds ledgers recorded by the packed 0.2.0, with every answer it gave.
 
 ## 0.1 to 0.2: deletion and tombstones (EG-08)
 

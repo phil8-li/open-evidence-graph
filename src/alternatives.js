@@ -5,10 +5,13 @@
 // of being grounded needs a confirmed absent node is provenInvalid.
 // EG-09: An edge approved against an earlier incarnation of its input is never
 // fresh, even when the version strings are identical.
+// EG-14b: A node whose dependencies are not known (`lineage: 'unresolved'`) is
+// never a source, so it is never fresh and never grounds anything.
 // EG-10: Every fresh node carries a grounded support that ends at a node with
 // no dependencies, so a cycle can never support itself.
 
 import {
+  forEachFormerEdge,
   isNonEmptyCode,
   isOptionalVersion,
   isRecord,
@@ -16,6 +19,7 @@ import {
   nextGeneration,
   normalizeOptionalVersion,
   parseGeneration,
+  parseLineage,
   parseRestoration,
   parseTombstone,
   validateChanges,
@@ -78,7 +82,7 @@ function computeLocalLfp(
   nodeGroups,
   versions,
   edgeStatusByNode,
-  changedSet,
+  blockedSet,
   grounding = null,
 ) {
   const freshSet = new Set()
@@ -92,7 +96,7 @@ function computeLocalLfp(
   }
 
   for (const id of nodeOrder) {
-    if (changedSet.has(id) || versions.get(id) === null) continue
+    if (blockedSet.has(id) || versions.get(id) === null) continue
     const groups = nodeGroups.get(id)
     if (groups.length === 0) {
       freshSet.add(id)
@@ -177,7 +181,7 @@ function computeLocalLfp(
   return freshSet
 }
 
-function computeLocalGfp(nodeOrder, nodeGroups, versions, edgeStatusByNode, changedSet) {
+function computeLocalGfp(nodeOrder, nodeGroups, versions, edgeStatusByNode, blockedSet) {
   const inGfp = new Set(nodeOrder)
   const removeQueue = []
   const listeners = new Map()
@@ -188,7 +192,7 @@ function computeLocalGfp(nodeOrder, nodeGroups, versions, edgeStatusByNode, chan
   }
 
   for (const id of nodeOrder) {
-    if (changedSet.has(id) || versions.get(id) === null) {
+    if (blockedSet.has(id) || versions.get(id) === null) {
       inGfp.delete(id)
       removeQueue.push(id)
       continue
@@ -380,6 +384,8 @@ export function evaluateAlternatives(graph, changes = []) {
   const tombstones = new Map()
   const generations = new Map()
   const restorationKinds = new Map()
+  // EG-14b: live nodes whose dependencies are not known, in declaration order.
+  const unresolvedSet = new Set()
   let usesGenerations = false
 
   for (const n of nodes) {
@@ -395,6 +401,9 @@ export function evaluateAlternatives(graph, changes = []) {
       tombstoneAt,
       generation: rawGeneration,
       restoration: rawRestoration,
+      lineage,
+      formerInputs,
+      formerGroups,
     } = n
     if (rawGeneration !== undefined || rawRestoration !== undefined) usesGenerations = true
     if (isTombstoneState(state)) {
@@ -407,6 +416,9 @@ export function evaluateAlternatives(graph, changes = []) {
         deletedFromVersion,
         tombstoneAt,
         generation: rawGeneration,
+        lineage,
+        formerInputs,
+        formerGroups,
       })
       if (versions.has(id) || rawRestoration !== undefined) throw new Error('invalid node')
       if (tombstone.generation !== 0) generations.set(id, tombstone.generation)
@@ -437,6 +449,7 @@ export function evaluateAlternatives(graph, changes = []) {
     }
     const generation = parseGeneration(rawGeneration, 'invalid node')
     const restoration = parseRestoration(rawRestoration, generation)
+    if (parseLineage({ lineage, formerInputs, formerGroups }, inputs, rawGroups)) unresolvedSet.add(id)
 
     const inputVersionForNode = new Map()
     // Allocated only when an edge names a generation, so 0.1 snapshots pay nothing.
@@ -609,9 +622,16 @@ export function evaluateAlternatives(graph, changes = []) {
     tombstones,
   )
   const lifecycleAware =
-    usesKinds || tombstones.size > 0 || reportDangling || lifecycleOptIn || usesGenerations
+    usesKinds ||
+    tombstones.size > 0 ||
+    unresolvedSet.size > 0 ||
+    reportDangling ||
+    lifecycleOptIn ||
+    usesGenerations
   const changedIds = effectiveChanges.map((c) => c.id)
   const changedSet = new Set(changedIds)
+  // Nodes that no fixed point may take as grounded, whatever their edges say.
+  const blockedSet = unresolvedSet.size === 0 ? changedSet : new Set([...changedIds, ...unresolvedSet])
 
   // EG-08: deletion roots are proposed deletions (change order) then recorded
   // tombstones (declaration order). A proposed deletion is evaluated against the
@@ -641,16 +661,16 @@ export function evaluateAlternatives(graph, changes = []) {
   const deletedSet = new Set(deletionRootIds)
   if (restorationById.size > 0) {
     const highestConsumed = new Map()
-    for (const id of nodeOrder) {
-      for (const g of nodeGroups.get(id)) {
-        for (const inp of g.inputs) {
-          if (!restorationById.has(inp.id)) continue
-          if (inp.consumedGeneration > (highestConsumed.get(inp.id) ?? 0)) {
-            highestConsumed.set(inp.id, inp.consumedGeneration)
-          }
-        }
+    const visit = (inp) => {
+      if (!restorationById.has(inp.id)) return
+      if (inp.consumedGeneration > (highestConsumed.get(inp.id) ?? 0)) {
+        highestConsumed.set(inp.id, inp.consumedGeneration)
       }
     }
+    for (const id of nodeOrder) for (const g of nodeGroups.get(id)) g.inputs.forEach(visit)
+    // An approval that a tombstone remembers may be reinstated later, so the
+    // new generation has to be above that claim too.
+    for (const t of tombstones.values()) forEachFormerEdge(t, visit)
     for (const id of nodeOrder) {
       const seenInputs = new Set()
       for (const g of nodeGroups.get(id)) {
@@ -707,7 +727,7 @@ export function evaluateAlternatives(graph, changes = []) {
     nodeGroups,
     versions,
     edgeStatusByNode,
-    changedSet,
+    blockedSet,
     groundingByNode,
   )
   const localGfp = computeLocalGfp(
@@ -715,7 +735,7 @@ export function evaluateAlternatives(graph, changes = []) {
     nodeGroups,
     versions,
     edgeStatusByNode,
-    changedSet,
+    blockedSet,
   )
 
   const unresolvedCycleSet = new Set()
@@ -750,6 +770,7 @@ export function evaluateAlternatives(graph, changes = []) {
         nodeStaleInputs.get(id).length > 0 ||
         nodeUnknownInputs.get(id).length > 0 ||
         unresolvedCycleSet.has(id) ||
+        unresolvedSet.has(id) ||
         listOf(nodeRestoredInputs, id).length > 0 ||
         listOf(nodeDeletedInputs, id).length > 0 ||
         listOf(nodeDanglingInputs, id).length > 0
@@ -838,6 +859,9 @@ export function evaluateAlternatives(graph, changes = []) {
         id,
         origin: { kind: 'unknownVersionEdge', from: unknownList[0].from },
       })
+    } else if (unresolvedSet.has(id)) {
+      // No edge triggers this. What the node depends on is not known.
+      initialSeeds.push({ id, origin: null })
     }
   }
   bfsOverAffected(initialSeeds)
@@ -893,6 +917,7 @@ export function evaluateAlternatives(graph, changes = []) {
       reasons.push('deletedUpstream')
     }
     if (restorationById.has(id)) reasons.push('restoredNode')
+    if (unresolvedSet.has(id)) reasons.push('unresolvedLineage')
     if (hasRestoredInput) reasons.push('restoredInput')
     if (visibilityKindById.has(id)) reasons.push(visibilityKindById.get(id))
     if (changedSet.has(id)) reasons.push('proposedChange')
@@ -985,7 +1010,7 @@ export function evaluateAlternatives(graph, changes = []) {
     }
   }
 
-  return {
+  const result = {
     complete,
     cycleSemantics: 'least-fixed-point-grounding',
     staleEdges: staleEdges.map((e) => ({ ...e })),
@@ -1016,4 +1041,6 @@ export function evaluateAlternatives(graph, changes = []) {
     ),
     grounding: fresh.map((id) => ({ id, ...groundingByNode.get(id) })),
   }
+  if (unresolvedSet.size > 0) result.unresolvedLineageNodes = [...unresolvedSet]
+  return result
 }

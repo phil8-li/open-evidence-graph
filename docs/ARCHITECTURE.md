@@ -151,8 +151,42 @@ A node that was deleted can come back. The risk is a false clearance: the consum
 **Limits.**
 
 - The generation is the proof. `applyChanges` and the history ledger maintain it. A caller who writes a live node by hand, with the generation of the deleted incarnation, has erased the evidence that a deletion happened; the library cannot detect that from one snapshot.
-- A restored node comes back with no dependencies, because a tombstone has none. If it was a derived artifact, declare its dependencies again (a `rewire` event, or a new snapshot). Until then it is treated as a source, and a source with a known version is fresh.
 - The standard shape (`inputs: string[]`) records no approvals. A proposed restoration flags its consumers in that call; once applied, nothing in a standard snapshot can remember that they need re-verification, and `reverifyInputs` refuses the shape. The same is true of a version update. Use the versioned or alternatives shape when approvals must outlive the call.
+
+### Dependencies of a node that comes back (EG-14b)
+
+In 0.2 a tombstone had no dependencies, so `restore` brought a derived node back with `inputs: []`. That is how a source looks. A stale plot could be deleted, restored, and certified `fresh`, and an edit of its data no longer reached it.
+
+**The tombstone remembers.** `applyDeletion`, `applyChanges` and ledger events write the node's dependencies on the tombstone as `formerInputs` (standard and versioned shapes) or `formerGroups` (alternatives), exactly as they were approved, with versions, generations and group modes. They are a record, not edges: no traversal, no evaluation and no witness follows them. An empty list says that the node was a source. No field says that nobody recorded it. The two are never confused, and neither is inferred from an id.
+
+**What a return does.**
+
+| Change | Record on the tombstone | Dependencies afterwards |
+| --- | --- | --- |
+| `restore` to exactly the deleted version | present | the recorded ones, unrefreshed |
+| `restore` to another version | any | `lineage: 'unresolved'`: that version may have been built from something else |
+| `restore`, deleted version unknown | any | `lineage: 'unresolved'` |
+| `restore` | absent (0.2 snapshot, hand-written, migrated) | `lineage: 'unresolved'` |
+| `reappear` | any | `lineage: 'unresolved'`: no continuity is claimed |
+
+Because the edges come back unrefreshed, whatever happened to an input in the meantime shows on them: a changed input gives a stale edge, a deleted input a deleted-input edge, an input that was deleted and restored a restored-input edge. Nothing is approved again. Consumers of the returned node still need re-verification, as in EG-09.
+
+**Unresolved lineage.** `lineage: 'unresolved'` on a live node means "what this node depends on is not known". The node declares no dependencies. It is always affected (`possibleImpact`, cause `unresolvedLineage`), it is listed in `unresolvedLineageNodes`, it is never fresh, and both fixed points refuse to ground anything on it. So an `all-of` consumer is not certified through it, even after that consumer is re-verified; an independent `any-of` alternative still preserves its consumer. `impact` and `explainImpact` start a witness at it, because any upstream change could reach it unseen. It can also be set by hand on any live node whose dependencies the host does not know.
+
+**One way to resolve it.** `rewireInputs(graph, { id, inputs | groups })`, or a ledger `rewire` event, states the dependencies. An empty list states that the node is a source. Re-verification, an update, or a second deletion and restoration do not resolve it. Deleting an unresolved node leaves no record, because an empty one would call it a source.
+
+**A reappeared node with no declared dependencies** is unresolved and not a source, even when the node deleted under that id was a source. `reappear` claims no continuity, so nothing known about the old node says anything about the new one, and calling it a source would be a guess that clears its consumers. The former dependencies stay on the tombstone, and in the ledger, for a reviewer to read before the change is applied. They are not copied to the new node.
+
+**The new generation is above remembered claims too.** An approval on a tombstone can be reinstated later. So the generation of a returning node is also above every `consumedGeneration` that a tombstone remembers for it.
+
+**A proposed restoration** still reports only the returning node and its consumers. Apply the change to see the state of its own dependencies.
+
+**Rejected alternatives.**
+
+- An opt-in flag. The old behaviour is a false clearance, so a caller who does not know about the flag would keep getting it.
+- Keeping live edges on a tombstone. Every traversal would have to skip them, and a tombstone would become stale when its former input moves.
+- Reinstating the edges for any `restore`. A restored version 2 was not necessarily built from what version 1 was built from.
+- Refusing a restoration without a record. The node does exist again. Refusing to record that would push hosts back to editing snapshots by hand.
 
 ### Complex alternatives and grounding (EG-10)
 
@@ -196,6 +230,13 @@ This is how corrections are replayed without rewriting history. `replayCorrectio
 **Impact as of a revision.** Each point carries one summary for any snapshot shape: `affected`, `possibleImpact`, `provenInvalid`, `fresh` (`null` for shapes that cannot certify freshness), `tombstones`, and `approvalInvalidated`. `compareHistoryPoints` diffs two points: nodes added, deleted, restored, changed in version or dependencies, and the impact that appeared, was resolved, or persisted.
 
 **Stored ledgers.** A ledger survives `JSON.stringify` and `JSON.parse`. A deserialized ledger is not trusted: every stored event is replayed through the same validation, and one that no longer applies fails with `invalid ledger`.
+
+**Ledgers recorded by 0.2 (EG-14b).** The format is now `open-evidence-graph/history@2`, because the same events replay differently: a deletion records dependencies and a restoration reinstates them. A `history@1` ledger is refused with `ledger needs migration` until `migrateHistoryLedger(ledger)` is called. The migration edits nothing. It appends one event, `{ type: 'migration', from: 'open-evidence-graph/history@1' }`, at the next revision, and the two time axes do the rest:
+
+- A view with `knownAt` before the migration replays the old events by the 0.2 rule. It gives the same bytes that 0.2 gave, plus `recordedUnder: 'open-evidence-graph/history@1'`, so nobody reads it as an answer of the current rules.
+- A view that knows about the migration replays the same events, but every node that came back without dependencies has `lineage: 'unresolved'`. This covers nodes in the old baseline that 0.2 had already restored. Versions, edges and generations are the same as in the old view; only the marks differ.
+
+The migrated view does not rebuild the lost dependencies from the older events, although for some nodes it could. A `reverify` event recorded after the restoration was given for a node that showed no inputs. Replaying it onto rebuilt edges would turn it into an approval that nobody gave.
 
 ### Explorer demo and scale bounds (EG-11, EG-12)
 
@@ -256,7 +297,7 @@ Accept plain JSON from a caller that has authorized the input and chosen its rev
 
 ## Residual risks and known trade-offs
 
-1. **Unexecuted Node 22 / 24 CI matrix:** All local verification runs used Node.js `v26.8.2` (`darwin` `arm64`). `.github/workflows/ci.yml` configures Node `22` and `24` (with tarball pack, isolated ESM smoke test, legacy 0.1.0 TS consumer check, `exactOptionalPropertyTypes` check, and non-tautological runtime-shape literal verification), but those CI jobs have not yet executed in GitHub Actions.
+1. **CI covers one operating system:** The push workflow passed on `ubuntu-latest` with Node `22.12.0`, `22` and `24` at `3ec04fd` on 2026-12-23. It does not run on macOS or Windows. Later commits have only the local runs listed in [testing](TESTING.md#what-was-run) until they are pushed.
 2. **Permanent review flags on ungrounded feedback loops (`evaluateAlternatives`):** Under the specified LFP grounding semantics, every `all-of` or `any-of` cycle with no external grounded escape is reported in `affected` (`unresolvedCycle`) even with zero changes and all locally fresh edges, whereas `validateSnapshot` reports the same edges clean. Callers with legitimate cyclic feedback loops must break or ground them explicitly.
 3. **Proposed reversion (`A2 -> A1`) in `validateSnapshot`:** Reverting an input back to a version previously consumed by a downstream artifact still flags the snapshot edge as `stale` (Phase 1) and the downstream artifact as `possibleImpact` (Phase 2), because version strings do not guarantee idempotent content reversion.
 4. **Scope of `explainImpact` exhaustiveness:** `truncated: false` guarantees exhaustiveness only over simple paths (no repeated vertices) within the supplied graph snapshot; non-simple walks are excluded by definition, and `complete: false` snapshots make no claim about unobserved nodes or edges.

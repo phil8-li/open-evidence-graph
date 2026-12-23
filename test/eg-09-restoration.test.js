@@ -11,6 +11,7 @@ import {
   explainImpact,
   impact,
   reverifyInputs,
+  rewireInputs,
   validateSnapshot,
 } from '../index.js'
 
@@ -70,7 +71,14 @@ for (const kind of ['restore', 'reappear']) {
     )
 
     // The source comes back with exactly the same version string.
-    const back = applyChanges(deleted, [{ scope: S, id: 'data', kind, to: '1' }])
+    let back = applyChanges(deleted, [{ scope: S, id: 'data', kind, to: '1' }])
+    if (kind === 'reappear') {
+      // EG-14b: nothing says what the new `data` was built from, so it is not a
+      // source until someone declares that it is.
+      assert.equal(back.nodes[0].lineage, 'unresolved')
+      assert.deepEqual(ids(validateSnapshot(back).affected), ['data', 'plot', 'report'])
+      back = rewireInputs(back, { id: 'data', inputs: [] })
+    }
     assert.deepEqual(back.nodes[0], {
       scope: S,
       id: 'data',
@@ -134,9 +142,14 @@ for (const kind of ['restore', 'reappear']) {
         alt('summary', group('all-of', 'strict')),
       ]),
     )
-    const back = applyChanges(applyChanges(approved, [del('primary')]), [
+    let back = applyChanges(applyChanges(approved, [del('primary')]), [
       { scope: S, id: 'primary', kind, to: '1' },
     ])
+    if (kind === 'reappear') {
+      // EG-14b: not a grounded artifact until its dependencies are declared.
+      assert.deepEqual(evaluateAlternatives(back).fresh, ['mirror', 'dashboard'])
+      back = rewireInputs(back, { id: 'primary', groups: [] })
+    }
     const res = evaluateAlternatives(back)
     // The restored node itself is a current, grounded artifact.
     assert.deepEqual(res.fresh, ['primary', 'mirror', 'dashboard'])
@@ -276,6 +289,7 @@ test('EG-09: every deletion and return is a new incarnation; an old re-verificat
     deletedFromVersion: '1',
     generation: 1,
     inputs: [],
+    formerInputs: [],
   })
   assert.deepEqual(validateSnapshot(g).tombstones, [
     { id: 'data', deletedFromVersion: '1', tombstoneAt: null, confirmed: true, generation: 1 },
@@ -288,7 +302,11 @@ test('EG-09: every deletion and return is a new incarnation; an old re-verificat
     res.restoredInputEdges.map((e) => [e.consumedGeneration, e.currentGeneration, e.restoration]),
     [[1, 2, 'reappear']],
   )
-  assert.equal(res.affected[0].approvalInvalidated, true)
+  // EG-14b: `data` itself is listed first, because its lineage is not known.
+  assert.deepEqual(res.affected.map((a) => [a.id, a.approvalInvalidated]), [
+    ['data', false],
+    ['plot', true],
+  ])
 })
 
 // ---------------------------------------------------------------------------
@@ -550,8 +568,16 @@ test('EG-09: applyChanges applies every kind atomically and never mutates', () =
     complete: true,
     nodes: [
       { scope: S, id: 'a', version: '2', inputs: [] },
-      { scope: S, id: 'b', state: 'deleted', deletedFromVersion: '1', inputs: [] },
-      { scope: S, id: 'c', version: '3', generation: 1, restoration: 'restore', inputs: [] },
+      {
+        scope: S,
+        id: 'b',
+        state: 'deleted',
+        deletedFromVersion: '1',
+        inputs: [],
+        formerInputs: [{ id: 'a', consumedVersion: '1' }],
+      },
+      // The hand-written tombstone of `c` says nothing about its dependencies.
+      { scope: S, id: 'c', version: '3', generation: 1, restoration: 'restore', lineage: 'unresolved', inputs: [] },
       { scope: S, id: 'd', version: '1', inputs: [{ id: 'c', consumedVersion: '1' }] },
     ],
   })

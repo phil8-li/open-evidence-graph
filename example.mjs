@@ -11,6 +11,7 @@ import {
   reconstructAsOf,
   replayCorrections,
   reverifyInputs,
+  rewireInputs,
   validateSnapshot,
 } from './index.js'
 
@@ -156,3 +157,28 @@ const replay = replayCorrections(ledger, [
 ])
 console.log('revision 2 as recorded:', reconstructAsOf(replay.ledger, 2).impact.provenInvalid)
 console.log('revision 2 as corrected:', reconstructAsOf(replay.ledger, 2, { knownAt: 5 }).impact.provenInvalid)
+
+// 8. A derived node that comes back is never a source (EG-14b)
+const lab = {
+  scope: 'lab',
+  complete: true,
+  nodes: [
+    { scope: 'lab', id: 'data', version: '1', inputs: [] },
+    { scope: 'lab', id: 'plot', version: '1', inputs: [{ id: 'data', consumedVersion: '1' }] },
+    { scope: 'lab', id: 'report', version: '1', inputs: [{ id: 'plot', consumedVersion: '1' }] },
+  ],
+}
+const plotDeleted = applyChanges(lab, [{ scope: 'lab', id: 'plot', kind: 'delete', from: '1' }])
+console.log('tombstone of plot:', plotDeleted.nodes[1])
+// The deleted version comes back with the edges it was approved with.
+const plotRestored = applyChanges(plotDeleted, [{ scope: 'lab', id: 'plot', kind: 'restore', to: '1' }])
+console.log(
+  'an edit of data reaches:',
+  validateSnapshot(plotRestored, [{ scope: 'lab', id: 'data', from: '1', to: '2' }]).affected.map((a) => a.id),
+)
+// Something else under the same id: its dependencies are not known, so it needs
+// review until someone declares them.
+const plotReappeared = applyChanges(plotDeleted, [{ scope: 'lab', id: 'plot', kind: 'reappear', to: '1' }])
+console.log('unresolved lineage:', validateSnapshot(plotReappeared).unresolvedLineageNodes)
+const plotRewired = rewireInputs(plotReappeared, { id: 'plot', inputs: [{ id: 'data', consumedVersion: '1' }] })
+console.log('after rewireInputs:', validateSnapshot(plotRewired).affected.map((a) => [a.id, a.causes]))

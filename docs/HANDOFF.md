@@ -1,12 +1,11 @@
 # Open Evidence Graph — engineering handoff
 
-**State.** EG-01 through EG-13 are implemented. Package version `0.2.0`. Zero runtime dependencies; modular ESM under `src/`, re-exported by [index.js](../index.js), with strict NodeNext declarations in [index.d.ts](../index.d.ts). Nothing has been pushed, tagged or published.
+**State.** EG-01 through EG-13 and EG-14b are implemented. Package version `0.3.0`. Zero runtime dependencies; modular ESM under `src/`, re-exported by [index.js](../index.js), with strict NodeNext declarations in [index.d.ts](../index.d.ts). `main` is at `3ec04fd` (0.2.0) and its CI passed on 2026-12-23. Version 0.3.0 is on a review branch. No tag was made after `v0.1.0`, and nothing is published.
 
 | Branch | Base | Contents |
 | --- | --- | --- |
-| `main` | | EG-01..EG-07 (`c232beb`) |
-| `feat/eg-08-first-class-tombstones` | `main` | EG-08 |
-| `feat/eg-09-13-restoration-history-explorer` | the EG-08 branch | EG-09..EG-13, explorer, docs, version `0.2.0` |
+| `main` | | EG-01..EG-13, version `0.2.0` (`3ec04fd`) |
+| `feat/eg-14-per-node-evidence-and-lineage` | `main` | EG-14b, version `0.3.0` |
 
 **Reproduce and verify.**
 
@@ -19,7 +18,7 @@ npm pack --dry-run
 node demo/serve.mjs
 ~~~
 
-Verified on Linux x64 with Node `v22.12.0`, `v22.23.2` and `v24.23.0`: `138/138` tests, the example, the benchmark, the packed tarball in a clean ESM consumer, and a strict TypeScript NodeNext consumer with `exactOptionalPropertyTypes`. What was not run is listed in [testing](TESTING.md#what-was-run).
+0.2.0 was verified on Linux x64 with Node `v22.12.0`, `v22.23.2` and `v24.23.0`: `138/138` tests, the example, the benchmark, the packed tarball in a clean ESM consumer, and a strict TypeScript NodeNext consumer with `exactOptionalPropertyTypes`. 0.3.0 was verified on macOS arm64. What was run, and what was not, is listed in [testing](TESTING.md#what-was-run).
 
 ## Where things are
 
@@ -30,8 +29,8 @@ Verified on Linux x64 with Node `v22.12.0`, `v22.23.2` and `v24.23.0`: `138/138`
 | `src/versioned.js` | `validateSnapshot` (EG-05, 08, 09) |
 | `src/alternatives.js` | `evaluateAlternatives`: both fixed points, proven-invalid, grounding (EG-06, 08, 09, 10) |
 | `src/explain.js` | `iterateCausalPaths`, `explainImpact` (EG-07, 08, 09) |
-| `src/lifecycle.js` | Working snapshots; `applyDeletion`, `applyChanges`, `reverifyInputs`, `migrateToTombstoneSnapshot` |
-| `src/history.js` | Ledger, as-of reconstruction, comparison, correction replay, verification (EG-13) |
+| `src/lifecycle.js` | Working snapshots; `applyDeletion`, `applyChanges`, `reverifyInputs`, `rewireInputs`, `migrateToTombstoneSnapshot`; the lineage rules (EG-14b) |
+| `src/history.js` | Ledger, as-of reconstruction, comparison, correction replay, verification (EG-13); migration of 0.2 ledgers (EG-14b) |
 | `demo/` | Explorer (EG-11). `demo/model.js` is DOM-free and tested in Node |
 | `prototypes/` | The rejected design and the experiment script (EG-12). Not packed, not imported by `src/` |
 | `test/` | One file per ticket from EG-08 on. `index.test.js` holds EG-01..07 and is unchanged since 0.1 |
@@ -42,7 +41,8 @@ Verified on Linux x64 with Node `v22.12.0`, `v22.23.2` and `v24.23.0`: `138/138`
 2. **Deletion (EG-08).** A deleted node is a root. Traversal claims everything downstream of deletions first, so those witnesses end at the deleted node. Edges into a tombstone are their own class. A confirmed absent prerequisite is `provenInvalid`; a version change is not.
 3. **Restoration (EG-09).** A node that comes back has a higher `generation`. An edge approved against an earlier generation is `restoredInput` and its approval is invalid until `reverifyInputs`.
 4. **Alternatives (EG-10).** Four disjoint node classes and one grounding step per fresh node.
-5. **History (EG-13).** The ledger folds events over working snapshots from `src/lifecycle.js` and summarizes each point with the evaluators. Corrections are events; `knownAt` selects which ones a view sees.
+5. **Lineage (EG-14b).** A tombstone records what the node depended on. Only a `restore` to exactly that version puts it back. Any other return is `lineage: 'unresolved'`, which every evaluator treats as "never a source" and only `rewireInputs` resolves.
+6. **History (EG-13).** The ledger folds events over working snapshots from `src/lifecycle.js` and summarizes each point with the evaluators. Corrections are events; `knownAt` selects which ones a view sees.
 
 Design reasoning and rejected alternatives are in [architecture](ARCHITECTURE.md). Upgrade steps are in [migration](MIGRATION.md).
 
@@ -55,7 +55,7 @@ A separate reviewer agent, which did not write the code, attacked EG-08..EG-13 t
 | F1: an edge claiming a later generation than the tombstone matched the restored node, so a consumer was cleared without re-verification | high | fixed: the new generation is above every claim |
 | F2: the standard shape clears a restoration once applied | medium | documented limit, pinned |
 | F3: a snapshot with only tombstones lost its shape in `applyChanges` | low | fixed |
-| F4: delete then restore turns a stale derived node into a source | low | documented limit, pinned |
+| F4: delete then restore turns a stale derived node into a source | low | documented limit in 0.2; fixed by EG-14b |
 | F5: a deeply nested or cyclic event payload overflowed the stack | low | fixed: depth-bounded copy, `invalid event` |
 | F6: appending to a deserialized ledger froze and aliased the caller's objects | low | fixed |
 | F7: the impact summary classified an unreferenced tombstone differently per shape | low | fixed |
@@ -68,11 +68,12 @@ The fixes were not reviewed a second time.
 
 ## Residual risks and known limitations
 
-- **CI has not run.** `.github/workflows/ci.yml` lists Node `22.12.0`, `22` and `24`. Local runs covered `v22.12.0`, `v22.23.2` and `v24.23.0` on Linux only.
+- **CI ran on `main` only.** The push workflow passed on `ubuntu-latest` with Node `22.12.0`, `22` and `24` at `3ec04fd` on 2026-12-23. The 0.3.0 branch has local runs only.
 - **The explorer was checked by its model tests and headless Chrome screenshots only.** No screen reader, no Firefox or Safari, no real pointer or touch input.
 - **One snapshot cannot hold a confirmed deletion next to an unknown version.** `version: null` needs `complete: false`, and an incomplete manifest reports every tombstone as unconfirmed and proves nothing (EG-14).
 - **The generation is the only proof that a node came back.** `applyChanges` and the ledger maintain it. A hand-written live node with the old generation erases it, and one snapshot cannot reveal that.
-- **A restored node comes back with no dependencies.** A stale derived node that is deleted and restored is a source afterwards, and so fresh, until its dependencies are declared again with `rewire`. Its consumers are still flagged. Pinned in `test/eg-review-regressions.test.js` (F4).
+- **A node that 0.2 already restored looks like a source in a stored snapshot.** 0.3 cannot tell the two apart, and reads it as 0.2 did. `migrateToTombstoneSnapshot(graph, { unresolvedRestorations: true })` marks such nodes; the caller has to ask for it. A ledger does not have this gap: its migration marks them.
+- **A migrated ledger does not rebuild lost dependencies.** The reviewer declares them with `rewire`, even where the older events would show them.
 - **The standard shape records no approvals.** An applied update or restoration leaves nothing to flag in a standard snapshot or ledger (F2). Use the versioned or alternatives shape when approvals must be tracked.
 - **`provenInvalid` is about the declared derivation, not the artifact's content.** It says the recorded inputs cannot all exist. It does not say the artifact is wrong.
 - **Corrections are order-sensitive.** Each correction must leave a history that replays, so a dependent event has to be corrected before the event it depends on. The failure is a fixed `invalid correction` with no hint about which later event broke.

@@ -91,7 +91,15 @@ function fromScratch(ledger, revision, knownAt = revision) {
     } else if (e.type === 'rewire') {
       const key = e.groups !== undefined ? 'groups' : 'inputs'
       g = applyChanges(
-        { ...g, nodes: g.nodes.map((n) => (n.id === e.id ? { ...n, [key]: e[key] } : n)) },
+        {
+          ...g,
+          // Declaring the dependencies again also resolves an unresolved lineage (EG-14b).
+          nodes: g.nodes.map((n) => {
+            if (n.id !== e.id) return n
+            const { lineage, ...rest } = n
+            return { ...rest, [key]: e[key] }
+          }),
+        },
         [],
       )
     } else if (e.type === 'coverage') {
@@ -116,7 +124,7 @@ function assertBitForBit(ledger, label) {
 
 test('EG-13: a ledger reconstructs the snapshot and impact as of any revision', () => {
   let ledger = createHistoryLedger(pipeline())
-  assert.equal(ledger.format, 'open-evidence-graph/history@1')
+  assert.equal(ledger.format, 'open-evidence-graph/history@2')
   assert.equal(ledger.shape, 'alternatives')
   assert.deepEqual(ledger.events, [])
   ledger = appendHistory(ledger, [

@@ -106,6 +106,8 @@ const REASON_TEXT = Object.freeze({
   restoredInput:
     'A direct input came back as a new incarnation. The earlier approval was given against the previous one.',
   restoredUpstream: 'A node further upstream came back as a new incarnation.',
+  unresolvedLineage:
+    'The dependencies of this node are not known, so it does not count as a source. Declare its dependencies, or declare that it has none.',
   regainedVisibility: 'A node whose version was unknown is observed again. That is not a new incarnation.',
   lostVisibility: 'The current version of a node can no longer be observed.',
   transitive: 'It is downstream of a changed node.',
@@ -125,6 +127,7 @@ const REASON_SHORT = Object.freeze({
   restoredNode: 'came back',
   restoredInput: 'input came back',
   restoredUpstream: 'upstream came back',
+  unresolvedLineage: 'dependencies not known',
   regainedVisibility: 'visible again',
   lostVisibility: 'visibility lost',
   transitive: 'downstream of a change',
@@ -150,7 +153,13 @@ const DEFINITE_REASONS = new Set([
   'restoredNode',
   'restoredInput',
 ])
-const UNKNOWN_REASONS = new Set(['unknownVersionEdge', 'incompleteCoverage', 'lostVisibility', 'danglingReference'])
+const UNKNOWN_REASONS = new Set([
+  'unknownVersionEdge',
+  'incompleteCoverage',
+  'lostVisibility',
+  'danglingReference',
+  'unresolvedLineage',
+])
 
 // ── Failures ─────────────────────────────────────────────────────────────────
 
@@ -492,7 +501,8 @@ export const PASTE_EXAMPLES = Object.freeze({
 // ── Sessions ─────────────────────────────────────────────────────────────────
 
 const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
-const HISTORY_FORMAT = 'open-evidence-graph/history@1'
+const HISTORY_FORMAT = 'open-evidence-graph/history@2'
+const HISTORY_FORMAT_V1 = 'open-evidence-graph/history@1'
 
 function sessionFrom(meta, ledger, replay, defaults) {
   const head = ledger.events.length
@@ -562,10 +572,14 @@ export function createSessionFromText(text) {
   }
   const meta = { id: 'pasted', kind: 'pasted', title: 'Pasted snapshot', summary: 'Loaded from pasted JSON.' }
 
-  if (isRecord(value) && value.format === HISTORY_FORMAT) {
+  if (isRecord(value) && (value.format === HISTORY_FORMAT || value.format === HISTORY_FORMAT_V1)) {
     if (Array.isArray(value.events) && value.events.length > HARD_CAPS.revisions) {
       throw new DemoFailure('demo', `history longer than the demo cap of ${HARD_CAPS.revisions} revisions`)
     }
+    // A ledger that 0.2 recorded is migrated on load: its recorded answers stay,
+    // and one appended event marks where the current rules start.
+    const legacy = value.format === HISTORY_FORMAT_V1 && Array.isArray(value.events)
+    if (legacy) value = callLibrary(() => lib.migrateHistoryLedger(value))
     // Reconstructing the baseline and the head makes the library validate the
     // ledger. The full replay check stays behind the "Verify ledger" button.
     const head = callLibrary(() => {
@@ -574,7 +588,8 @@ export function createSessionFromText(text) {
       lib.reconstructAsOf(value, value.events.length)
       return value.events.length
     })
-    return sessionFrom({ ...meta, title: 'Pasted history ledger' }, value, null, { revision: head })
+    const title = legacy ? 'Pasted history ledger, migrated from 0.2' : 'Pasted history ledger'
+    return sessionFrom({ ...meta, title }, value, null, { revision: head })
   }
 
   const wrapped = isRecord(value) && Object.hasOwn(value, 'snapshot')
@@ -866,6 +881,8 @@ function describeEvent(event) {
       return `rewire the dependencies of ${clip(String(event.id), 48)}`
     case 'coverage':
       return event.complete ? 'manifest declared complete' : 'manifest declared incomplete'
+    case 'migration':
+      return 'ledger migrated from version 0.2'
     case 'correction':
       return event.replacement === null
         ? `correction: void revision ${event.corrects}`
@@ -1764,7 +1781,10 @@ function buildExplanation(session, an, state, index) {
     facts.push({ label: 'Last version', value: typeof node.deletedFromVersion === 'string' ? `v${node.deletedFromVersion}` : 'unknown' })
   } else {
     facts.push({ label: 'Version', value: typeof node.version === 'string' ? `v${node.version}` : 'unknown (not observable)' })
-    facts.push({ label: 'Depends on', value: count(an.inputs[index].length, 'node') })
+    facts.push({
+      label: 'Depends on',
+      value: node.lineage === 'unresolved' ? 'not known' : count(an.inputs[index].length, 'node'),
+    })
   }
   facts.push({ label: 'Consumed by', value: count(an.consumers[index].length, 'node') })
   if (Number.isInteger(node.generation) && node.generation > 0) {

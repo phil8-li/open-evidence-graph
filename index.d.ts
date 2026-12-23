@@ -313,6 +313,7 @@ export type LegacyNodeShape = {
   readonly state?: undefined
   readonly generation?: undefined
   readonly restoration?: undefined
+  readonly lineage?: undefined
 }
 
 export type DanglingReferencePolicy = 'reject' | 'report'
@@ -361,8 +362,9 @@ export type EffectiveChange =
   | EffectiveVisibilityChange
 
 /**
- * A node that existed and was removed. It has no current version and no
- * dependencies. The same tombstone is valid in all three snapshot shapes.
+ * A node that existed and was removed. It has no current version and no live
+ * dependencies. A tombstone without a dependency record is valid in all three
+ * snapshot shapes.
  */
 export type Tombstone = {
   readonly scope: string
@@ -375,6 +377,15 @@ export type Tombstone = {
   readonly version?: null | undefined
   readonly inputs?: readonly [] | undefined
   readonly groups?: readonly [] | undefined
+  /**
+   * EG-14b: what the deleted version depended on, as it was approved. Written by
+   * `applyDeletion`, `applyChanges` and ledger events; never traversed. An empty
+   * list says that the node was a source. Absent means that nobody recorded it.
+   */
+  readonly formerInputs?: readonly (string | VersionedLifecycleInput)[] | undefined
+  /** EG-14b: `formerInputs` in the alternatives shape. A tombstone has at most one of the two. */
+  readonly formerGroups?: readonly LifecycleDependencyGroup[] | undefined
+  readonly lineage?: undefined
   /** EG-09: generation of the incarnation that was deleted. Absent means 0. */
   readonly generation?: number | undefined
 }
@@ -385,6 +396,12 @@ export type LiveNodeState = {
   readonly generation?: number | undefined
   /** EG-09: how the current incarnation came back. Requires `generation >= 1`. */
   readonly restoration?: RestorationKind | undefined
+  /**
+   * EG-14b: `'unresolved'` says that this node's dependencies are not known. It
+   * declares none, always needs review, and never grounds anything. Only
+   * `rewireInputs` (or a ledger `rewire` event) resolves it.
+   */
+  readonly lineage?: 'unresolved' | undefined
 }
 
 export type LifecycleGraph = {
@@ -489,6 +506,7 @@ export type LifecycleImpactCause =
   | RestorationCause
   | 'proposedChange'
   | 'danglingReference'
+  | 'unresolvedLineage'
   | 'transitive'
 
 export type LifecycleAffectedNode = {
@@ -505,6 +523,8 @@ export type LifecycleImpactResult = {
   readonly danglingReferences?: DanglingEdge[]
   /** EG-09: present only when the call proposes a restoration or reappearance. */
   readonly restorations?: RestorationRecord[]
+  /** EG-14b: present only when the snapshot holds a node whose dependencies are not known. */
+  readonly unresolvedLineageNodes?: string[]
 }
 
 export type LifecycleImpactCauseKind =
@@ -512,6 +532,7 @@ export type LifecycleImpactCauseKind =
   | DeletionCause
   | 'danglingReference'
   | 'restoredNode'
+  | 'unresolvedLineage'
   | 'restoredInput'
   | 'regainedVisibility'
   | 'lostVisibility'
@@ -558,6 +579,8 @@ export type LifecycleSnapshotValidationResult = {
   /** EG-09: edges into a node that came back. Disjoint from every other edge list. */
   readonly restoredInputEdges?: RestoredInputEdge[]
   readonly hasRestoredInputs?: boolean
+  /** EG-14b: present only when the snapshot holds a node whose dependencies are not known. */
+  readonly unresolvedLineageNodes?: string[]
   readonly snapshotImpact: LifecycleVersionedImpactNode[]
   readonly proposedChanges: EffectiveChange[]
   readonly affected: LifecycleVersionedImpactNode[]
@@ -568,6 +591,7 @@ export type LifecycleAlternativeImpactReason =
   | DeletionCause
   | 'danglingReference'
   | 'restoredNode'
+  | 'unresolvedLineage'
   | 'restoredInput'
   | 'regainedVisibility'
   | 'lostVisibility'
@@ -629,6 +653,8 @@ export type LifecycleAlternativeEvaluationResult = {
    * with no dependencies in finitely many steps, so a cycle never supports itself.
    */
   readonly grounding?: GroundingStep[]
+  /** EG-14b: present only when the snapshot holds a node whose dependencies are not known. */
+  readonly unresolvedLineageNodes?: string[]
 }
 
 export type LifecycleCausalPath = CausalPath & {
@@ -698,6 +724,12 @@ export type TombstoneMigrationOptions = {
     | undefined
   /** Fake version labels that earlier callers stored on deleted nodes. */
   readonly sentinelVersions?: readonly string[] | undefined
+  /**
+   * EG-14b: mark every node that came back and declares no dependencies as
+   * `lineage: 'unresolved'`. For snapshots written by 0.2, which dropped the
+   * dependencies of a deleted node. Default `false`.
+   */
+  readonly unresolvedRestorations?: boolean | undefined
 }
 
 export type MigratedTombstone = {
@@ -746,7 +778,12 @@ export type RestorationKind = 'restore' | 'reappear'
 /** `restoredNode`: the node itself came back. `restoredInput`: a direct input did. */
 export type RestorationCause = 'restoredNode' | 'restoredInput' | 'restoredUpstream'
 
-/** The deleted node is brought back as the same thing (for example from a backup). */
+/**
+ * The deleted node is brought back as the same thing (for example from a backup).
+ * When `to` is the deleted version and the tombstone records its dependencies,
+ * they come back exactly as they were approved. Otherwise the node comes back
+ * with `lineage: 'unresolved'` (EG-14b).
+ */
 export type RestoreChange = {
   readonly scope: string
   readonly id: string
@@ -755,7 +792,10 @@ export type RestoreChange = {
   readonly from?: never
 }
 
-/** Something appears again under the id of a deleted node. No continuity is claimed. */
+/**
+ * Something appears again under the id of a deleted node. No continuity is
+ * claimed, so it always comes back with `lineage: 'unresolved'` (EG-14b).
+ */
 export type ReappearChange = {
   readonly scope: string
   readonly id: string
@@ -864,6 +904,32 @@ export function reverifyInputs(
   request: ReverifyRequest,
 ): LifecycleVersionedGraph
 
+// EG-14b: Dependencies of a node that came back
+
+export type RewireRequest = {
+  /** The live node whose dependencies are declared. */
+  readonly id: string
+  /** Standard and versioned snapshots. An empty list says that the node is a source. */
+  readonly inputs?: readonly (string | VersionedLifecycleInput)[] | undefined
+  /** Alternatives snapshots. An empty list says that the node is a source. */
+  readonly groups?: readonly LifecycleDependencyGroup[] | undefined
+}
+
+/**
+ * State what a live node depends on, replacing what it declared before. This is
+ * the only way to resolve `lineage: 'unresolved'`. Each edge is an approval of
+ * the version and generation it names.
+ */
+export function rewireInputs(
+  graph: LifecycleAlternativeGraph,
+  request: RewireRequest,
+): LifecycleAlternativeGraph
+export function rewireInputs(
+  graph: LifecycleVersionedGraph,
+  request: RewireRequest,
+): LifecycleVersionedGraph
+export function rewireInputs(graph: LifecycleGraph, request: RewireRequest): LifecycleGraph
+
 // EG-13: Append-only history ledger and as-of reconstruction
 
 export type HistorySnapshot = LifecycleGraph | LifecycleVersionedGraph | LifecycleAlternativeGraph
@@ -885,7 +951,7 @@ export type HistoryStateEventInput =
       readonly nodes: HistorySnapshot['nodes']
       readonly label?: string | undefined
     }
-  /** A live node's dependencies were replaced. */
+  /** A live node's dependencies were replaced. Also resolves an unresolved lineage. */
   | {
       readonly type: 'rewire'
       readonly id: string
@@ -913,16 +979,39 @@ export type HistoryCorrectionInput = {
 
 export type HistoryEventInput = HistoryStateEventInput | HistoryCorrectionInput
 
-export type HistoryEvent = HistoryEventInput & { readonly revision: number }
+/** Written by `migrateHistoryLedger` only. Revisions before it were recorded by 0.2. */
+export type HistoryMigrationEvent = {
+  readonly type: 'migration'
+  readonly from: 'open-evidence-graph/history@1'
+}
+
+export type HistoryEvent = (HistoryEventInput | HistoryMigrationEvent) & { readonly revision: number }
 
 /** Plain frozen JSON. Revision 0 is the baseline; event `n` produces revision `n`. */
 export type HistoryLedger = {
-  readonly format: 'open-evidence-graph/history@1'
+  readonly format: 'open-evidence-graph/history@2'
   readonly checkpointInterval: number
   readonly shape: 'standard' | 'versioned' | 'alternatives'
   readonly baseline: HistorySnapshot
   readonly events: readonly HistoryEvent[]
 }
+
+/** A ledger stored by 0.2. Every history function but `migrateHistoryLedger` refuses it. */
+export type HistoryLedgerV1 = {
+  readonly format: 'open-evidence-graph/history@1'
+  readonly checkpointInterval: number
+  readonly shape: 'standard' | 'versioned' | 'alternatives'
+  readonly baseline: HistorySnapshot
+  readonly events: readonly (HistoryEventInput & { readonly revision: number })[]
+}
+
+/**
+ * EG-14b: upgrade a ledger that 0.2 recorded, by appending one `migration`
+ * event. Views up to the old head still give the answer 0.2 gave, marked
+ * `recordedUnder`. In every later view a node that came back has unresolved
+ * lineage until it is rewired. A current ledger is returned unchanged.
+ */
+export function migrateHistoryLedger(ledger: HistoryLedger | HistoryLedgerV1): HistoryLedger
 
 export type HistoryLedgerOptions = {
   /** Revisions between cached checkpoints. Default 64. */
@@ -968,6 +1057,8 @@ export type HistoryImpactSummary = {
   readonly fresh: string[] | null
   readonly tombstones: string[]
   readonly approvalInvalidated: string[]
+  /** EG-14b: nodes whose dependencies are not known. Present only when there are any. */
+  readonly unresolvedLineage?: string[]
 }
 
 export type AppliedCorrection = {
@@ -984,6 +1075,11 @@ export type HistoryPoint = {
   readonly snapshot: HistorySnapshot
   readonly impact: HistoryImpactSummary
   readonly appliedCorrections: AppliedCorrection[]
+  /**
+   * EG-14b: this answer was recorded by 0.2 and is repeated as it was. 0.2 lost
+   * the dependencies of a node that came back and could call it fresh.
+   */
+  readonly recordedUnder?: 'open-evidence-graph/history@1'
 }
 
 export function reconstructAsOf(
@@ -1003,6 +1099,7 @@ export type HistoryComparison = {
     /** Came back between the two points, by restoration or reappearance. */
     readonly restored: string[]
     readonly versionChanged: { readonly id: string; readonly from: string | null; readonly to: string | null }[]
+    /** Live at both points, with other dependencies or a lineage that became known or unknown. */
     readonly dependenciesChanged: string[]
   }
   readonly impact: {

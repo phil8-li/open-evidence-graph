@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.3.0 — unreleased
+
+Not tagged, not published. Steps to upgrade are in [docs/MIGRATION.md](docs/MIGRATION.md#02-to-03-dependencies-of-a-node-that-comes-back-eg-14b).
+
+### Fixed
+
+- **EG-14b: A derived node that was deleted and restored came back looking like a source.** It could be certified fresh, and an edit of its former inputs did not reach it. A tombstone now records the node's dependencies, and a `restore` to exactly the deleted version puts them back as they were approved. Every other return, and every `reappear`, has `lineage: 'unresolved'` until its dependencies are declared. This is a behavior change and it is on by default.
+
+### Added
+
+- `formerInputs` and `formerGroups` on tombstones, `lineage: 'unresolved'` on live nodes, the cause `unresolvedLineage`, and `unresolvedLineageNodes` in results that have any.
+- `rewireInputs(graph, { id, inputs | groups })`: declare what a live node depends on. The snapshot counterpart of the ledger's `rewire` event.
+- `migrateHistoryLedger(ledger)`: upgrade a ledger that 0.2 recorded without changing any answer 0.2 gave.
+- `migrateToTombstoneSnapshot` option `unresolvedRestorations`, for snapshots in which 0.2 already restored a node.
+- Fixed error `ledger needs migration`.
+
+### Changed
+
+- New ledgers have the format `open-evidence-graph/history@2`. A `history@1` ledger must be migrated first.
+- `compareHistoryPoints` lists a node in `dependenciesChanged` when its lineage became known or unknown.
+- The explorer shows unresolved lineage and migrates a pasted 0.2 ledger.
+
 ## 0.2.0 — 2026-12-23
 
 Not tagged, not published. `0.2.0` covers everything after the tag `v0.1.0` (`597447f`), including EG-05..EG-07, which were merged to `main` without a version bump. No tag was moved and no history was rewritten. See [docs/MIGRATION.md](docs/MIGRATION.md#versions-and-tags).

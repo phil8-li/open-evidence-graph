@@ -6,77 +6,21 @@
 // Trust boundary: never include caller identifiers or input values in Error messages.
 
 import {
+  forEachFormerEdge,
   isNonEmptyCode,
   isOptionalVersion,
   isRecord,
   isTombstoneState,
   nextGeneration,
   normalizeOptionalVersion,
+  parseDeps,
   parseGeneration,
+  parseLineage,
   parseRestoration,
   parseTombstone,
   validateChanges,
   validateGraphShell,
 } from './validation.js'
-
-function parseEdge(inp) {
-  if (!isRecord(inp)) throw new Error('invalid edge')
-  const { id, consumedVersion, consumedGeneration } = inp
-  if (!isNonEmptyCode(id) || !isOptionalVersion(consumedVersion)) throw new Error('invalid edge')
-  return {
-    id,
-    consumedVersion: normalizeOptionalVersion(consumedVersion),
-    consumedGeneration: parseGeneration(consumedGeneration, 'invalid edge'),
-  }
-}
-
-// Dependencies of one live node, validated to the same rules as the evaluators.
-function parseDeps(shape, rawInputs, rawGroups) {
-  if (shape === 'alternatives') {
-    if (!Array.isArray(rawGroups)) throw new Error('invalid node')
-    const consumedByInput = new Map()
-    return rawGroups.map((g) => {
-      if (!isRecord(g)) throw new Error('invalid group')
-      const { mode, inputs } = g
-      if ((mode !== 'all-of' && mode !== 'any-of') || !Array.isArray(inputs) || inputs.length === 0) {
-        throw new Error('invalid group')
-      }
-      const seen = new Set()
-      return {
-        mode,
-        inputs: inputs.map((inp) => {
-          const edge = parseEdge(inp)
-          if (seen.has(edge.id)) throw new Error('invalid group')
-          seen.add(edge.id)
-          const prior = consumedByInput.get(edge.id)
-          if (prior === undefined) {
-            consumedByInput.set(edge.id, edge)
-          } else if (
-            prior.consumedVersion !== edge.consumedVersion ||
-            prior.consumedGeneration !== edge.consumedGeneration
-          ) {
-            throw new Error('invalid group')
-          }
-          return edge
-        }),
-      }
-    })
-  }
-  if (!Array.isArray(rawInputs)) throw new Error('invalid node')
-  const seen = new Set()
-  return rawInputs.map((inp) => {
-    if (shape === 'standard') {
-      if (!isNonEmptyCode(inp)) throw new Error('invalid edge')
-      if (seen.has(inp)) throw new Error('invalid node')
-      seen.add(inp)
-      return inp
-    }
-    const edge = parseEdge(inp)
-    if (seen.has(edge.id)) throw new Error('invalid node')
-    seen.add(edge.id)
-    return edge
-  })
-}
 
 function shapeOfRaw(raw) {
   if (Array.isArray(raw.groups)) return 'alternatives'
@@ -100,6 +44,9 @@ function readRawNode(n) {
     tombstoneAt,
     generation,
     restoration,
+    lineage,
+    formerInputs,
+    formerGroups,
   } = n
   return {
     scope,
@@ -112,6 +59,9 @@ function readRawNode(n) {
     tombstoneAt,
     generation,
     restoration,
+    lineage,
+    formerInputs,
+    formerGroups,
   }
 }
 
@@ -127,14 +77,21 @@ function addNode(ws, raw) {
       deletedFromVersion: raw.deletedFromVersion,
       tombstoneAt: raw.tombstoneAt,
       generation: raw.generation,
+      lineage: raw.lineage,
+      formerInputs: raw.formerInputs,
+      formerGroups: raw.formerGroups,
     })
     if (raw.restoration !== undefined) throw new Error('invalid node')
+    // A restoration puts the record back as live edges, so it must fit the snapshot.
+    const formerShape = tombstone.former === null ? null : tombstone.former.shape
+    if (formerShape !== null && formerShape !== ws.shape) throw new Error('invalid node')
     entry = {
       id: raw.id,
       tombstone,
       version: null,
       generation: tombstone.generation,
       restoration: null,
+      unresolved: false,
       deps: [],
       depKey: Array.isArray(raw.groups) ? 'groups' : Array.isArray(raw.inputs) ? 'inputs' : null,
     }
@@ -152,6 +109,7 @@ function addNode(ws, raw) {
       version: normalizeOptionalVersion(raw.version),
       generation,
       restoration: parseRestoration(raw.restoration, generation),
+      unresolved: parseLineage(raw, raw.inputs, raw.groups),
       deps: parseDeps(ws.shape, raw.inputs, raw.groups),
       depKey: ws.shape === 'alternatives' ? 'groups' : 'inputs',
     }
@@ -165,12 +123,15 @@ function addNode(ws, raw) {
 }
 
 function inputIdsOf(ws, entry) {
-  if (entry.tombstone !== null) return []
-  if (ws.shape === 'standard') return entry.deps
-  if (ws.shape === 'versioned') return entry.deps.map((e) => e.id)
+  return entry.tombstone !== null ? [] : depIds(ws.shape, entry.deps)
+}
+
+function depIds(shape, deps) {
+  if (shape === 'standard') return deps
+  if (shape === 'versioned') return deps.map((e) => e.id)
   const out = []
   const seen = new Set()
-  for (const g of entry.deps) {
+  for (const g of deps) {
     for (const e of g.inputs) {
       if (seen.has(e.id)) continue
       seen.add(e.id)
@@ -206,16 +167,20 @@ export function readSnapshot(graph, changes, invalidChangesMessage, options = {}
   if (shape === null) {
     // No live node declares an edge. A tombstone written with `groups: []`
     // still says which shape the snapshot has.
+    // So does what a tombstone remembers of its former dependencies.
     for (const raw of rawNodes) {
-      if (raw.tombstone && Array.isArray(raw.groups)) shape = 'alternatives'
+      if (!raw.tombstone) continue
+      if (Array.isArray(raw.groups) || Array.isArray(raw.formerGroups)) shape = 'alternatives'
+      else if (shape === null) shape = shapeOfRaw({ inputs: raw.formerInputs })
     }
   }
   if (options.shapeHint !== undefined) {
     if (shape !== null && shape !== options.shapeHint) throw new Error('invalid node')
     shape = options.shapeHint
   }
-  // A snapshot with no edges at all is read as versioned.
-  if (shape === null) shape = 'versioned'
+  // A snapshot with no edges at all is read as versioned, unless the request
+  // that comes with it names the shape.
+  if (shape === null) shape = options.defaultShape ?? 'versioned'
   const ws = {
     scope,
     complete,
@@ -245,6 +210,12 @@ function writeEdge(e) {
   return out
 }
 
+function writeDeps(ws, deps) {
+  if (ws.shape === 'standard') return deps.slice()
+  if (ws.shape === 'versioned') return deps.map(writeEdge)
+  return deps.map((g) => ({ mode: g.mode, inputs: g.inputs.map(writeEdge) }))
+}
+
 function writeNode(ws, entry) {
   if (entry.tombstone !== null) {
     const t = entry.tombstone
@@ -252,18 +223,16 @@ function writeNode(ws, entry) {
     if (t.tombstoneAt !== null) node.tombstoneAt = t.tombstoneAt
     if (t.generation > 0) node.generation = t.generation
     node[entry.depKey ?? (ws.shape === 'alternatives' ? 'groups' : 'inputs')] = []
+    if (t.former !== null) {
+      node[ws.shape === 'alternatives' ? 'formerGroups' : 'formerInputs'] = writeDeps(ws, t.former.deps)
+    }
     return node
   }
   const node = { scope: ws.scope, id: entry.id, version: entry.version }
   if (entry.generation > 0) node.generation = entry.generation
   if (entry.restoration !== null) node.restoration = entry.restoration
-  if (ws.shape === 'alternatives') {
-    node.groups = entry.deps.map((g) => ({ mode: g.mode, inputs: g.inputs.map(writeEdge) }))
-  } else if (ws.shape === 'standard') {
-    node.inputs = entry.deps.slice()
-  } else {
-    node.inputs = entry.deps.map(writeEdge)
-  }
+  if (entry.unresolved) node.lineage = 'unresolved'
+  node[ws.shape === 'alternatives' ? 'groups' : 'inputs'] = writeDeps(ws, entry.deps)
   return node
 }
 
@@ -276,9 +245,41 @@ export function writeSnapshot(ws) {
   return graph
 }
 
+// EG-14b. The dependencies a returning node gets back, or `null` when they are
+// not known. Only a `restore` of exactly the version whose dependencies were
+// recorded has any: another version may have been built from something else, and
+// a `reappear` claims no continuity with what was deleted. Never inferred from
+// the id.
+function reinstatedDeps(c, tombstone) {
+  if (c.kind !== 'restore' || tombstone.former === null) return null
+  return c.to === tombstone.deletedFromVersion ? tombstone.former.deps : null
+}
+
+// How a deletion and a return treat dependencies (EG-13, EG-14b).
+//   `current`: a tombstone records them, a restoration reinstates them.
+//   `recorded-v1`: exactly what 0.2 did. Both drop them, and the returning node
+//     is left looking like a source. Used only to read back an answer 0.2 gave.
+//   `distrust-v1`: the same history as 0.3 reads it now. Nothing was recorded,
+//     so a returning node has unresolved lineage.
+export const LINEAGE_RULES = Object.freeze({
+  current: 'current',
+  recordedV1: 'recorded-v1',
+  distrustV1: 'distrust-v1',
+})
+
+// 0.2 left a returned node without dependencies and without a word about it. In
+// data that 0.2 wrote, that is the only trace of the lost dependencies.
+export function markReturnedWithoutDeps(ws, entries = ws.entries) {
+  for (const entry of entries) {
+    if (entry.tombstone === null && entry.restoration !== null && entry.deps.length === 0) {
+      entry.unresolved = true
+    }
+  }
+}
+
 // Validate every change against the current state, then apply them all.
 // Nothing is mutated when any change is invalid.
-export function applyChangesInPlace(ws, changes) {
+export function applyChangesInPlace(ws, changes, rules = LINEAGE_RULES.current) {
   if (!Array.isArray(changes)) throw new Error('invalid change')
   const { effectiveChanges } = validateChanges(
     ws.scope,
@@ -300,9 +301,21 @@ export function applyChangesInPlace(ws, changes) {
       }
     }
     for (const entry of ws.entries) {
-      if (entry.tombstone !== null) continue
-      if (ws.shape === 'alternatives') for (const g of entry.deps) g.inputs.forEach(visit)
+      // An approval that a tombstone remembers may be reinstated, now or later,
+      // so the new generation has to be above that claim too.
+      if (entry.tombstone !== null) forEachFormerEdge(entry.tombstone, visit)
+      else if (ws.shape === 'alternatives') for (const g of entry.deps) g.inputs.forEach(visit)
       else entry.deps.forEach(visit)
+    }
+  }
+  if (!ws.reportDangling) {
+    for (const c of effectiveChanges) {
+      if (c.kind !== 'restore') continue
+      const deps = reinstatedDeps(c, ws.byId.get(c.id).tombstone)
+      if (deps === null) continue
+      for (const inputId of depIds(ws.shape, deps)) {
+        if (!ws.byId.has(inputId)) throw new Error('unresolved edge')
+      }
     }
   }
   for (const c of effectiveChanges) {
@@ -313,19 +326,30 @@ export function applyChangesInPlace(ws, changes) {
         deletedFromVersion: c.from,
         tombstoneAt: c.tombstoneAt,
         generation: entry.generation,
+        // The edges as they were approved. A node whose own lineage is not known
+        // leaves no record, because an empty one would call it a source.
+        former:
+          rules !== LINEAGE_RULES.current || entry.unresolved
+            ? null
+            : { shape: entry.deps.length === 0 ? null : ws.shape, deps: entry.deps },
       }
       entry.version = null
       entry.restoration = null
+      entry.unresolved = false
       entry.deps = []
       ws.tombstones.set(c.id, entry.tombstone)
     } else if (c.kind === 'restore' || c.kind === 'reappear') {
       // A node that comes back is a new incarnation. Approvals recorded against
       // the old one do not carry over, even when the version string is the same.
+      // Its own dependencies come back exactly as they were approved, never
+      // refreshed: what happened to an input in the meantime shows on the edge.
+      const deps = rules === LINEAGE_RULES.current ? reinstatedDeps(c, entry.tombstone) : null
       entry.generation = nextGeneration(entry.tombstone.generation, highestConsumed.get(c.id))
       entry.restoration = c.kind
       entry.tombstone = null
       entry.version = c.to
-      entry.deps = []
+      entry.unresolved = deps === null && rules !== LINEAGE_RULES.recordedV1
+      entry.deps = deps ?? []
       entry.depKey = ws.shape === 'alternatives' ? 'groups' : 'inputs'
       ws.tombstones.delete(c.id)
     } else if (c.kind === 'loseVisibility') {
@@ -404,6 +428,8 @@ export function declareInPlace(ws, nodes) {
   return added.map((entry) => entry.id)
 }
 
+// Replace a live node's dependencies. An empty list is an explicit statement
+// that the node is a source. Either way its lineage is known again (EG-14b).
 export function rewireInPlace(ws, id, rawInputs, rawGroups) {
   const entry = ws.byId.get(id)
   if (entry === undefined || entry.tombstone !== null) throw new Error('invalid node')
@@ -419,6 +445,7 @@ export function rewireInPlace(ws, id, rawInputs, rawGroups) {
     entry.deps = previous
     throw err
   }
+  entry.unresolved = false
 }
 
 export function setCoverageInPlace(ws, complete) {
@@ -433,8 +460,8 @@ export function setCoverageInPlace(ws, complete) {
 }
 
 // EG-08. Apply confirmed deletions to a snapshot. Each deleted node becomes a
-// tombstone in place (declaration order is preserved) and drops its own
-// dependencies. Consumers keep their declared edges, so analysis of the result
+// tombstone in place (declaration order is preserved). Its own dependencies stop
+// being live edges and are recorded on it (EG-14b). Consumers keep their declared edges, so analysis of the result
 // still reports every former consumer through `deletedInputEdges`.
 export function applyDeletion(graph, changes) {
   const ws = readSnapshot(graph, changes, 'invalid change')
@@ -447,7 +474,9 @@ export function applyDeletion(graph, changes) {
 
 // EG-09. Apply any mix of changes and return the next snapshot. An update moves
 // the version and leaves consumer edges alone, so they become stale. A deletion
-// becomes a tombstone. A restoration or reappearance raises the generation.
+// becomes a tombstone that records the node's dependencies. A restoration or
+// reappearance raises the generation. A restoration of the deleted version puts
+// the recorded dependencies back; every other return has unresolved lineage.
 export function applyChanges(graph, changes) {
   const ws = readSnapshot(graph, changes, 'invalid change')
   applyChangesInPlace(ws, changes)
@@ -462,20 +491,42 @@ export function reverifyInputs(graph, request) {
   return writeSnapshot(ws)
 }
 
-const MIGRATION_OPTION_KEYS = new Set(['deleted', 'sentinelVersions'])
+const REWIRE_KEYS = new Set(['id', 'inputs', 'groups'])
+
+// EG-14b. State what a live node depends on, replacing what it declared before.
+// This is the only way to resolve an unresolved lineage: name the dependencies,
+// or pass an empty list to say that the node is a source.
+export function rewireInputs(graph, request) {
+  if (!isRecord(request)) throw new Error('invalid options')
+  for (const key of Object.keys(request)) {
+    if (!REWIRE_KEYS.has(key)) throw new Error('invalid options')
+  }
+  const { id, inputs, groups } = request
+  const ws = readSnapshot(graph, [], 'invalid options', { defaultShape: shapeOfRaw({ inputs, groups }) })
+  rewireInPlace(ws, id, inputs, groups)
+  return writeSnapshot(ws)
+}
+
+const MIGRATION_OPTION_KEYS = new Set(['deleted', 'sentinelVersions', 'unresolvedRestorations'])
 
 // EG-08. Upgrade a pre-tombstone snapshot. `deleted` names nodes the caller
 // confirms were removed: a node still present is replaced in place, a node that
 // was omitted but is still referenced is appended. `sentinelVersions` lists fake
 // version labels (for example '__DELETED__') that earlier callers stored on a
 // deleted node. References that remain unresolved are returned, never guessed.
+// EG-14b: `unresolvedRestorations: true` marks every returned node that declares
+// no dependencies as `lineage: 'unresolved'`. 0.2 dropped the dependencies of a
+// deleted node, so in a snapshot that 0.2 wrote such a node only looks like a source.
 export function migrateToTombstoneSnapshot(graph, options = {}) {
   const ws = readSnapshot(graph, [], 'invalid options')
   if (!isRecord(options)) throw new Error('invalid options')
   for (const key of Object.keys(options)) {
     if (!MIGRATION_OPTION_KEYS.has(key)) throw new Error('invalid options')
   }
-  const { deleted: rawDeleted, sentinelVersions: rawSentinels } = options
+  const { deleted: rawDeleted, sentinelVersions: rawSentinels, unresolvedRestorations } = options
+  if (unresolvedRestorations !== undefined && typeof unresolvedRestorations !== 'boolean') {
+    throw new Error('invalid options')
+  }
   const deleted = rawDeleted === undefined ? [] : rawDeleted
   const sentinels = rawSentinels === undefined ? [] : rawSentinels
   if (!Array.isArray(deleted) || !Array.isArray(sentinels)) throw new Error('invalid options')
@@ -529,9 +580,13 @@ export function migrateToTombstoneSnapshot(graph, options = {}) {
       deletedFromVersion,
       tombstoneAt: decl === undefined ? null : decl.tombstoneAt,
       generation: entry.generation,
+      // The edges here belong to whatever the caller stored under the fake
+      // version or left behind. Nobody recorded them as the deleted version's.
+      former: null,
     }
     entry.version = null
     entry.restoration = null
+    entry.unresolved = false
     entry.deps = []
     created.push({
       id: entry.id,
@@ -550,10 +605,12 @@ export function migrateToTombstoneSnapshot(graph, options = {}) {
         deletedFromVersion: decl.deletedFromVersion,
         tombstoneAt: decl.tombstoneAt,
         generation: 0,
+        former: null,
       },
       version: null,
       generation: 0,
       restoration: null,
+      unresolved: false,
       deps: [],
       depKey: null,
     }
@@ -569,6 +626,8 @@ export function migrateToTombstoneSnapshot(graph, options = {}) {
 
   // An incomplete manifest cannot confirm that anything was removed.
   if (created.length > 0 && !ws.complete) throw new Error('unconfirmed deletion')
+
+  if (unresolvedRestorations === true) markReturnedWithoutDeps(ws)
 
   const unresolvedReferences = []
   for (const entry of ws.entries) {

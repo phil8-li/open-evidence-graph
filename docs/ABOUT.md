@@ -22,6 +22,7 @@ You describe artifacts and what each was built from, as plain JSON. The library 
 | Show me the paths | `explainImpact`, `iterateCausalPaths` |
 | A source was deleted | deletion changes, tombstones, `applyDeletion` |
 | It came back. Is the old approval valid? | No, until `reverifyInputs` |
+| It came back. What does it depend on? | What was recorded when it was deleted, or unresolved until `rewireInputs` |
 | What did the graph look like at revision 7? | `createHistoryLedger`, `reconstructAsOf` |
 | What changed between two revisions? | `compareHistoryPoints` |
 | A past entry was wrong | `replayCorrections` |
@@ -46,4 +47,4 @@ An explorer under `demo/` shows all of it in a browser, locally.
 
 ## Status
 
-Version `0.2.0`, tickets EG-01 to EG-13. MIT licensed. The package is marked `private` so it cannot be published by accident; nothing is on a registry. See the [handoff](HANDOFF.md) for the current state and limits, and the [roadmap](ROADMAP.md) for open tickets.
+Version `0.3.0`, tickets EG-01 to EG-13 and EG-14b. MIT licensed. The package is marked `private` so it cannot be published by accident; nothing is on a registry. See the [handoff](HANDOFF.md) for the current state and limits, and the [roadmap](ROADMAP.md) for open tickets.
