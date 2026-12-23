@@ -13,6 +13,11 @@ jobs:
     name: ${{ matrix.browser }} on Linux
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    # Playwright's own image has the browsers and their system libraries, so no package mirror can slow the job down.
+    # Keep its version equal to the playwright version below.
+    container: mcr.microsoft.com/playwright:v1.53.0-noble
+    env:
+      HOME: /root # Firefox refuses to start as root with another user's home folder
     strategy:
       fail-fast: false
       matrix:
@@ -25,25 +30,16 @@ jobs:
           node-version: '22'
 
       - name: Browser tools (outside the repository)
-        run: |
-          npm install --prefix "$RUNNER_TEMP/browsers" --no-audit --no-fund playwright@1.53.0 axe-core@4.10.3
-          cd "$RUNNER_TEMP/browsers"
-          # The install sometimes hangs without output. Stop it after 4 minutes and try again; the checks below run once.
-          for attempt in 1 2 3; do
-            timeout --kill-after=10 240 npx playwright install --with-deps ${{ matrix.browser }} && break
-            echo "::warning::browser install attempt $attempt did not finish"
-            [ "$attempt" -lt 3 ]
-          done
-          mkdir -p "$RUNNER_TEMP/out"
+        run: npm install --prefix "$RUNNER_TEMP/browsers" --no-audit --no-fund playwright@1.53.0 axe-core@4.10.3
 
       - name: Axe, keyboard, focus, announcements, recovery and the editable preview
         run: >
           node scripts/browser-check.mjs --playwright "$RUNNER_TEMP/browsers" --browsers ${{ matrix.browser }}
-          --shots "$RUNNER_TEMP/out/shots" --out "$RUNNER_TEMP/out/browser-check.json"
+          --shots browser-out/shots --out browser-out/browser-check.json
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: browser-${{ matrix.browser }}
-          path: ${{ runner.temp }}/out
+          path: browser-out
           retention-days: 30
