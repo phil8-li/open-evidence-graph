@@ -28,6 +28,7 @@ export function createEditPanel({ run, undo, redo, reset, exportCopy, discard, s
   let updates = []
   let timer = 0
   let pending = null
+  let unsent = false // typed, but not in the copy yet
 
   // ── Building blocks ────────────────────────────────────────────────────────
 
@@ -91,17 +92,20 @@ export function createEditPanel({ run, undo, redo, reset, exportCopy, discard, s
     const { control, command, value = control.value } = pending
     if (done) pending = null
     held = false
+    unsent = false
     run({ ...command, value }, { done, force: done })
   }
   function typed(control, command) {
     control.addEventListener('input', () => {
       window.clearTimeout(timer)
       pending = { control, command }
+      unsent = true
       if (model.live) timer = window.setTimeout(() => send(false), TYPING_DELAY)
     })
     control.addEventListener('change', () => {
       window.clearTimeout(timer)
       pending = { control, command, value: control.value }
+      unsent = true
       if (pointerDown) held = true
       else send(true)
     })
@@ -406,6 +410,7 @@ export function createEditPanel({ run, undo, redo, reset, exportCopy, discard, s
       window.clearTimeout(timer)
       pending = null
       held = false
+      unsent = false
       for (const slot of [...formProblems.keys()]) if (slot !== 'node') formProblems.delete(slot)
       updates = []
       replace(body, ...buildNode(next.node))
@@ -426,6 +431,7 @@ export function createEditPanel({ run, undo, redo, reset, exportCopy, discard, s
       window.clearTimeout(timer)
       pending = null
       held = false
+      unsent = false
       shape = null
       model = null
       updates = []
@@ -433,5 +439,7 @@ export function createEditPanel({ run, undo, redo, reset, exportCopy, discard, s
       replace(body)
     },
     contains: (node) => panel.contains(node),
+    /** True while typed text has not reached the copy. */
+    waiting: () => unsent,
   }
 }

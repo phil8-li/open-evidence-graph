@@ -240,8 +240,9 @@ textarea {
   border-radius: var(--radius-sm);
 }
 
-/* WebKit lets the text of a long option widen the page. */
+/* WebKit lets the text of a long option widen the page. On Linux it also ignores overflow here, so contain it. */
 select {
+  contain: layout paint;
   overflow: hidden;
   text-overflow: ellipsis;
 }

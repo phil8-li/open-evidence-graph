@@ -1489,7 +1489,7 @@ function setupWorkspaceControls() {
   })
   // Edits live in this page only, so ask before the page goes away with them.
   window.addEventListener('beforeunload', (event) => {
-    if (app.copy !== null && hasEdits(app.copy)) event.preventDefault()
+    if (app.copy !== null && (editPanel.waiting() || hasEdits(app.copy))) event.preventDefault()
   })
 
   // Re-flow the graph when its container changes width.

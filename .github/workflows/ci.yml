@@ -43,8 +43,10 @@ jobs:
           TARBALL="$(ls "$WORK_DIR"/open-evidence-graph-*.tgz)"
 
           # Verify packed files include the optional ledger-file subpath and core stays browser-safe.
-          tar -tzf "$TARBALL" | grep -q '^package/ledger-file\.js$'
-          tar -tzf "$TARBALL" | grep -q '^package/ledger-file\.d\.ts$'
+          # List first: grep -q stops reading early, and GNU tar then fails with a write error.
+          tar -tzf "$TARBALL" > "$WORK_DIR/files.txt"
+          grep -q '^package/ledger-file\.js$' "$WORK_DIR/files.txt"
+          grep -q '^package/ledger-file\.d\.ts$' "$WORK_DIR/files.txt"
 
           CONSUMER="$WORK_DIR/consumer"
           mkdir -p "$CONSUMER"

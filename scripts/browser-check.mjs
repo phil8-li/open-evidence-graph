@@ -123,11 +123,7 @@ async function run(name) {
     if (message.type() === 'error' && !(quiet && /stylesheet|style-src/i.test(message.text()))) problems.push(message.text())
   })
   page.on('pageerror', (error) => problems.push(`page error: ${error.message}`))
-  let asked = 0
-  page.on('dialog', (dialog) => {
-    asked += 1
-    return dialog.accept()
-  })
+  page.on('dialog', (dialog) => dialog.accept())
 
   // ── Helpers ────────────────────────────────────────────────────────────────
   /** Wait inside the page: its timers run in order, so this also holds on a loaded machine. */
@@ -720,19 +716,27 @@ async function run(name) {
     assert.equal((await text('#node-list')).replaceAll(' · selected', ''), edited.replaceAll(' · selected', ''))
   })
   await check('preview: leaving the page with edits asks first', async () => {
-    await go('')
-    await page.click('#edit-open')
-    asked = 0
-    await page.reload()
-    await ready()
-    assert.equal(asked, 0, 'no question without edits')
-    await page.click('#edit-open')
-    await page.click('#edit-version')
-    await page.keyboard.type('9')
-    await settle(550)
-    await page.reload()
-    await ready()
-    assert.equal(asked, 1)
+    // Close the tab as a person does. A scripted reload did not ask in Firefox 139.
+    const leave = async (typed, wait) => {
+      const tab = await context.newPage()
+      const questions = []
+      tab.on('dialog', (dialog) => {
+        questions.push(dialog.type())
+        return dialog.accept()
+      })
+      await tab.goto(`${origin}/demo/`)
+      await tab.click('#edit-open')
+      await tab.click('#edit-version')
+      await tab.keyboard.type(typed)
+      await tab.waitForTimeout(wait)
+      const closed = tab.waitForEvent('close')
+      await tab.close({ runBeforeUnload: true })
+      await closed
+      return questions
+    }
+    assert.deepEqual(await leave('', 0), [], 'no question without edits')
+    assert.deepEqual(await leave('9', 0), ['beforeunload'], 'typed a moment ago, not in the copy yet')
+    assert.deepEqual(await leave('9', 700), ['beforeunload'], 'in the copy')
   })
   await check('preview: dark theme and 320 px', async () => {
     await page.setViewportSize({ width: 320, height: 800 })
