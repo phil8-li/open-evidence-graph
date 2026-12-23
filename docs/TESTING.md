@@ -1,16 +1,36 @@
 # Verification
 
-Run these commands in a clean clone with Node.js 22.12+ or 24 (`.github/workflows/ci.yml` configures both `22` and `24` on `push` to `main`, `pull_request`, and `workflow_dispatch`; CI has not yet executed). No installation is needed to test the core.
+Run these commands in a clean clone with Node.js 22.12 or later. No installation is needed to test the core.
 
 ~~~sh
-npm test
+npm ci                 # installs nothing: there are no dependencies
+npm test               # 138 tests, about 12 s
 node example.mjs
 npm run bench
 npm pack --dry-run
 npm pack
+node demo/serve.mjs    # explorer at http://127.0.0.1:4173/
 ~~~
 
-Install the tarball in an empty ESM project, run the package-name smoke test, and verify declarations with a strict NodeNext TypeScript consumer (`"module": "NodeNext"`, `"moduleResolution": "NodeNext"`, `"strict": true`, `"exactOptionalPropertyTypes": true`, plus 0.1.0 baseline mutability compatibility and non-tautological runtime-shape literal checks against `index.d.ts`). Inspect packed files for unintended data, absolute paths, and private imports.
+Optional deeper runs:
+
+~~~sh
+EG_ORACLE_SCALE=40 node test/eg-08-oracle.test.js   # 48,000 oracle graphs instead of 1,200
+node --expose-gc prototypes/experiment.mjs          # the two-prototype experiment
+~~~
+
+Install the tarball in an empty ESM project, run the package-name smoke test, and verify declarations with a strict NodeNext TypeScript consumer (`"module": "NodeNext"`, `"moduleResolution": "NodeNext"`, `"strict": true`, `"exactOptionalPropertyTypes": true`, plus 0.1.0 baseline mutability compatibility and non-tautological runtime-shape literal checks against `index.d.ts`). The exact script is the last step of [`.github/workflows/ci.yml`](https://github.com/phil8-li/open-evidence-graph/blob/main/.github/workflows/ci.yml). Inspect packed files for unintended data, absolute paths, and private imports.
+
+## What was run
+
+| Environment | Result |
+| --- | --- |
+| Linux x64, Node `v22.23.2` | `npm ci`, `npm test` (138/138), `node example.mjs`, `node bench.mjs`, `npm pack --dry-run`, `npm pack`, the CI consumer step (tarball install, smoke test, runtime-shape check, `tsc` strict NodeNext with `typescript@~5.8.0`), and a second unrelated ESM consumer |
+| Linux x64, Node `v24.23.0` | `npm test` (138/138), `node example.mjs`, the CI consumer step |
+| macOS arm64, Node `v26.8.2` | EG-01..EG-07 only, before this work (36/36) |
+| Linux x64, Node `v22.12.0` (official binary, checksum verified) | `npm test` (138/138), `node example.mjs` |
+| GitHub Actions | configured for Node `22.12.0`, `22`, `24`; not executed, because nothing has been pushed |
+| Explorer in a browser | headless Chrome screenshots only. No screen reader, Firefox or Safari run |
 
 ## Acceptance cases
 
@@ -21,9 +41,15 @@ Install the tarball in an empty ESM project, run the package-name smoke test, an
 
 - **EG-08:** With `data -> plot -> report`, deleting `data` exposes `plot` (`deletedInput`) and `report` (`deletedUpstream`) with witnesses rooted at `data`, computed against the pre-delete snapshot. The post-delete tombstone snapshot gives the same answer. A tombstone is never fresh. Edges into it are `deletedInputEdges`, never stale or unknown. A surviving `any-of` alternative preserves its consumer; a deleted shared prerequisite affects every dependent. An incomplete manifest refuses a deletion and proves nothing. All four failures reproduced on 0.1 are pinned as `EG-08 Gate 1.1` to `Gate 1.4`.
 
+- **EG-09:** A source is deleted and then restored, or reappears, at the identical version string. Its consumer's edge is byte-for-byte what it was when approved, and is reported as `restoredInput` with `versionMatches: true` and `approvalInvalidated: true`. Re-verifying a different node does not clear it. `reverifyInputs` on the consumer does. Regaining visibility at the approved version clears the unknown edge and invalidates nothing.
+- **EG-10:** Named topologies: mixed `all-of` and `any-of` on one node, consumers that approved different versions of one input, overlapping alternatives, missing and unknown inputs, diamonds, and cycles. A two-node cycle with nothing stale is not fresh. A cycle with one grounded way in is fresh, and its grounding chain leads out of the cycle. Every node is in exactly one of four classes.
+- **EG-11:** Each built-in scenario produces a deterministic view-model. The stress scenarios report what was cut. The explanation shown for a selected node equals the library's output. The demo server refuses anything outside its allowlist.
+- **EG-12:** 25,000-node chains run in every API without recursion. A hub with 10,000 consumers is evaluated in linear time and explained in three steps when a target is given. Dense diamonds with 9,960 edges return exactly the path budget and say so. Truncated output is identical on repeated runs.
+- **EG-13:** A ledger reconstructs the snapshot and impact of every revision. Appending never changes an earlier as-recorded answer. A correction is appended, changes only views with a later `knownAt`, and is refused when it would leave a history that cannot replay.
+
 ## Oracle & property verification
 
-`npm test` runs 64 tests: 36 in [`index.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/index.test.js) (EG-01..EG-07, unchanged) and 28 under [`test/`](https://github.com/phil8-li/open-evidence-graph/tree/main/test) (EG-08). Test files are in the source repository and are not included in the consumer tarball.
+`npm test` runs 138 tests in ten files: 36 in [`index.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/index.test.js) (EG-01..EG-07, unchanged since 0.1) and 102 under [`test/`](https://github.com/phil8-li/open-evidence-graph/blob/main/test) (EG-08..EG-13). Test files are in the source repository and are not included in the consumer tarball.
 
 - **EG-08 oracle (`test/eg-08-oracle.test.js`):** an independent reference that shares no code or algorithm with `src/`. It enumerates every subset of nodes to find fixed points (least fixed point = intersection of all closed subsets, greatest = union of all consistent ones), uses a Floyd-Warshall matrix for reachability and shortest distance, and plain recursion for simple paths. Four seeded sweeps cover 1,200 graphs of at most 6 nodes:
   - 400 complete manifests with tombstones, deletions, updates, `all-of`/`any-of` groups, and cycles;
@@ -32,9 +58,15 @@ Install the tarball in an empty ESM project, run the package-name smoke test, an
   - 200 0.1-shaped graphs, which must gain no lifecycle fields.
 
   Each graph is checked in all three snapshot shapes: fresh, affected, preserved, proven-invalid and unresolved-cycle sets; all four edge lists; per-entry causes; `via` termination; shortest deletion witnesses; the exact simple-path set from `explainImpact`; and equality between the pre-delete evaluation and the post-delete tombstone snapshot. Each sweep asserts minimum counts of the interesting cases so a generator change cannot silently hollow it out. `EG_ORACLE_SCALE=40 npm test` runs a 40x deeper sweep (48,000 graphs).
-  - **Oracle strength:** nine deliberate faults were injected into `src/` one at a time. The oracle caught seven. The two it missed are equivalent mutants (a redundant edge label and a redundant seed) that do not change any output.
   - **Edge cases found while building it, kept as regression tests:** a cycle through a tombstone alternative stays an unresolved cycle and is not proven invalid (`EG-08: provenInvalid needs a confirmed absent prerequisite on every alternative`); a recorded tombstone with no affected consumer is history, not an affected entry (`EG-08: a recorded tombstone is listed as affected only while it explains an affected consumer`).
 - **EG-08 compatibility:** a differential fuzz ran 300,000 generated 0.1-shaped calls, including malformed inputs, against the 0.1 source and this tree. Every result and every error message was identical. The script needs a checkout of the 0.1 source and is not part of `npm test`.
+
+- **EG-09 and EG-10 oracle (`test/eg-10-alternatives.test.js`):** a second subset-enumeration oracle, written separately from the EG-08 one, that adds generations, restorations and reappearances. Over 500 seeded graphs it checks the fresh and proven-invalid sets, the four-class partition, `approvalInvalidated` on every affected entry, that no preserved node is carried by an unapproved input, and every grounding step (the edge is approved now, the input is fresh, the depth is one more than the input's, and the chain ends at a node with no dependencies). Over 600 more graphs it checks that evaluating a proposed restoration agrees with applying it and evaluating the result.
+- **EG-13 equivalence (`test/eg-13-history.test.js`):** a from-scratch replay written in the test from the public helpers `applyChanges` and `reverifyInputs` and plain object edits. It keeps no checkpoints and shares nothing with `src/history.js`. For 120 random ledgers (about 1,500 revisions, with corrections, coverage changes, restorations, rewiring and visibility changes, at checkpoint intervals 1, 2, 3, 5 and 64) the serialized snapshot of every revision, as recorded and as corrected, is identical to the replay. Reading revisions in a scrambled order, and through a JSON round trip, gives the same bytes. For 60 more ledgers, the as-recorded answer of every revision is compared with the answer the shorter ledger gave when that revision was the head.
+- **EG-12 stress (`test/eg-12-stress.test.js`):** exact step counts, not timings, wherever possible. One wall-clock bound is asserted (bounded enumeration of dense diamonds under 2 s; it takes about 5 ms).
+- **Fault injection:** 21 deliberate faults were put into `src/` one at a time (9 for EG-08, 12 for EG-09..EG-13) and the suite was run against each. It caught 18. Two of the three misses are equivalent mutants in EG-08 that change no output (a redundant edge label and a redundant seed). The third was a real gap: two ledgers appended from the same parent sharing one checkpoint cache. That is now pinned as `EG-13 regression: ledgers forked from one parent never read each other's checkpoints`, and the suite catches the fault.
+
+- **Independent review (`test/eg-review-regressions.test.js`):** a separate reviewer agent attacked the public contract with its own oracles and reported nine findings, one of them a high-severity false clearance. Each is a minimized test or a documented limit; the table is in [handoff](HANDOFF.md#independent-review). The reviewer also reported no failure in 180,000 `evaluateAlternatives` graphs, 80,000 seeds each for `validateSnapshot` and `impact`, about 70,000 explanation cases, 900 random ledgers with 1.68 million `(revision, knownAt)` views, and 90,000 mutated calls. Those runs are the reviewer's, with scripts outside this repository; they are not part of `npm test` and were made before the fixes.
 
 EG-01..EG-07 (`index.test.js`):
 
@@ -45,20 +77,9 @@ EG-01..EG-07 (`index.test.js`):
   - 200-graph cyclic `via`-forest termination/membership property test.
 - **EG-07 oracle:** Independent recursive simple-path enumerator across 60 random small cyclic directed graphs verifying exact simple-path set equality.
 
-## Benchmark observations
+## Benchmarks
 
-Reproducible via [`bench.mjs`](https://github.com/phil8-li/open-evidence-graph/blob/main/bench.mjs) (`npm run bench`, repository-only script not packed in the consumer tarball) on synthetic 20,000-node linear chains (single-process cold run):
-
-- **Environment:** macOS (`darwin` `arm64`, 15 CPUs), Node.js `v26.8.2`, `36/36` tests passing.
-- **Untested environments:** Node.js `22.12+` and `24` were not installed locally on this machine; `.github/workflows/ci.yml` configures both on `ubuntu-latest` (`push` to `main`, `pull_request`, `workflow_dispatch`), configured and not yet executed.
-- **Measurements (`N = 20,000` nodes, `19,999` edges):**
-  - `impact`: `15.57 ms`, heap delta `14.03 MB`, `20,000` affected nodes.
-  - `validateSnapshot`: `25.78 ms`, heap delta `36.28 MB`, `19,999` affected nodes (`1` stale edge).
-  - `evaluateAlternatives`: `73.14 ms`, heap delta `9.83 MB`, `20,000` affected nodes (`0` fresh).
-  - `explainImpact` (`targets: ['19999']`, `maxDepth: 20000`, `maxPaths: 1`, `maxSteps: 20005`): `18.66 ms`, heap delta `32.49 MB`, `1` path of depth `19,999`, `examinedEdges=19,999`.
-- **Limitations:**
-  - In `explainImpact`, requesting all intermediate prefixes on a 20,000-node chain without `targets` and with a large `maxPaths` would materialize O(N²) total path elements across emitted arrays; callers on deep chains should pass `targets` or keep `maxPaths` bounded.
-  - Worst-case dense graphs have exponentially many simple paths; default limits (`maxRoots: 64`, `maxDepth: 64`, `maxPaths: 256`, `maxSteps: 10000`) bound work to at most `maxSteps` expansions and O(`maxSteps * min(V, maxDepth + 1)`) examined edges (independent of hub out-degree) and report truncation explicitly.
+Sizes, runtime, memory, environment and limitations are in [docs/BENCHMARKS.md](BENCHMARKS.md), together with the two-prototype experiment.
 
 ## Negative test requirements
 
@@ -70,6 +91,11 @@ Reproducible via [`bench.mjs`](https://github.com/phil8-li/open-evidence-graph/b
 - Read caller properties once into normalized local structures so getter/accessor inputs cannot smuggle duplicates after validation.
 - Never leak caller IDs, scopes, option keys, or version strings in `Error` messages.
 - Test deep-frozen inputs (`Object.freeze`) and prototype-key IDs (`__proto__`, `constructor`, `toString`, `hasOwnProperty`).
+
+- Reject a deletion with a `to`, an empty `from` or an unknown `kind`; a deletion on an incomplete manifest (`unconfirmed deletion`); any change that targets a tombstone except `restore` and `reappear`; a restoration of a live node or with a `from`; a visibility change on a complete manifest or on the standard shape.
+- Reject a tombstone with a version or dependencies, an unknown `state`, a negative or non-integer `generation`, a `restoration` on generation 0, and a `consumedGeneration` that differs between two groups of one node.
+- Reject a re-verification against an input that is deleted, undeclared, of unknown version, or not an input of the consumer.
+- Reject an unknown event type or key, an event that does not apply to the state before it, a correction of a correction, a correction that leaves a history that cannot replay, and an altered stored ledger (`invalid ledger`).
 
 ## Before a release
 

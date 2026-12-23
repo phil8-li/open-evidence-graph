@@ -79,12 +79,12 @@ A deletion is not a version. 0.1 could only express it with a fake `to` string, 
 
 **Inputs**
 
-- Deletion change: `{ scope, id, kind: 'delete', from, tombstoneAt? }`. It has no `to`. `from` must equal the node's current version. `kind: 'update'` is an optional explicit spelling of the 0.1 change. Any other `kind` is rejected.
+- Deletion change: `{ scope, id, kind: 'delete', from, tombstoneAt? }`. It has no `to`. `from` must equal the node's current version. `kind: 'update'` is an optional explicit spelling of the 0.1 change. EG-09 adds four more kinds. Any other `kind` is rejected.
 - Tombstone node, valid in all three snapshot shapes: `{ scope, id, state: 'deleted', deletedFromVersion?, tombstoneAt? }`. It has no `version` and no dependencies (`inputs` and `groups` are absent or empty). `state: 'live'` is an optional explicit spelling of an ordinary node. Any other `state` is rejected.
 - Snapshot opt-in `lifecycle: true`, and snapshot policy `danglingReferences: 'reject' | 'report'`. The default `'reject'` is the 0.1 contract: an edge to an undeclared node fails the call with `unresolved edge`. `'report'` records the edge instead.
 - `tombstoneAt` is an opaque caller label. The library never reads a clock and never interprets it.
 
-**Lifecycle-aware calls.** A call is lifecycle-aware when the snapshot holds a tombstone, sets `lifecycle: true` or `danglingReferences: 'report'`, or any change carries `kind`. `lifecycle: true` is the explicit opt-in for a snapshot that holds no tombstone yet. Only lifecycle-aware calls return the fields below. Every other call returns a result deep-equal to 0.1. This was checked differentially against the 0.1 source on 300,000 generated calls, including malformed inputs.
+**Lifecycle-aware calls.** A call is lifecycle-aware when the snapshot holds a tombstone, sets `lifecycle: true` or `danglingReferences: 'report'`, uses a `generation` field (EG-09), or any change carries `kind`. `lifecycle: true` is the explicit opt-in for a snapshot that holds no tombstone yet. Only lifecycle-aware calls return the fields below. Every other call returns a result deep-equal to 0.1. This was checked differentially against the 0.1 source on 300,000 generated calls, including malformed inputs.
 
 **Pre-delete semantics.** A proposed deletion is evaluated against the snapshot as it stands, before any edge is removed. With `data -> plot -> report`, deleting `data` reaches `plot` (`deletedInput`) and `report` (`deletedUpstream`). `applyDeletion` then replaces the node with a tombstone in place and keeps the consumers' declared edges, so evaluating the post-delete snapshot reaches the same consumers. The oracle suite asserts this pre/post equality on every generated deletion.
 
@@ -124,6 +124,93 @@ A node whose current version is unknown (`version: null`) stays an `unknownVersi
 - A separate `tombstones` array beside `nodes`. It loses declaration order, which decides witness ties, and splits one ID namespace across two lists.
 - Always returning the new fields. `impact` results are compared with strict deep equality by existing consumers and by this repository's tests, so new keys on 0.1 calls would be a breaking change.
 
+### Restoration and reappearance (EG-09)
+
+A node that was deleted can come back. The risk is a false clearance: the consumer's edge still says `consumedVersion: '1'`, the node is back at version `'1'`, and a version comparison alone would call the edge fresh. But the approval was recorded against something that was then deleted. Nobody has checked the consumer against what came back.
+
+**Incarnations.** Every node has a `generation`, a non-negative integer that defaults to 0. A tombstone keeps the generation of the incarnation that was deleted. A node that comes back gets that generation plus one and a `restoration` label (`'restore'` or `'reappear'`). Every edge may record the generation it was approved against in `consumedGeneration`, which also defaults to 0.
+
+**Edge class.** An edge whose `consumedGeneration` differs from its input's current `generation` is a `restoredInput` edge. It is never fresh and never stale. It is reported in `restoredInputEdges` with `versionMatches` (the version strings may be identical) and `approvalInvalidated: true`. The consumer is affected with cause `restoredInput` and `approvalInvalidated: true`, as `possibleImpact`: the prerequisite exists again, so nothing is proven invalid, but nothing is approved either.
+
+**Only re-verification reinstates an approval.** `reverifyInputs(graph, { id, inputs? })` sets the consumer's edges to the current version and generation of the named inputs. It refuses an input that is deleted, undeclared, or of unknown version: there is nothing to verify against.
+
+**Three ways to come back, kept apart.**
+
+| Change | Target | Generation | Approvals recorded earlier |
+| --- | --- | --- | --- |
+| `kind: 'restore'` | tombstone | +1, `restoration: 'restore'` | invalidated |
+| `kind: 'reappear'` | tombstone | +1, `restoration: 'reappear'` | invalidated |
+| `kind: 'regainVisibility'` | live node, version unknown | unchanged | kept if the version still matches, stale if it moved |
+
+`restore` says the same thing was brought back (for example from a backup). `reappear` says something now exists under the id of a deleted node and claims no continuity. Both invalidate approvals; the label is carried so a reviewer can tell them apart. `regainVisibility` and `loseVisibility` only exist on an incomplete manifest, because only there can a version be unknown. Lost access was never a deletion, so getting it back is not a restoration.
+
+**Proposed restorations.** A `restore` or `reappear` change is evaluated against the snapshot that still holds the tombstone. The tombstone stops being a deletion root and becomes a change root (`restoredNode`). Each consumer gets a projected `restoredInput` edge with `proposed: true`, so the call already reports which approvals the restoration will invalidate. Nothing is `provenInvalid` because of that node any more.
+
+**The new generation is above every claim.** A node that comes back gets a generation above the tombstone's and above every `consumedGeneration` that any edge into it records. So no existing edge can match the new incarnation, whatever the tombstone or the edges said before. An independent review found the earlier rule (tombstone generation plus one) could be matched by an edge that already claimed a later generation; that case is pinned as a regression.
+
+**Limits.**
+
+- The generation is the proof. `applyChanges` and the history ledger maintain it. A caller who writes a live node by hand, with the generation of the deleted incarnation, has erased the evidence that a deletion happened; the library cannot detect that from one snapshot.
+- A restored node comes back with no dependencies, because a tombstone has none. If it was a derived artifact, declare its dependencies again (a `rewire` event, or a new snapshot). Until then it is treated as a source, and a source with a known version is fresh.
+- The standard shape (`inputs: string[]`) records no approvals. A proposed restoration flags its consumers in that call; once applied, nothing in a standard snapshot can remember that they need re-verification, and `reverifyInputs` refuses the shape. The same is true of a version update. Use the versioned or alternatives shape when approvals must outlive the call.
+
+### Complex alternatives and grounding (EG-10)
+
+`evaluateAlternatives` already used least-fixed-point grounding (EG-06). EG-10 makes the result checkable on topologies where intuition fails: mixed `all-of` and `any-of` groups on one node, alternatives that share inputs, consumers that approved different versions of one input, missing and unknown inputs, diamonds, and cycles.
+
+**Four disjoint classes.** In a lifecycle-aware call every declared node is in exactly one list:
+
+| List | Meaning |
+| --- | --- |
+| `fresh` | grounded: a finite derivation from nodes with no dependencies, over approved edges |
+| `possibleImpactNodes` | needs review; not proven invalid |
+| `provenInvalidNodes` | every declared way of grounding it needs a confirmed absent node |
+| `uncertifiedNodes` | live, not affected, not certified; only an incomplete manifest has any |
+
+A version change, a stale edge, an unknown version, an unresolved cycle, or a restored input can only put a node in `possibleImpactNodes`. Only a tombstone, a proposed deletion, or a node missing from a complete manifest can put a node in `provenInvalidNodes`, and only when no alternative survives.
+
+**A cycle cannot justify itself.** `grounding` holds one step `{ id, via, groupIndex, depth }` per fresh node. `via` is the input whose grounding completed the node, and it was grounded strictly earlier. So following `via` always descends and ends, after `depth` steps, at a node with no dependencies. A node on a cycle is fresh only when its chain leaves the cycle. Two nodes that only support each other have no chain, are not fresh, and are reported as `unresolvedCycle` with `possibleImpact`. The dual holds for invalidity: a cycle cannot prove itself invalid.
+
+**A surviving independent path is surfaced.** `preserved` lists each fresh node that has a disturbed input, the group that still holds, and the fresh inputs that carry it. A restored or deleted alternative is never listed among `freshInputs`.
+
+**Conflicting approvals.** Two consumers may have approved different versions of one input; each edge is judged on its own. Within one node the same input cannot be approved at two versions or two generations in different groups; that is rejected as `invalid group`, as in 0.1.
+
+### History ledger (EG-13)
+
+A snapshot says what is true now. A ledger says how it got there, and can answer for any earlier revision.
+
+**Shape.** A ledger is plain, deeply frozen JSON: `{ format, checkpointInterval, shape, baseline, events }`. The baseline is revision 0. Event `n` produces revision `n`. Events are `change`, `reverify`, `declare`, `rewire`, `coverage`, and `correction`. `appendHistory` returns a new ledger; the old one is unchanged. A batch is all or nothing: an event that does not apply to the state before it throws and nothing is appended.
+
+**Two time axes.** `reconstructAsOf(ledger, revision, { knownAt })` reads revision `revision` using the corrections recorded at or before `knownAt`.
+
+- A correction is an appended event that names the revision it corrects and gives a replacement event, or `null` to void it. The corrected event is never edited or removed.
+- `knownAt` defaults to the revision itself: "as recorded". That answer depends only on events up to that revision, so it can never change as the ledger grows.
+- `knownAt: head` reads the same revision "as corrected today".
+
+This is how corrections are replayed without rewriting history. `replayCorrections` appends corrections and reports, for each revision from the first corrected one, the as-recorded and as-corrected impact side by side.
+
+**Corrections must leave a history that replays.** Each correction gets its own revision, so the timeline it produces must be valid on its own. Voiding a deletion while a later event restores that node is refused with `invalid correction`; correct the restoration first, then the deletion, in one call.
+
+**Reconstruction.** Events are replayed on a private working copy, in place, from the nearest cached checkpoint. A checkpoint is taken every `checkpointInterval` revisions. The cache holds at most 16 checkpoints per ledger, is not part of the ledger, and never changes a result: `verifyHistoryLedger` compares the cached reconstruction of every revision, as recorded and as corrected, with a full replay from the baseline, as serialized JSON. A ledger built by appending starts from a copy of its parent's checkpoints; two ledgers appended from the same parent do not share later ones.
+
+**Impact as of a revision.** Each point carries one summary for any snapshot shape: `affected`, `possibleImpact`, `provenInvalid`, `fresh` (`null` for shapes that cannot certify freshness), `tombstones`, and `approvalInvalidated`. `compareHistoryPoints` diffs two points: nodes added, deleted, restored, changed in version or dependencies, and the impact that appeared, was resolved, or persisted.
+
+**Stored ledgers.** A ledger survives `JSON.stringify` and `JSON.parse`. A deserialized ledger is not trusted: every stored event is replayed through the same validation, and one that no longer applies fails with `invalid ledger`.
+
+### Explorer demo and scale bounds (EG-11, EG-12)
+
+`demo/` is a standalone local-first explorer: one HTML page, browser ESM that imports this package directly, and a static server bound to `127.0.0.1`. It has no build step and no network access. It shows a graph and a synchronized, keyboard-accessible list; a "Why affected?" panel with shortest witnesses, surviving grounded alternatives, tombstones and restoration history; and an as-of revision scrubber over a ledger. See [`demo/README.md`](../demo/README.md).
+
+The library never recurses and never enumerates without a budget. The explorer never draws or lists without one either, and shows a banner whenever it cut something.
+
+| Operation | Bound |
+| --- | --- |
+| `impact`, `validateSnapshot`, `evaluateAlternatives` | O(V + E + C) time and space, iterative |
+| `explainImpact`, `iterateCausalPaths` | at most `maxSteps` visits, `maxPaths` witnesses, `maxDepth` depth, `maxRoots` roots; O(V + E) pruning when `targets` is given |
+| `reconstructAsOf` | O(V + E) plus at most `checkpointInterval` events replayed; at most 16 cached checkpoints |
+
+Two designs were prototyped for explanation and history before choosing. The rejected one, unpruned breadth-first path enumeration with one full snapshot copy per revision, is kept in `prototypes/prototype-b.mjs` so the comparison can be re-run. Measurements and the decision are in [docs/BENCHMARKS.md](BENCHMARKS.md).
+
 ## Reuse assessment
 
 Before implementing EG-05..EG-07, we evaluated both generic JavaScript graph containers and domain-specific impact/rebuild tools against this repository's synthetic acceptance case (scoped revision checks, stale vs. unknown edge versions, `all-of`/`any-of` LFP grounding, bounded simple-path witnesses with explicit truncation, immutable inputs, zero required runtime dependencies).
@@ -147,6 +234,19 @@ Metadata below reflects `latest` versions queried from `https://registry.npmjs.o
 | `Nx` (`nx affected`) | MIT | https://github.com/nrwl/nx | Computes affected monorepo projects/tasks from git diffs and workspace graphs. Coupled to git/filesystem workspaces rather than pure in-memory JSON snapshots with explicit `complete: false` and `unknownVersion` semantics. |
 | `Bazel` (`bazel query 'rdeps(...)'`) | Apache-2.0 | https://github.com/bazelbuild/bazel | High-scale reverse-dependency queries over build targets (`BUILD` files). Requires a Bazel workspace/daemon and models mandatory build inputs without `stale` vs. `unknownVersion` snapshot validation or `any-of` alternative preservation. |
 | `DVC` (`dvc status` / `dvc repro`) | Apache-2.0 | https://github.com/iterative/dvc | Detects stale data/ML pipeline stages from on-disk hashes and `dvc.yaml`. Filesystem/git-coupled CLI tool rather than an embeddable, side-effect-free JSON library. |
+
+**Re-evaluation for EG-08..EG-13 (registry queried 2026-12-23).** `@dagrejs/graphlib@4.1.0` is still the closest general library: MIT, no runtime dependencies, published 2026-12-10, 496,465 bytes unpacked in 59 files. This package's `src/` is about 127 kB in 7 files. Graphlib offers a mutable `Graph` container and classic algorithms (`topsort`, `tarjan`, `findCycles`, `dijkstra`, `preorder`). For the new tickets:
+
+| Need | Graphlib | Outcome |
+| --- | --- | --- |
+| Tombstones, deletion and restoration changes, generations | none; nodes are opaque labels | written here |
+| `all-of` / `any-of` grounding, proven-invalid fixed point | none | written here |
+| Bounded simple-path witnesses with explicit truncation | none; `alg` functions are unbounded | written here |
+| Append-only ledger, as-of views, corrections | none | written here |
+| Cycle detection for diagnostics | `alg.findCycles`, `alg.tarjan` | not needed: unresolved cycles fall out of the two fixed points in O(V + E) |
+| Layered layout for the explorer | not in graphlib (that is `@dagrejs/dagre`) | the demo uses a small longest-path layering, bounded to the nodes it draws |
+
+Adopting it would add a dependency four times the size of the code it would serve, replace `Map`-based adjacency with a mutable container that the immutability guarantees would have to wrap, and remove none of the domain logic. The decision is unchanged: not adopted in the core, and not needed by the demo. A caller who wants graphlib algorithms can load `graph.nodes` into a `Graph` in a few lines.
 
 **Decision:** Keep the `open-evidence-graph` core at zero runtime dependencies and pure immutable JSON-in/JSON-out ESM functions. General-purpose graph containers (`@dagrejs/graphlib`, `graphology`) solve mutable graph storage and layout well, while domain tools (`dbt`, `Nx`, `Bazel`, `DVC`) couple impact tracking to specific build or data runtimes. Over 90% of this package's value is its standalone domain semantics (strict scope/version boundary validation, explicit `complete: false` and `unknownVersion` propagation, LFP vs. GFP cycle grounding, and exact truncation reporting). Callers needing visualization or layout can convert `graph.nodes` into `@dagrejs/graphlib` or `graphology` at an optional adapter boundary without forcing runtime dependencies into the core.
 

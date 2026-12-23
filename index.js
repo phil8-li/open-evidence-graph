@@ -6,4 +6,17 @@ export {
   explainImpact,
   iterateCausalPaths,
 } from './src/explain.js'
-export { applyDeletion, migrateToTombstoneSnapshot } from './src/lifecycle.js'
+export {
+  applyChanges,
+  applyDeletion,
+  migrateToTombstoneSnapshot,
+  reverifyInputs,
+} from './src/lifecycle.js'
+export {
+  appendHistory,
+  compareHistoryPoints,
+  createHistoryLedger,
+  reconstructAsOf,
+  replayCorrections,
+  verifyHistoryLedger,
+} from './src/history.js'

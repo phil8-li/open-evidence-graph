@@ -1,12 +1,18 @@
-// Synthetic benchmark script for open-evidence-graph (EG-01..EG-07).
+// Synthetic benchmark script for open-evidence-graph (EG-01..EG-13).
 // Run with: node bench.mjs
+// Sections 1-4 are the 0.1 benchmarks, unchanged. Sections 5-10 cover deletion,
+// wide fan-out, dense diamonds and the history ledger.
 
 import os from 'node:os'
 import {
+  appendHistory,
+  createHistoryLedger,
   evaluateAlternatives,
   explainImpact,
   impact,
+  reconstructAsOf,
   validateSnapshot,
+  verifyHistoryLedger,
 } from './index.js'
 
 const N = 20000
@@ -94,5 +100,133 @@ console.log(
       maxSteps: N + 5,
     })
     return `${res.paths.length} path (depth ${res.paths[0].depth}), examinedEdges=${res.stats.examinedEdges}`
+  })
+}
+
+// 5. Deletion of the chain head, pre-delete semantics (EG-08)
+{
+  const std = Array.from({ length: N }, (_, i) => ({
+    scope: 'bench',
+    id: String(i),
+    version: '1',
+    inputs: i === 0 ? [] : [String(i - 1)],
+  }))
+  const alt = Array.from({ length: N }, (_, i) => ({
+    scope: 'bench',
+    id: String(i),
+    version: '1',
+    groups: i === 0 ? [] : [{ mode: 'all-of', inputs: [{ id: String(i - 1), consumedVersion: '1' }] }],
+  }))
+  const deletion = [{ scope: 'bench', id: '0', kind: 'delete', from: '1' }]
+  measure('impact (delete head)', () => {
+    const res = impact({ scope: 'bench', complete: true, nodes: std }, deletion)
+    return `${res.affected.length} affected, last cause ${res.affected[N - 1].cause}`
+  })
+  measure('evaluateAlternatives (delete head)', () => {
+    const res = evaluateAlternatives({ scope: 'bench', complete: true, nodes: alt }, deletion)
+    return `${res.provenInvalidNodes.length} proven invalid, ${res.fresh.length} fresh`
+  })
+}
+
+// 6. Grounding of a fresh chain (EG-10)
+{
+  const alt = Array.from({ length: N }, (_, i) => ({
+    scope: 'bench',
+    id: String(i),
+    version: '1',
+    groups: i === 0 ? [] : [{ mode: 'any-of', inputs: [{ id: String(i - 1), consumedVersion: '1' }] }],
+  }))
+  measure('evaluateAlternatives (grounding)', () => {
+    const res = evaluateAlternatives({ scope: 'bench', complete: true, lifecycle: true, nodes: alt })
+    return `${res.fresh.length} fresh, deepest grounding ${res.grounding[N - 1].depth}`
+  })
+}
+
+// 7. Wide fan-out: one hub, 10,000 consumers, the witness is behind the last one (EG-12)
+{
+  const W = 10000
+  const nodes = [{ scope: 'bench', id: 'hub', version: '1', inputs: [] }]
+  for (let i = 0; i < W; i++) nodes.push({ scope: 'bench', id: `leaf${i}`, version: '1', inputs: ['hub'] })
+  nodes.push({ scope: 'bench', id: 'tail', version: '1', inputs: [`leaf${W - 1}`] })
+  const graph = { scope: 'bench', complete: true, nodes }
+  const deletion = [{ scope: 'bench', id: 'hub', kind: 'delete', from: '1' }]
+  measure(`explainImpact (fan-out ${W}, default limits)`, () => {
+    const res = explainImpact(graph, deletion, { targets: ['tail'] })
+    return `${res.paths.length} path, visitedSteps=${res.stats.visitedSteps}, truncated=${res.truncated}`
+  })
+}
+
+// 8. Dense diamonds: 12 layers of 30, 9,960 edges, 30^12 paths (EG-12)
+{
+  const LAYERS = 12
+  const WIDTH = 30
+  const nodes = [{ scope: 'bench', id: 'top', version: '1', inputs: [] }]
+  for (let l = 0; l < LAYERS; l++) {
+    const above = l === 0 ? ['top'] : Array.from({ length: WIDTH }, (_, i) => `d${l - 1}_${i}`)
+    for (let i = 0; i < WIDTH; i++) nodes.push({ scope: 'bench', id: `d${l}_${i}`, version: '1', inputs: above })
+  }
+  nodes.push({
+    scope: 'bench',
+    id: 'bottom',
+    version: '1',
+    inputs: Array.from({ length: WIDTH }, (_, i) => `d${LAYERS - 1}_${i}`),
+  })
+  const graph = { scope: 'bench', complete: true, nodes }
+  const deletion = [{ scope: 'bench', id: 'top', kind: 'delete', from: '1' }]
+  measure('explainImpact (dense diamonds, default limits)', () => {
+    const res = explainImpact(graph, deletion, { targets: ['bottom'] })
+    return `${res.paths.length} paths, visitedSteps=${res.stats.visitedSteps}, truncated=${res.truncated} (${res.reasons.join(',')})`
+  })
+}
+
+// 9-10. History ledger over the 20,000-node chain (EG-13)
+{
+  const alt = Array.from({ length: N }, (_, i) => ({
+    scope: 'bench',
+    id: String(i),
+    version: '1',
+    groups: i === 0 ? [] : [{ mode: 'all-of', inputs: [{ id: String(i - 1), consumedVersion: '1' }] }],
+  }))
+  const events = []
+  for (let i = 0; i < 32; i++) {
+    const id = String((i * 97) % N)
+    events.push({ type: 'change', changes: [{ scope: 'bench', id, kind: 'delete', from: '1' }] })
+    events.push({ type: 'change', changes: [{ scope: 'bench', id, kind: 'restore', to: '1' }] })
+  }
+  let ledger
+  measure('history: append 64 events', () => {
+    ledger = appendHistory(
+      createHistoryLedger({ scope: 'bench', complete: true, nodes: alt }, { checkpointInterval: 16 }),
+      events,
+    )
+    return `${ledger.events.length} revisions`
+  })
+  measure('history: reconstructAsOf x8', () => {
+    let affected = 0
+    for (const r of [5, 61, 17, 42, 3, 64, 30, 9]) affected += reconstructAsOf(ledger, r).impact.affected.length
+    return `${affected} affected in total`
+  })
+}
+
+// Bit-for-bit verification of a smaller ledger: every revision, as recorded and as corrected.
+{
+  const M = 2000
+  const alt = Array.from({ length: M }, (_, i) => ({
+    scope: 'bench',
+    id: String(i),
+    version: '1',
+    groups: i === 0 ? [] : [{ mode: 'all-of', inputs: [{ id: String(i - 1), consumedVersion: '1' }] }],
+  }))
+  const events = []
+  for (let i = 0; i < 16; i++) {
+    const id = String((i * 97) % M)
+    events.push({ type: 'change', changes: [{ scope: 'bench', id, kind: 'delete', from: '1' }] })
+    events.push({ type: 'change', changes: [{ scope: 'bench', id, kind: 'restore', to: '1' }] })
+  }
+  events.push({ type: 'correction', corrects: 32, replacement: null })
+  const ledger = appendHistory(createHistoryLedger({ scope: 'bench', complete: true, nodes: alt }), events)
+  measure(`history: verifyHistoryLedger (${M} nodes, 33 revisions)`, () => {
+    const res = verifyHistoryLedger(ledger)
+    return `ok=${res.ok}, ${res.checked} views compared`
   })
 }

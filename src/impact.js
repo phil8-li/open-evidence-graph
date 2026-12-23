@@ -7,6 +7,8 @@ import {
   isNonEmptyCode,
   isRecord,
   isTombstoneState,
+  parseGeneration,
+  parseRestoration,
   parseTombstone,
   validateChanges,
   validateGraphShell,
@@ -23,6 +25,7 @@ export function buildStandardGraph(graph, changes, invalidChangesMessage = 'inva
   const inputsByNode = new Map()
   const nodeOrder = []
   const tombstones = new Map()
+  let usesGenerations = false
 
   for (const n of nodes) {
     if (!isRecord(n)) throw new Error('invalid node')
@@ -35,7 +38,10 @@ export function buildStandardGraph(graph, changes, invalidChangesMessage = 'inva
       groups,
       deletedFromVersion,
       tombstoneAt,
+      generation: rawGeneration,
+      restoration: rawRestoration,
     } = n
+    if (rawGeneration !== undefined || rawRestoration !== undefined) usesGenerations = true
     if (isTombstoneState(state)) {
       const tombstone = parseTombstone(scope, {
         nodeScope,
@@ -45,8 +51,9 @@ export function buildStandardGraph(graph, changes, invalidChangesMessage = 'inva
         groups,
         deletedFromVersion,
         tombstoneAt,
+        generation: rawGeneration,
       })
-      if (versions.has(id)) throw new Error('invalid node')
+      if (versions.has(id) || rawRestoration !== undefined) throw new Error('invalid node')
       versions.set(id, null)
       children.set(id, [])
       inputsByNode.set(id, [])
@@ -63,6 +70,9 @@ export function buildStandardGraph(graph, changes, invalidChangesMessage = 'inva
     ) {
       throw new Error('invalid node')
     }
+    // EG-09: the standard shape records no approvals, so a generation is only
+    // validated here, never compared.
+    parseRestoration(rawRestoration, parseGeneration(rawGeneration, 'invalid node'))
     const uniqueInputs = new Set()
     const normalizedInputs = []
     for (let j = 0; j < rawInputs.length; j++) {
@@ -107,18 +117,45 @@ export function buildStandardGraph(graph, changes, invalidChangesMessage = 'inva
     if (resolved !== declared) inputsByNode.set(id, resolved)
   }
 
-  const { effectiveChanges, usesKinds } = validateChanges(scope, versions, changes, complete)
-  const lifecycle = usesKinds || tombstones.size > 0 || reportDangling || lifecycleOptIn
+  // The standard shape cannot hold an unknown version, so visibility changes
+  // are not accepted here.
+  const { effectiveChanges, usesKinds } = validateChanges(
+    scope,
+    versions,
+    changes,
+    complete,
+    tombstones,
+    false,
+  )
+  const lifecycle =
+    usesKinds || tombstones.size > 0 || reportDangling || lifecycleOptIn || usesGenerations
 
   // Deletion roots: proposed deletions in change order, then recorded tombstones
   // in declaration order. Update roots keep change order. A recorded tombstone
   // that nothing references any more is history, not a root: it stays in
   // `deletions` but starts no witness.
+  // EG-09: a tombstone that this call proposes to restore is a restoration
+  // root, not a deletion root.
   const deletions = []
   const deletedSet = new Set()
   const deletionRootIds = []
   const updateIds = []
+  const restorations = []
+  const restoredSet = new Set()
   for (const c of effectiveChanges) {
+    if (c.kind === 'restore' || c.kind === 'reappear') {
+      const tombstone = tombstones.get(c.id)
+      restoredSet.add(c.id)
+      restorations.push({
+        id: c.id,
+        kind: c.kind,
+        to: c.to,
+        generation: tombstone.generation + 1,
+        deletedFromVersion: tombstone.deletedFromVersion,
+        sameVersionAsDeleted: tombstone.deletedFromVersion === c.to,
+      })
+      continue
+    }
     if (c.kind === 'delete') {
       deletedSet.add(c.id)
       deletionRootIds.push(c.id)
@@ -134,8 +171,10 @@ export function buildStandardGraph(graph, changes, invalidChangesMessage = 'inva
     }
   }
   for (const [id, tombstone] of tombstones) {
-    deletedSet.add(id)
-    if (children.get(id).length > 0) deletionRootIds.push(id)
+    if (!restoredSet.has(id)) {
+      deletedSet.add(id)
+      if (children.get(id).length > 0) deletionRootIds.push(id)
+    }
     deletions.push({
       id,
       source: 'tombstone',
@@ -157,6 +196,8 @@ export function buildStandardGraph(graph, changes, invalidChangesMessage = 'inva
     deletions,
     deletedSet,
     deletionRootIds,
+    restorations,
+    restoredSet,
     updateIds,
     danglingReferences,
     danglingByNode,
@@ -199,7 +240,18 @@ function lifecycleImpact(g) {
   drain()
   const deletionReached = new Set(queue)
 
-  // Phase 2: updates and dangling consumers claim only what no deletion reaches.
+  // Phase 2 (EG-09): a restored node claims what no deletion reaches. Its
+  // consumers must be re-verified even when the version string is unchanged.
+  for (const r of g.restorations) {
+    if (parent.has(r.id)) continue
+    parent.set(r.id, null)
+    queue.push(r.id)
+  }
+  drain()
+  const restorationReached = new Set()
+  for (const id of queue) if (!deletionReached.has(id)) restorationReached.add(id)
+
+  // Phase 3: updates and dangling consumers claim only what is left.
   const updateSet = new Set(g.updateIds)
   for (const id of g.updateIds) {
     if (parent.has(id)) continue
@@ -213,10 +265,16 @@ function lifecycleImpact(g) {
   }
   drain()
 
-  return {
+  const result = {
     complete: g.complete,
     affected: queue.map((id) => {
       let cause = standardCause(g, id, deletionReached)
+      if (cause === null && restorationReached.has(id)) {
+        if (g.restoredSet.has(id)) cause = 'restoredNode'
+        else if (g.inputsByNode.get(id).some((inputId) => g.restoredSet.has(inputId))) {
+          cause = 'restoredInput'
+        } else cause = 'restoredUpstream'
+      }
       if (cause === null) {
         if (updateSet.has(id)) cause = 'proposedChange'
         else if (g.danglingByNode.has(id)) cause = 'danglingReference'
@@ -227,6 +285,8 @@ function lifecycleImpact(g) {
     deletions: g.deletions.map((d) => ({ ...d })),
     danglingReferences: g.danglingReferences.map((r) => ({ ...r })),
   }
+  if (g.restorations.length > 0) result.restorations = g.restorations.map((r) => ({ ...r }))
+  return result
 }
 
 export function impact(graph, changes) {
