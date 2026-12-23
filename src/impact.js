@@ -4,9 +4,11 @@
 // pre-delete snapshot so every former consumer is still reachable.
 
 import {
+  isConfirmedAbsent,
   isNonEmptyCode,
   isRecord,
   isTombstoneState,
+  parseEvidence,
   parseGeneration,
   parseLineage,
   parseRestoration,
@@ -29,6 +31,9 @@ export function buildStandardGraph(graph, changes, invalidChangesMessage = 'inva
   // EG-14b: live nodes whose dependencies are not known, in declaration order.
   const unresolvedSet = new Set()
   let usesGenerations = false
+  // EG-14: here only a tombstone's evidence changes a result. A live node's is
+  // checked for contradictions: this function certifies nothing.
+  let usesEvidence = false
 
   for (const n of nodes) {
     if (!isRecord(n)) throw new Error('invalid node')
@@ -46,8 +51,10 @@ export function buildStandardGraph(graph, changes, invalidChangesMessage = 'inva
       lineage,
       formerInputs,
       formerGroups,
+      evidence: rawEvidence,
     } = n
     if (rawGeneration !== undefined || rawRestoration !== undefined) usesGenerations = true
+    if (rawEvidence !== undefined) usesEvidence = true
     if (isTombstoneState(state)) {
       const tombstone = parseTombstone(scope, {
         nodeScope,
@@ -61,6 +68,7 @@ export function buildStandardGraph(graph, changes, invalidChangesMessage = 'inva
         lineage,
         formerInputs,
         formerGroups,
+        evidence: rawEvidence,
       })
       if (versions.has(id) || rawRestoration !== undefined) throw new Error('invalid node')
       versions.set(id, null)
@@ -83,6 +91,7 @@ export function buildStandardGraph(graph, changes, invalidChangesMessage = 'inva
     // validated here, never compared.
     parseRestoration(rawRestoration, parseGeneration(rawGeneration, 'invalid node'))
     if (parseLineage({ lineage, formerInputs, formerGroups }, rawInputs, groups)) unresolvedSet.add(id)
+    parseEvidence(rawEvidence, { isTombstone: false, version, unresolved: unresolvedSet.has(id), complete })
     const uniqueInputs = new Set()
     const normalizedInputs = []
     for (let j = 0; j < rawInputs.length; j++) {
@@ -143,7 +152,8 @@ export function buildStandardGraph(graph, changes, invalidChangesMessage = 'inva
     unresolvedSet.size > 0 ||
     reportDangling ||
     lifecycleOptIn ||
-    usesGenerations
+    usesGenerations ||
+    usesEvidence
 
   // Deletion roots: proposed deletions in change order, then recorded tombstones
   // in declaration order. Update roots keep change order. A recorded tombstone
@@ -195,7 +205,7 @@ export function buildStandardGraph(graph, changes, invalidChangesMessage = 'inva
       source: 'tombstone',
       deletedFromVersion: tombstone.deletedFromVersion,
       tombstoneAt: tombstone.tombstoneAt,
-      confirmed: complete,
+      confirmed: isConfirmedAbsent(tombstone, complete),
     })
   }
 

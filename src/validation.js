@@ -145,6 +145,31 @@ export function parseLineage(node, inputs, groups) {
   return true
 }
 
+// EG-14: what a node states about itself, whatever the manifest as a whole says.
+//   'observed'        a live node: its version and its full dependency list were
+//                     seen.
+//   'unobserved'      a live node: nothing about it was seen, not even whether it
+//                     still exists.
+//   'confirmedAbsent' a tombstone: the removal was confirmed independently.
+// Absent (`null` here) means no statement: only the manifest's `complete` counts.
+// A statement that contradicts the node or the manifest is rejected.
+export function parseEvidence(value, { isTombstone, version, unresolved, complete }) {
+  if (value === undefined) return null
+  const known = version !== undefined && version !== null
+  const holds = isTombstone
+    ? value === 'confirmedAbsent'
+    : value === 'observed'
+      ? known && !unresolved
+      : value === 'unobserved' && !known && !complete
+  if (!holds) throw new Error('invalid node')
+  return value
+}
+
+// A removal is confirmed by a complete manifest or by the tombstone's own evidence.
+export function isConfirmedAbsent(tombstone, complete) {
+  return complete || tombstone.evidence === 'confirmedAbsent'
+}
+
 export function validateGraphShell(graph, changes, invalidChangesMessage = 'invalid change') {
   if (!isRecord(graph)) throw new Error('invalid graph')
   const { scope, nodes, complete, danglingReferences, lifecycle } = graph
@@ -205,6 +230,7 @@ export function parseTombstone(scope, fields) {
     lineage,
     formerInputs,
     formerGroups,
+    evidence,
   } = fields
   if (
     nodeScope !== scope ||
@@ -224,6 +250,7 @@ export function parseTombstone(scope, fields) {
     tombstoneAt: normalizeOptionalVersion(tombstoneAt),
     generation: parseGeneration(generation, 'invalid node'),
     former: parseFormerDeps(formerInputs, formerGroups),
+    evidence: parseEvidence(evidence, { isTombstone: true }),
   }
 }
 
@@ -233,7 +260,10 @@ export function parseTombstone(scope, fields) {
 //
 // Update: { scope, id, from, to } (0.1 contract; `kind: 'update'` is optional).
 // Delete: { scope, id, kind: 'delete', from } with no `to` (EG-08). A deletion
-//   asserts confirmed removal, so it is refused on an incomplete manifest.
+//   asserts confirmed removal, so it is refused on an incomplete manifest unless
+//   the change itself says how it is known: `evidence: 'confirmedAbsent'`
+//   (EG-14). With that evidence `from` may be `null`, for a node whose version
+//   was not known when it was removed.
 // Restore / reappear: { scope, id, kind, to } with no `from` (EG-09). The target
 //   must be a tombstone.
 // Regain visibility: { scope, id, kind: 'regainVisibility', to }. The target
@@ -263,8 +293,13 @@ export function validateChanges(
   let unconfirmedDeletion = false
   for (const c of changes) {
     if (!isRecord(c)) throw new Error('invalid change')
-    const { scope: cScope, id, kind, from, to, tombstoneAt } = c
+    const { scope: cScope, id, kind, from, to, tombstoneAt, evidence } = c
     if (kind !== undefined && !CHANGE_KINDS.has(kind)) throw new Error('invalid change')
+    // Only a removal carries evidence, and only one kind of it. A partition that
+    // was not read, an unknown version or a possible move is none.
+    if (evidence !== undefined && (kind !== 'delete' || evidence !== 'confirmedAbsent')) {
+      throw new Error('invalid change')
+    }
     if (cScope !== scope || !versions.has(id) || seen.has(id)) throw new Error('invalid change')
     const currentVersion = versions.get(id)
 
@@ -293,8 +328,10 @@ export function validateChanges(
 
     const isDelete = kind === 'delete'
     const isLose = kind === 'loseVisibility'
+    // The one change that may name an unknown version: a confirmed removal.
+    const fromUnknown = from === null && currentVersion === null && evidence !== undefined
     if (
-      !isNonEmptyCode(from) ||
+      (!fromUnknown && !isNonEmptyCode(from)) ||
       (isDelete
         ? to !== undefined || !isOptionalVersion(tombstoneAt)
         : isLose
@@ -303,20 +340,22 @@ export function validateChanges(
     ) {
       throw new Error('invalid change')
     }
-    if (currentVersion === null || currentVersion !== from) {
+    if (!fromUnknown && (currentVersion === null || currentVersion !== from)) {
       throw new Error('invalid change')
     }
     seen.add(id)
     if (kind !== undefined) usesKinds = true
     if (isDelete) {
-      if (!complete) unconfirmedDeletion = true
-      effectiveChanges.push({
+      if (!complete && evidence === undefined) unconfirmedDeletion = true
+      const change = {
         scope: cScope,
         id,
         kind: 'delete',
         from,
         tombstoneAt: normalizeOptionalVersion(tombstoneAt),
-      })
+      }
+      if (evidence !== undefined) change.evidence = evidence
+      effectiveChanges.push(change)
     } else if (isLose) {
       effectiveChanges.push({ scope: cScope, id, kind, from })
     } else if (to !== from) {

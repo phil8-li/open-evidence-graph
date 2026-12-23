@@ -182,3 +182,45 @@ const plotReappeared = applyChanges(plotDeleted, [{ scope: 'lab', id: 'plot', ki
 console.log('unresolved lineage:', validateSnapshot(plotReappeared).unresolvedLineageNodes)
 const plotRewired = rewireInputs(plotReappeared, { id: 'plot', inputs: [{ id: 'data', consumedVersion: '1' }] })
 console.log('after rewireInputs:', validateSnapshot(plotRewired).affected.map((a) => [a.id, a.causes]))
+
+// 9. A confirmed removal next to a part that nobody could read (EG-14)
+// The manifest is incomplete. Three facts were still checked one by one.
+const feed = (id, extra) => ({ scope: 'lab', id, version: '1', groups: [], ...extra })
+const needs = (id, mode, inputs, extra) => ({
+  scope: 'lab',
+  id,
+  version: '1',
+  groups: [{ mode, inputs: inputs.map((i) => ({ id: i, consumedVersion: '1' })) }],
+  ...extra,
+})
+const mixedSnapshot = {
+  scope: 'lab',
+  complete: false,
+  nodes: [
+    // The owner of the feed confirmed that it was removed.
+    { scope: 'lab', id: 'retiredFeed', state: 'deleted', deletedFromVersion: '1', evidence: 'confirmedAbsent' },
+    // This partition could not be read. It may have changed, moved or gone.
+    feed('darkFeed', { version: null, evidence: 'unobserved' }),
+    feed('mirrorFeed', { evidence: 'observed' }),
+    needs('oldReport', 'all-of', ['retiredFeed'], { evidence: 'observed' }),
+    needs('dashboard', 'any-of', ['retiredFeed', 'mirrorFeed'], { evidence: 'observed' }),
+    needs('darkReport', 'all-of', ['darkFeed'], { evidence: 'observed' }),
+    // Declared, but nobody said that its dependency list was seen in full.
+    needs('footnote', 'all-of', ['mirrorFeed']),
+  ],
+}
+const mixedResult = evaluateAlternatives(mixedSnapshot)
+console.log('mixed evidence:', {
+  confirmed: mixedResult.tombstones.map((t) => [t.id, t.confirmed]),
+  provenInvalid: mixedResult.provenInvalidNodes,
+  fresh: mixedResult.fresh,
+  preserved: mixedResult.preserved.map((p) => p.id),
+  possibleImpact: mixedResult.possibleImpactNodes,
+  uncertified: mixedResult.uncertifiedNodes,
+})
+// Losing sight of a node is still not a removal.
+try {
+  applyChanges(mixedSnapshot, [{ scope: 'lab', id: 'mirrorFeed', kind: 'delete', from: '1' }])
+} catch (err) {
+  console.log('deletion without evidence:', err.message)
+}

@@ -14,6 +14,7 @@ import {
   nextGeneration,
   normalizeOptionalVersion,
   parseDeps,
+  parseEvidence,
   parseGeneration,
   parseLineage,
   parseRestoration,
@@ -47,6 +48,7 @@ function readRawNode(n) {
     lineage,
     formerInputs,
     formerGroups,
+    evidence,
   } = n
   return {
     scope,
@@ -62,7 +64,14 @@ function readRawNode(n) {
     lineage,
     formerInputs,
     formerGroups,
+    evidence,
   }
+}
+
+// EG-14: a live entry's evidence, checked against its state and the manifest.
+function readEvidence(ws, entry, value) {
+  const { version, unresolved } = entry
+  return parseEvidence(value, { isTombstone: false, version, unresolved, complete: ws.complete })
 }
 
 function addNode(ws, raw) {
@@ -80,6 +89,7 @@ function addNode(ws, raw) {
       lineage: raw.lineage,
       formerInputs: raw.formerInputs,
       formerGroups: raw.formerGroups,
+      evidence: raw.evidence,
     })
     if (raw.restoration !== undefined) throw new Error('invalid node')
     // A restoration puts the record back as live edges, so it must fit the snapshot.
@@ -92,6 +102,7 @@ function addNode(ws, raw) {
       generation: tombstone.generation,
       restoration: null,
       unresolved: false,
+      evidence: null,
       deps: [],
       depKey: Array.isArray(raw.groups) ? 'groups' : Array.isArray(raw.inputs) ? 'inputs' : null,
     }
@@ -110,9 +121,11 @@ function addNode(ws, raw) {
       generation,
       restoration: parseRestoration(raw.restoration, generation),
       unresolved: parseLineage(raw, raw.inputs, raw.groups),
+      evidence: null,
       deps: parseDeps(ws.shape, raw.inputs, raw.groups),
       depKey: ws.shape === 'alternatives' ? 'groups' : 'inputs',
     }
+    entry.evidence = readEvidence(ws, entry, raw.evidence)
   }
   if (ws.byId.has(entry.id)) throw new Error('invalid node')
   ws.byId.set(entry.id, entry)
@@ -222,6 +235,7 @@ function writeNode(ws, entry) {
     const node = { scope: ws.scope, id: entry.id, state: 'deleted', deletedFromVersion: t.deletedFromVersion }
     if (t.tombstoneAt !== null) node.tombstoneAt = t.tombstoneAt
     if (t.generation > 0) node.generation = t.generation
+    if (t.evidence !== null) node.evidence = t.evidence
     node[entry.depKey ?? (ws.shape === 'alternatives' ? 'groups' : 'inputs')] = []
     if (t.former !== null) {
       node[ws.shape === 'alternatives' ? 'formerGroups' : 'formerInputs'] = writeDeps(ws, t.former.deps)
@@ -232,6 +246,7 @@ function writeNode(ws, entry) {
   if (entry.generation > 0) node.generation = entry.generation
   if (entry.restoration !== null) node.restoration = entry.restoration
   if (entry.unresolved) node.lineage = 'unresolved'
+  if (entry.evidence !== null) node.evidence = entry.evidence
   node[ws.shape === 'alternatives' ? 'groups' : 'inputs'] = writeDeps(ws, entry.deps)
   return node
 }
@@ -332,7 +347,9 @@ export function applyChangesInPlace(ws, changes, rules = LINEAGE_RULES.current) 
           rules !== LINEAGE_RULES.current || entry.unresolved
             ? null
             : { shape: entry.deps.length === 0 ? null : ws.shape, deps: entry.deps },
+        evidence: c.evidence ?? null,
       }
+      entry.evidence = null
       entry.version = null
       entry.restoration = null
       entry.unresolved = false
@@ -350,13 +367,18 @@ export function applyChangesInPlace(ws, changes, rules = LINEAGE_RULES.current) 
       entry.version = c.to
       entry.unresolved = deps === null && rules !== LINEAGE_RULES.recordedV1
       entry.deps = deps ?? []
+      entry.evidence = null
       entry.depKey = ws.shape === 'alternatives' ? 'groups' : 'inputs'
       ws.tombstones.delete(c.id)
     } else if (c.kind === 'loseVisibility') {
       entry.version = null
+      // A node that was stated to be observed is now stated not to be.
+      if (entry.evidence !== null) entry.evidence = 'unobserved'
     } else {
-      // update and regainVisibility both set a known version
+      // update and regainVisibility both set a known version. Neither says that
+      // the dependency list of that version was seen, so earlier evidence ends.
       entry.version = c.to
+      entry.evidence = null
     }
     ws.versions.set(c.id, entry.version)
   }
@@ -446,10 +468,14 @@ export function rewireInPlace(ws, id, rawInputs, rawGroups) {
     throw err
   }
   entry.unresolved = false
+  // What was observed was the list that has just been replaced.
+  if (entry.evidence === 'observed') entry.evidence = null
 }
 
-export function setCoverageInPlace(ws, complete) {
+// `evidence` (EG-14) sets or, with `null`, withdraws what single nodes state.
+export function setCoverageInPlace(ws, complete, evidence) {
   if (typeof complete !== 'boolean') throw new Error('invalid graph')
+  if (evidence !== undefined && !Array.isArray(evidence)) throw new Error('invalid node')
   if (complete) {
     // A complete manifest knows every live node's version.
     for (const entry of ws.entries) {
@@ -457,6 +483,19 @@ export function setCoverageInPlace(ws, complete) {
     }
   }
   ws.complete = complete
+  const seen = new Set()
+  for (const item of evidence ?? []) {
+    if (!isRecord(item)) throw new Error('invalid node')
+    const { id, evidence: value } = item
+    const entry = ws.byId.get(id)
+    if (entry === undefined || seen.has(id) || value === undefined) throw new Error('invalid node')
+    seen.add(id)
+    if (entry.tombstone !== null) {
+      entry.tombstone.evidence = value === null ? null : parseEvidence(value, { isTombstone: true })
+    } else {
+      entry.evidence = value === null ? null : readEvidence(ws, entry, value)
+    }
+  }
 }
 
 // EG-08. Apply confirmed deletions to a snapshot. Each deleted node becomes a
@@ -583,7 +622,9 @@ export function migrateToTombstoneSnapshot(graph, options = {}) {
       // The edges here belong to whatever the caller stored under the fake
       // version or left behind. Nobody recorded them as the deleted version's.
       former: null,
+      evidence: null,
     }
+    entry.evidence = null
     entry.version = null
     entry.restoration = null
     entry.unresolved = false
@@ -606,11 +647,13 @@ export function migrateToTombstoneSnapshot(graph, options = {}) {
         tombstoneAt: decl.tombstoneAt,
         generation: 0,
         former: null,
+        evidence: null,
       },
       version: null,
       generation: 0,
       restoration: null,
       unresolved: false,
+      evidence: null,
       deps: [],
       depKey: null,
     }

@@ -12,7 +12,7 @@ Invariants that every change must keep:
 - Inputs are read once and never mutated. Results share no structure with inputs.
 - Error messages are fixed strings. They never contain caller ids, versions, scopes or keys.
 - No recursion over graph depth. No enumeration without a budget. Every truncation is reported.
-- An incomplete manifest certifies nothing and proves nothing.
+- An incomplete manifest certifies nothing and proves nothing, except what follows from nodes that carry their own `evidence`. Lost access is never a deletion.
 - A restored or reappeared input never reinstates an approval. Only `reverifyInputs` does.
 - A node that comes back is never a source by default. Its dependencies are the recorded ones, or `lineage: 'unresolved'` until `rewireInputs`. Never infer either from an id.
 - A history ledger is append-only. An as-recorded answer never changes.

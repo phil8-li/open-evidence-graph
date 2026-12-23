@@ -7,17 +7,21 @@
 // fresh, even when the version strings are identical.
 // EG-14b: A node whose dependencies are not known (`lineage: 'unresolved'`) is
 // never a source, so it is never fresh and never grounds anything.
+// EG-14: On an incomplete manifest a node can still be certified or proven invalid
+// when it and everything the conclusion rests on carry their own evidence.
 // EG-10: Every fresh node carries a grounded support that ends at a node with
 // no dependencies, so a cycle can never support itself.
 
 import {
   forEachFormerEdge,
+  isConfirmedAbsent,
   isNonEmptyCode,
   isOptionalVersion,
   isRecord,
   isTombstoneState,
   nextGeneration,
   normalizeOptionalVersion,
+  parseEvidence,
   parseGeneration,
   parseLineage,
   parseRestoration,
@@ -275,7 +279,10 @@ function computeLocalGfp(nodeOrder, nodeGroups, versions, edgeStatusByNode, bloc
 // An all-of group fails when one input is absent or proven invalid; an any-of
 // group fails only when every alternative is. A cycle cannot prove itself invalid,
 // just as it cannot prove itself fresh.
-function computeProvenInvalid(nodeOrder, nodeGroups, edgeStatusByNode, deletedSet) {
+// EG-14: `provableSet` is `null` on a complete manifest. On an incomplete one it
+// holds the observed nodes: nothing is proven about any other node, and an
+// undeclared input is not missing, only not seen.
+function computeProvenInvalid(nodeOrder, nodeGroups, edgeStatusByNode, deletedSet, provableSet) {
   const invalid = new Set()
   const queue = []
   const listeners = new Map()
@@ -289,6 +296,7 @@ function computeProvenInvalid(nodeOrder, nodeGroups, edgeStatusByNode, deletedSe
       queue.push(id)
       continue
     }
+    if (provableSet !== null && !provableSet.has(id)) continue
     const groups = nodeGroups.get(id)
     const edgeStatuses = edgeStatusByNode.get(id)
     const remaining = new Array(groups.length)
@@ -297,7 +305,7 @@ function computeProvenInvalid(nodeOrder, nodeGroups, edgeStatusByNode, deletedSe
       const g = groups[gi]
       let missing = 0
       for (const inp of g.inputs) {
-        if (edgeStatuses.get(inp.id) === 'dangling') missing++
+        if (provableSet === null && edgeStatuses.get(inp.id) === 'dangling') missing++
       }
       if (g.mode === 'all-of') {
         remaining[gi] = 1
@@ -341,7 +349,7 @@ export function tombstoneRecord(tombstone, complete) {
     id: tombstone.id,
     deletedFromVersion: tombstone.deletedFromVersion,
     tombstoneAt: tombstone.tombstoneAt,
-    confirmed: complete,
+    confirmed: isConfirmedAbsent(tombstone, complete),
   }
   if (tombstone.generation > 0) record.generation = tombstone.generation
   return record
@@ -387,6 +395,9 @@ export function evaluateAlternatives(graph, changes = []) {
   // EG-14b: live nodes whose dependencies are not known, in declaration order.
   const unresolvedSet = new Set()
   let usesGenerations = false
+  // EG-14: live nodes whose version and full dependency list were seen.
+  const observedSet = new Set()
+  let usesEvidence = false
 
   for (const n of nodes) {
     if (!isRecord(n)) throw new Error('invalid node')
@@ -404,8 +415,10 @@ export function evaluateAlternatives(graph, changes = []) {
       lineage,
       formerInputs,
       formerGroups,
+      evidence: rawEvidence,
     } = n
     if (rawGeneration !== undefined || rawRestoration !== undefined) usesGenerations = true
+    if (rawEvidence !== undefined) usesEvidence = true
     if (isTombstoneState(state)) {
       const tombstone = parseTombstone(scope, {
         nodeScope,
@@ -419,6 +432,7 @@ export function evaluateAlternatives(graph, changes = []) {
         lineage,
         formerInputs,
         formerGroups,
+        evidence: rawEvidence,
       })
       if (versions.has(id) || rawRestoration !== undefined) throw new Error('invalid node')
       if (tombstone.generation !== 0) generations.set(id, tombstone.generation)
@@ -450,6 +464,10 @@ export function evaluateAlternatives(graph, changes = []) {
     const generation = parseGeneration(rawGeneration, 'invalid node')
     const restoration = parseRestoration(rawRestoration, generation)
     if (parseLineage({ lineage, formerInputs, formerGroups }, inputs, rawGroups)) unresolvedSet.add(id)
+    const unresolved = unresolvedSet.has(id)
+    if (parseEvidence(rawEvidence, { isTombstone: false, version, unresolved, complete }) === 'observed') {
+      observedSet.add(id)
+    }
 
     const inputVersionForNode = new Map()
     // Allocated only when an edge names a generation, so 0.1 snapshots pay nothing.
@@ -563,7 +581,7 @@ export function evaluateAlternatives(graph, changes = []) {
             deletedFromVersion: tombstone.deletedFromVersion,
             tombstoneAt: tombstone.tombstoneAt,
             status: 'deletedInput',
-            confirmed: complete,
+            confirmed: isConfirmedAbsent(tombstone, complete),
             proposed: false,
           }
           deletedInputEdges.push(record)
@@ -627,7 +645,8 @@ export function evaluateAlternatives(graph, changes = []) {
     unresolvedSet.size > 0 ||
     reportDangling ||
     lifecycleOptIn ||
-    usesGenerations
+    usesGenerations ||
+    usesEvidence
   const changedIds = effectiveChanges.map((c) => c.id)
   const changedSet = new Set(changedIds)
   // Nodes that no fixed point may take as grounded, whatever their edges say.
@@ -747,7 +766,31 @@ export function evaluateAlternatives(graph, changes = []) {
     }
   }
 
-  const demonstrablyFreshSet = complete ? localLfp : new Set()
+  // EG-14: what was observed about a node ends with a change to it.
+  let observedNow = observedSet
+  if (!complete && observedSet.size > 0 && changedIds.length > 0) {
+    observedNow = new Set(observedSet)
+    for (const id of changedIds) observedNow.delete(id)
+  }
+  // On an incomplete manifest only observed nodes can be certified, and only by a
+  // derivation in which every node is observed. The rest of `localLfp` holds if
+  // nothing unseen contradicts it, which is not a certificate.
+  let demonstrablyFreshSet = localLfp
+  let certifiedGrounding = groundingByNode
+  if (!complete) {
+    demonstrablyFreshSet = new Set()
+    if (observedNow.size > 0) {
+      certifiedGrounding = new Map()
+      demonstrablyFreshSet = computeLocalLfp(
+        nodeOrder,
+        nodeGroups,
+        versions,
+        edgeStatusByNode,
+        new Set(nodeOrder.filter((id) => !observedNow.has(id))),
+        certifiedGrounding,
+      )
+    }
+  }
   const affectedSet = new Set()
 
   if (complete) {
@@ -765,7 +808,9 @@ export function evaluateAlternatives(graph, changes = []) {
       }
     }
     for (const id of nodeOrder) {
-      if (affectedSet.has(id)) continue
+      // A certified node stands on another alternative: what happened to one of
+      // its inputs neither affects it nor passes through it.
+      if (affectedSet.has(id) || demonstrablyFreshSet.has(id)) continue
       if (
         nodeStaleInputs.get(id).length > 0 ||
         nodeUnknownInputs.get(id).length > 0 ||
@@ -782,7 +827,7 @@ export function evaluateAlternatives(graph, changes = []) {
     for (let i = 0; i < disturbQueue.length; i++) {
       const u = disturbQueue[i]
       for (const next of children.get(u)) {
-        if (affectedSet.has(next)) continue
+        if (affectedSet.has(next) || demonstrablyFreshSet.has(next)) continue
         affectedSet.add(next)
         disturbQueue.push(next)
       }
@@ -888,11 +933,19 @@ export function evaluateAlternatives(graph, changes = []) {
     bfsOverAffected([{ id, origin }])
   }
 
-  // Only a complete manifest can prove a prerequisite absent.
-  const provenInvalidSet =
-    complete && lifecycleAware
-      ? computeProvenInvalid(nodeOrder, nodeGroups, edgeStatusByNode, deletedSet)
-      : new Set()
+  // Only a complete manifest, or a removal with its own evidence, can prove a
+  // prerequisite absent.
+  let provenInvalidSet = new Set()
+  if (complete && lifecycleAware) {
+    provenInvalidSet = computeProvenInvalid(nodeOrder, nodeGroups, edgeStatusByNode, deletedSet, null)
+  } else if (!complete) {
+    const confirmedSet = new Set(
+      deletionRootIds.filter((id) => deletionById.has(id) || isConfirmedAbsent(tombstones.get(id), complete)),
+    )
+    if (confirmedSet.size > 0) {
+      provenInvalidSet = computeProvenInvalid(nodeOrder, nodeGroups, edgeStatusByNode, confirmedSet, observedNow)
+    }
+  }
 
   const affected = orderedAffected.map((id) => {
     const groups = nodeGroups.get(id)
@@ -944,7 +997,7 @@ export function evaluateAlternatives(graph, changes = []) {
   })
 
   const preserved = []
-  if (complete) {
+  if (demonstrablyFreshSet.size > 0) {
     for (const id of nodeOrder) {
       if (!demonstrablyFreshSet.has(id)) continue
       const groups = nodeGroups.get(id)
@@ -1039,7 +1092,7 @@ export function evaluateAlternatives(graph, changes = []) {
         !affectedSet.has(id) &&
         !tombstones.has(id),
     ),
-    grounding: fresh.map((id) => ({ id, ...groundingByNode.get(id) })),
+    grounding: fresh.map((id) => ({ id, ...certifiedGrounding.get(id) })),
   }
   if (unresolvedSet.size > 0) result.unresolvedLineageNodes = [...unresolvedSet]
   return result

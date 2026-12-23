@@ -97,7 +97,8 @@ const REASON_TEXT = Object.freeze({
   unsatisfiedGroup: 'At least one of its dependency groups is no longer satisfied.',
   unresolvedCycle:
     'Its remaining support runs through a cycle. A cycle cannot justify itself, so it does not count as grounded.',
-  incompleteCoverage: 'The manifest is incomplete, so freshness cannot be certified.',
+  incompleteCoverage:
+    'The manifest is incomplete, and this node or one that it needs was not observed, so freshness cannot be certified.',
   deletedNode: 'This node itself was deleted.',
   deletedInput: 'A direct input was deleted.',
   deletedUpstream: 'A node further upstream was deleted.',
@@ -131,6 +132,12 @@ const REASON_SHORT = Object.freeze({
   regainedVisibility: 'visible again',
   lostVisibility: 'visibility lost',
   transitive: 'downstream of a change',
+})
+
+const EVIDENCE_TEXT = Object.freeze({
+  observed: 'observed',
+  unobserved: 'not observed',
+  confirmedAbsent: 'removal confirmed independently',
 })
 
 const TRUNCATION_TEXT = Object.freeze({
@@ -660,7 +667,9 @@ export function flattenSnapshot(alt) {
         }
       }
     }
-    const { groups, version, ...rest } = node
+    // Evidence about a live node says nothing about a path, and `unobserved`
+    // would contradict the placeholder version.
+    const { groups, version, evidence, ...rest } = node
     nodes[i] = { ...rest, version: typeof version === 'string' ? version : UNKNOWN_VERSION, inputs }
   }
   const { nodes: ignored, ...graph } = alt
@@ -880,7 +889,10 @@ function describeEvent(event) {
     case 'rewire':
       return `rewire the dependencies of ${clip(String(event.id), 48)}`
     case 'coverage':
-      return event.complete ? 'manifest declared complete' : 'manifest declared incomplete'
+      if (!Array.isArray(event.evidence) || event.evidence.length === 0) {
+        return event.complete ? 'manifest declared complete' : 'manifest declared incomplete'
+      }
+      return `manifest ${event.complete ? 'complete' : 'incomplete'}, evidence recorded for ${count(event.evidence.length, 'node')}`
     case 'migration':
       return 'ledger migrated from version 0.2'
     case 'correction':
@@ -1613,7 +1625,9 @@ function tombstoneText(record, relation, proposed) {
   const confirmation = proposed
     ? 'This deletion is only proposed.'
     : record.confirmed
-      ? 'Confirmed: the manifest is complete.'
+      ? record.independent
+        ? 'Confirmed independently: the manifest itself is incomplete.'
+        : 'Confirmed: the manifest is complete.'
       : 'Not confirmed: the manifest is incomplete.'
   const who = relation === 'self' ? 'This node' : clip(record.id, 48)
   return `${who} was deleted from ${version}${when}. ${confirmation}`
@@ -1633,7 +1647,7 @@ function buildTombstones(an, node, witnesses) {
       tombstoneAt: record.tombstoneAt ?? null,
       confirmed: record.confirmed === true,
       proposed,
-      text: tombstoneText(record, relation, proposed),
+      text: tombstoneText({ ...record, independent: !an.evaluation.complete }, relation, proposed),
     })
   }
   const self = an.tombstones.get(node.id)
@@ -1652,7 +1666,7 @@ function buildTombstones(an, node, witnesses) {
       const record = an.tombstones.get(path.root)
       const change = witnesses.basis === 'snapshot' ? undefined : an.proposed.find((item) => item.id === path.root && item.kind === 'delete')
       if (record !== undefined) add(record, path.depth === 1 ? 'input' : 'upstream', false)
-      else add({ id: path.root, deletedFromVersion: change?.from ?? null, tombstoneAt: change?.tombstoneAt ?? null, confirmed: an.evaluation.complete }, path.depth === 1 ? 'input' : 'upstream', change !== undefined)
+      else add({ id: path.root, deletedFromVersion: change?.from ?? null, tombstoneAt: change?.tombstoneAt ?? null, confirmed: an.evaluation.complete || change?.evidence === 'confirmedAbsent' }, path.depth === 1 ? 'input' : 'upstream', change !== undefined)
     }
   }
   return out
@@ -1786,6 +1800,8 @@ function buildExplanation(session, an, state, index) {
       value: node.lineage === 'unresolved' ? 'not known' : count(an.inputs[index].length, 'node'),
     })
   }
+  const evidence = EVIDENCE_TEXT[node.evidence]
+  if (evidence !== undefined) facts.push({ label: 'Evidence', value: evidence })
   facts.push({ label: 'Consumed by', value: count(an.consumers[index].length, 'node') })
   if (Number.isInteger(node.generation) && node.generation > 0) {
     facts.push({ label: 'Generation', value: `${node.generation}${node.restoration ? ` (${node.restoration})` : ''}` })
@@ -1995,7 +2011,11 @@ export function buildView(session, rawState) {
       tone: 'partial',
       icon: 'circle-alert',
       title: 'Incomplete manifest: partial result',
-      text: `This snapshot declares complete: false. The library certifies nothing as fresh, and a deletion cannot be confirmed. ${count(an.counts.unknown, 'node is', 'nodes are')} reported as unknown.`,
+      text: `This snapshot declares complete: false. ${
+        an.nodes.some((node) => node.evidence === 'observed' || node.evidence === 'confirmedAbsent')
+          ? 'Only nodes that carry their own evidence can be certified fresh or proven invalid.'
+          : 'The library certifies nothing as fresh, and a deletion cannot be confirmed.'
+      } ${count(an.counts.unknown, 'node is', 'nodes are')} reported as unknown.`,
       raise: null,
     })
   }

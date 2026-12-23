@@ -1,11 +1,13 @@
-// Synthetic benchmark script for open-evidence-graph (EG-01..EG-13).
+// Synthetic benchmark script for open-evidence-graph (EG-01..EG-14b).
 // Run with: node bench.mjs
 // Sections 1-4 are the 0.1 benchmarks, unchanged. Sections 5-10 cover deletion,
-// wide fan-out, dense diamonds and the history ledger.
+// wide fan-out, dense diamonds and the history ledger. Section 11 covers
+// evidence on single nodes and the lineage of restored nodes.
 
 import os from 'node:os'
 import {
   appendHistory,
+  applyChanges,
   createHistoryLedger,
   evaluateAlternatives,
   explainImpact,
@@ -228,5 +230,34 @@ console.log(
   measure(`history: verifyHistoryLedger (${M} nodes, 33 revisions)`, () => {
     const res = verifyHistoryLedger(ledger)
     return `ok=${res.ok}, ${res.checked} views compared`
+  })
+}
+
+// 11. Evidence on an incomplete manifest (EG-14), and a chain whose every second
+// node is deleted and restored with its dependencies (EG-14b)
+{
+  const nodes = Array.from({ length: N }, (_, i) => ({
+    scope: 'bench',
+    id: String(i),
+    version: '1',
+    evidence: 'observed',
+    groups: i === 0 ? [] : [{ mode: 'all-of', inputs: [{ id: String(i - 1), consumedVersion: '1' }] }],
+  }))
+  nodes.push({ scope: 'bench', id: 'dark', version: null, evidence: 'unobserved', groups: [] })
+  const graph = { scope: 'bench', complete: false, nodes }
+  measure('evaluateAlternatives (incomplete, all but one observed)', () => {
+    const res = evaluateAlternatives(graph)
+    return `${res.fresh.length} fresh, ${res.uncertifiedNodes.length} uncertified`
+  })
+  measure('evaluateAlternatives (incomplete, confirmed removal of the head)', () => {
+    const res = evaluateAlternatives(graph, [{ scope: 'bench', id: '0', kind: 'delete', from: '1', evidence: 'confirmedAbsent' }])
+    return `${res.provenInvalidNodes.length} proven invalid`
+  })
+  const every2nd = nodes.filter((_, i) => i % 2 === 1).map((n) => n.id)
+  const whole = { scope: 'bench', complete: true, nodes: nodes.slice(0, N) }
+  measure('applyChanges (delete then restore 10000 derived nodes)', () => {
+    const gone = applyChanges(whole, every2nd.map((id) => ({ scope: 'bench', id, kind: 'delete', from: '1' })))
+    const back = applyChanges(gone, every2nd.map((id) => ({ scope: 'bench', id, kind: 'restore', to: '1' })))
+    return `${back.nodes.filter((n) => n.groups.length > 0).length} derived nodes with their edges`
   })
 }

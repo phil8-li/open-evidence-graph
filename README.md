@@ -18,7 +18,7 @@ npm pack
 Install the resulting tarball in a separate ESM project with `npm install /absolute/path/to/open-evidence-graph-0.3.0.tgz`. Import using the package name. No npm registry availability is implied.
 
 ~~~js
-import { applyChanges, impact, reverifyInputs, rewireInputs, validateSnapshot } from 'open-evidence-graph'
+import { applyChanges, evaluateAlternatives, impact, reverifyInputs, rewireInputs, validateSnapshot } from 'open-evidence-graph'
 
 const node = (id, inputs = []) => ({ id, inputs, scope: 'demo', version: '1' })
 const graph = {
@@ -73,6 +73,33 @@ validateSnapshot(other).unresolvedLineageNodes // -> ['plot']
 rewireInputs(other, { id: 'plot', inputs: [{ id: 'data', consumedVersion: '1' }] })
 ~~~
 
+One part of a manifest that cannot be read does not hide what is known about the rest. A node can carry its own evidence:
+
+~~~js
+const alt = (id, extra, ...anyOf) => ({
+  scope: 'demo',
+  id,
+  version: '1',
+  groups: anyOf.length === 0 ? [] : [{ mode: 'any-of', inputs: anyOf.map((i) => ({ id: i, consumedVersion: '1' })) }],
+  ...extra,
+})
+const partial = {
+  scope: 'demo',
+  complete: false,
+  nodes: [
+    { scope: 'demo', id: 'retired', state: 'deleted', evidence: 'confirmedAbsent' }, // its owner confirmed the removal
+    alt('dark', { version: null, evidence: 'unobserved' }), // could not be read
+    alt('mirror', { evidence: 'observed' }), // version and full dependency list were seen
+    alt('strict', { evidence: 'observed' }, 'retired'),
+    alt('dash', { evidence: 'observed' }, 'retired', 'mirror'),
+  ],
+}
+const result = evaluateAlternatives(partial)
+result.provenInvalidNodes // -> ['retired', 'strict']
+result.fresh // -> ['mirror', 'dash']
+result.uncertifiedNodes // -> ['dark']
+~~~
+
 ## Explorer
 
 `node demo/serve.mjs` serves a local-first explorer on `127.0.0.1`: a graph and a synchronized keyboard-accessible list, a "Why affected?" panel, an as-of revision scrubber, and built-in scenarios including a 20,000-node chain. It has no build step and makes no network request. See [demo/README.md](demo/README.md).
@@ -84,10 +111,11 @@ rewireInputs(other, { id: 'plot', inputs: [{ id: 'data', consumedVersion: '1' }]
 - **`evaluateAlternatives(graph, changes = [])` (EG-06):** Evaluates conjunctive (`all-of`) and disjunctive (`any-of`) dependency groups using iterative O(V + E) **least-fixed-point grounding** (`cycleSemantics: 'least-fixed-point-grounding'`). A demonstrably fresh alternative in an `any-of` group preserves a derived node only when coverage is complete (`complete: true`) and the alternative has a matching consumed version and finite grounded derivation. Unresolved cycles cannot self-justify freshness and are isolated in `unresolvedCycleNodes`. Every affected root carries `via: null` (with `origin: { kind: 'staleEdge' | 'unknownVersionEdge' | 'unresolvedCycle', from }` when edge- or cycle-seeded) so following `via` always terminates at `null` within `affected`.
 - **`iterateCausalPaths(graph, changes, options?)` & `explainImpact(graph, changes, options?)` (EG-07):** Iterative simple-path DFS enumerator and bounded collector with `roots`, `targets`, `maxRoots`, `maxDepth`, `maxPaths`, and `maxSteps` budgets (defaults exported as `DEFAULT_EXPLAIN_LIMITS`; unknown option keys are rejected eagerly). Stops deterministically on cycles (simple paths only), handles 20,000+ node chains without recursion, pre-prunes non-reaching branches when `targets` is supplied, and explicitly reports `{ truncated, reasons, omittedRoots, stats }` (with `truncated: true` on `iterateCausalPaths` until `done` is `true`, and `consumerStopped` recorded on early `break`, `return()`, or `throw()`).
 
-- **Deletion as a first-class change (EG-08):** Every API above accepts a deletion change `{ scope, id, kind: 'delete', from }` (no `to`) and a tombstone node `{ scope, id, state: 'deleted', deletedFromVersion?, tombstoneAt? }`. A deletion is evaluated against the pre-delete snapshot, so every former consumer is reached and labelled `deletedInput` or `deletedUpstream`, with witnesses rooted at the deleted node. Edges into a tombstone are reported as `deletedInputEdges`, separately from `staleEdges` and `unknownVersionEdges`. A tombstone is never `fresh`; a surviving `any-of` alternative still preserves its consumer. A consumer whose mandatory prerequisite is confirmed absent is `provenInvalid`; a version change stays `possibleImpact`. An incomplete manifest refuses a deletion (`unconfirmed deletion`) and never proves anything. `applyDeletion(graph, deletions)` and `migrateToTombstoneSnapshot(graph, options)` produce tombstone snapshots. See [migration](docs/MIGRATION.md).
+- **Deletion as a first-class change (EG-08):** Every API above accepts a deletion change `{ scope, id, kind: 'delete', from }` (no `to`) and a tombstone node `{ scope, id, state: 'deleted', deletedFromVersion?, tombstoneAt? }`. A deletion is evaluated against the pre-delete snapshot, so every former consumer is reached and labelled `deletedInput` or `deletedUpstream`, with witnesses rooted at the deleted node. Edges into a tombstone are reported as `deletedInputEdges`, separately from `staleEdges` and `unknownVersionEdges`. A tombstone is never `fresh`; a surviving `any-of` alternative still preserves its consumer. A consumer whose mandatory prerequisite is confirmed absent is `provenInvalid`; a version change stays `possibleImpact`. An incomplete manifest refuses a deletion (`unconfirmed deletion`) and proves nothing, unless the removal carries its own evidence (EG-14). `applyDeletion(graph, deletions)` and `migrateToTombstoneSnapshot(graph, options)` produce tombstone snapshots. See [migration](docs/MIGRATION.md).
 
 - **Restoration, not regained visibility (EG-09):** `{ kind: 'restore' | 'reappear', to }` brings a tombstone back as a new incarnation (`generation` + 1). An edge approved against an earlier incarnation is a `restoredInputEdge` with `approvalInvalidated: true`, even when the version strings are identical, until `reverifyInputs(graph, { id, inputs? })`. `{ kind: 'regainVisibility', to }` on an incomplete manifest keeps the incarnation and any approval whose version still matches. `applyChanges(graph, changes)` applies any mix of changes.
 - **Dependencies of a restored node (EG-14b):** a tombstone records the node's dependencies in `formerInputs` or `formerGroups`. A `restore` to exactly the deleted version puts them back unrefreshed, so an input that moved meanwhile gives a stale edge. Every other return has `lineage: 'unresolved'`: listed in `unresolvedLineageNodes`, never fresh, never grounding a consumer. `rewireInputs(graph, { id, inputs | groups })` resolves it; an empty list declares a source.
+- **Evidence about single nodes (EG-14):** on an incomplete manifest, a live node can state `evidence: 'observed'` (its version and full dependency list were seen) or `'unobserved'`, and a tombstone or a `delete` change `'confirmedAbsent'`. A node is certified, or proven invalid, only when everything the conclusion rests on carries evidence. Contradictions are refused. Lost access, an undeclared reference and an unread part never become a deletion.
 - **Complex alternatives (EG-10):** lifecycle-aware `evaluateAlternatives` results list every node exactly once in `fresh`, `possibleImpactNodes`, `provenInvalidNodes` or `uncertifiedNodes`, and give one `grounding` step per fresh node. Following `via` ends at a node with no dependencies, so a cycle can never support itself.
 - **History ledger (EG-13):** `createHistoryLedger(baseline)` and `appendHistory(ledger, events)` keep an append-only record. `reconstructAsOf(ledger, revision, { knownAt? })` returns the snapshot and impact as of any revision, as recorded or as corrected. `compareHistoryPoints` diffs two points. `replayCorrections` appends corrections without changing any earlier as-recorded answer. `verifyHistoryLedger` checks every reconstruction against a full replay, bit for bit. `migrateHistoryLedger` upgrades a ledger recorded by 0.2 without changing any answer 0.2 gave.
 
@@ -95,7 +123,7 @@ rewireInputs(other, { id: 'plot', inputs: [{ id: 'data', consumedVersion: '1' }]
 
 - **Immutability & prototype safety:** Caller inputs are read once into local structures and never mutated (verified with deep-frozen inputs and accessor-property regressions). All internal lookups use `Map` and `Set`.
 - **Trust boundary:** Invalid boundaries fail the entire call without leaking caller IDs, scopes, option keys, or version strings in `Error` messages.
-- **Explicit unknowns:** `complete: false` is preserved unchanged; missing coverage never proves freshness, exhaustiveness, deletion or invalidity.
+- **Explicit unknowns:** `complete: false` is preserved unchanged; missing coverage never proves freshness, exhaustiveness, deletion or invalidity. Only nodes with their own evidence can be judged on an incomplete manifest.
 - **Possible versus proven:** a version change, a stale edge or a restored input is `possibleImpact`. Only a confirmed absent prerequisite with no surviving alternative is `provenInvalid`.
 - **Compatibility:** a call that was valid in 0.1 returns a deep-equal result. New result fields appear only in lifecycle-aware calls. 0.3 changes what a deletion records and what a return restores; see [migration](docs/MIGRATION.md).
 - **Complexity:** `impact`, `validateSnapshot`, and `evaluateAlternatives` run in O(V + E + C) iterative time and space. `explainImpact` runs O(V + E) validation (plus optional reverse-BFS pruning when `targets` is given) followed by bounded DFS visiting at most `maxSteps` nodes, emitting at most `maxPaths` paths, and examining at most O(`maxSteps * min(V, maxDepth + 1)`) edges (independent of hub out-degree, because `maxDepth` pops after the first non-path child).

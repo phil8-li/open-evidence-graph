@@ -1,11 +1,11 @@
 # Open Evidence Graph — engineering handoff
 
-**State.** EG-01 through EG-13 and EG-14b are implemented. Package version `0.3.0`. Zero runtime dependencies; modular ESM under `src/`, re-exported by [index.js](../index.js), with strict NodeNext declarations in [index.d.ts](../index.d.ts). `main` is at `3ec04fd` (0.2.0) and its CI passed on 2026-12-23. Version 0.3.0 is on a review branch. No tag was made after `v0.1.0`, and nothing is published.
+**State.** EG-01 through EG-14b are implemented. Package version `0.3.0`. Zero runtime dependencies; modular ESM under `src/`, re-exported by [index.js](../index.js), with strict NodeNext declarations in [index.d.ts](../index.d.ts). `main` is at `3ec04fd` (0.2.0) and its CI passed on 2026-12-23. Version 0.3.0 is on a review branch. No tag was made after `v0.1.0`, and nothing is published.
 
 | Branch | Base | Contents |
 | --- | --- | --- |
 | `main` | | EG-01..EG-13, version `0.2.0` (`3ec04fd`) |
-| `feat/eg-14-per-node-evidence-and-lineage` | `main` | EG-14b, version `0.3.0` |
+| `feat/eg-14-per-node-evidence-and-lineage` | `main` | EG-14b, then EG-14, version `0.3.0` |
 
 **Reproduce and verify.**
 
@@ -24,7 +24,7 @@ node demo/serve.mjs
 
 | File | Purpose |
 | --- | --- |
-| `src/validation.js` | Shared boundary checks: graph shell, change kinds, tombstones, generations. Fixed error strings |
+| `src/validation.js` | Shared boundary checks: graph shell, change kinds, tombstones, generations, dependency lists, lineage, evidence. Fixed error strings |
 | `src/impact.js` | `impact` and the standard-shape builder used by `explain.js` (EG-01..04, 08, 09) |
 | `src/versioned.js` | `validateSnapshot` (EG-05, 08, 09) |
 | `src/alternatives.js` | `evaluateAlternatives`: both fixed points, proven-invalid, grounding (EG-06, 08, 09, 10) |
@@ -42,7 +42,8 @@ node demo/serve.mjs
 3. **Restoration (EG-09).** A node that comes back has a higher `generation`. An edge approved against an earlier generation is `restoredInput` and its approval is invalid until `reverifyInputs`.
 4. **Alternatives (EG-10).** Four disjoint node classes and one grounding step per fresh node.
 5. **Lineage (EG-14b).** A tombstone records what the node depended on. Only a `restore` to exactly that version puts it back. Any other return is `lineage: 'unresolved'`, which every evaluator treats as "never a source" and only `rewireInputs` resolves.
-6. **History (EG-13).** The ledger folds events over working snapshots from `src/lifecycle.js` and summarizes each point with the evaluators. Corrections are events; `knownAt` selects which ones a view sees.
+6. **Evidence (EG-14).** On an incomplete manifest, `evaluateAlternatives` runs the grounding a second time over observed nodes only, and the proven-invalid fixed point starts at confirmed removals and passes through observed nodes only. With no evidence both are empty, which is the 0.2 answer.
+7. **History (EG-13).** The ledger folds events over working snapshots from `src/lifecycle.js` and summarizes each point with the evaluators. Corrections are events; `knownAt` selects which ones a view sees.
 
 Design reasoning and rejected alternatives are in [architecture](ARCHITECTURE.md). Upgrade steps are in [migration](MIGRATION.md).
 
@@ -69,8 +70,9 @@ The fixes were not reviewed a second time.
 ## Residual risks and known limitations
 
 - **CI ran on `main` only.** The push workflow passed on `ubuntu-latest` with Node `22.12.0`, `22` and `24` at `3ec04fd` on 2026-12-23. The 0.3.0 branch has local runs only.
-- **The explorer was checked by its model tests and headless Chrome screenshots only.** No screen reader, no Firefox or Safari, no real pointer or touch input.
-- **One snapshot cannot hold a confirmed deletion next to an unknown version.** `version: null` needs `complete: false`, and an incomplete manifest reports every tombstone as unconfirmed and proves nothing (EG-14).
+- **The explorer was checked by its model tests and by text checks and screenshots in headless Chromium and WebKit.** No screen reader, no Firefox, no native Safari, no real touch input (EG-16).
+- **Evidence is the host's word.** The library checks that a statement does not contradict the node or the manifest. It cannot check that a dependency list marked `'observed'` is really the full one, or that a removal was really confirmed. A wrong statement gives a wrong certificate.
+- **A change drops `'observed'`.** After an update on an incomplete manifest, the updated node and everything on it stay uncertified until the host states the evidence again. That is on purpose, and it is extra work for a host that reads in small steps.
 - **The generation is the only proof that a node came back.** `applyChanges` and the ledger maintain it. A hand-written live node with the old generation erases it, and one snapshot cannot reveal that.
 - **A node that 0.2 already restored looks like a source in a stored snapshot.** 0.3 cannot tell the two apart, and reads it as 0.2 did. `migrateToTombstoneSnapshot(graph, { unresolvedRestorations: true })` marks such nodes; the caller has to ask for it. A ledger does not have this gap: its migration marks them.
 - **A migrated ledger does not rebuild lost dependencies.** The reviewer declares them with `rewire`, even where the older events would show them.
@@ -85,4 +87,4 @@ The fixes were not reviewed a second time.
 
 ## Next unresolved ticket
 
-- **EG-14 | Confirmed deletion next to unknown versions.** See [roadmap](ROADMAP.md#open-tickets).
+- **EG-15 | Ledger storage adapter.** See [roadmap](ROADMAP.md#open-tickets).

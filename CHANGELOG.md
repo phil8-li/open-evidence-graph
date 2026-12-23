@@ -10,6 +10,10 @@ Not tagged, not published. Steps to upgrade are in [docs/MIGRATION.md](docs/MIGR
 
 ### Added
 
+- **EG-14: Evidence about single nodes.** A node can state `evidence: 'observed'`, `'unobserved'` or, on a tombstone, `'confirmedAbsent'`. One incomplete snapshot can now hold a removal that was confirmed independently, a part that nobody could read, and an alternative that is still certified. `complete` keeps its meaning, and a snapshot without the field gives the 0.2 result.
+  - A `delete` change can carry `evidence: 'confirmedAbsent'` and is then accepted on an incomplete manifest. With it, `from: null` is accepted for a node whose version was not known.
+  - A ledger `coverage` event can carry `evidence` for single nodes.
+  - Contradicting statements are refused with `invalid node`.
 - `formerInputs` and `formerGroups` on tombstones, `lineage: 'unresolved'` on live nodes, the cause `unresolvedLineage`, and `unresolvedLineageNodes` in results that have any.
 - `rewireInputs(graph, { id, inputs | groups })`: declare what a live node depends on. The snapshot counterpart of the ledger's `rewire` event.
 - `migrateHistoryLedger(ledger)`: upgrade a ledger that 0.2 recorded without changing any answer 0.2 gave.
@@ -20,7 +24,7 @@ Not tagged, not published. Steps to upgrade are in [docs/MIGRATION.md](docs/MIGR
 
 - New ledgers have the format `open-evidence-graph/history@2`. A `history@1` ledger must be migrated first.
 - `compareHistoryPoints` lists a node in `dependenciesChanged` when its lineage became known or unknown.
-- The explorer shows unresolved lineage and migrates a pasted 0.2 ledger.
+- The explorer shows unresolved lineage and evidence, and migrates a pasted 0.2 ledger.
 
 ## 0.2.0 — 2026-12-23
 

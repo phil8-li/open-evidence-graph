@@ -45,7 +45,7 @@ const EVENT_KEYS = {
   reverify: new Set(['type', 'id', 'inputs', 'label']),
   declare: new Set(['type', 'nodes', 'label']),
   rewire: new Set(['type', 'id', 'inputs', 'groups', 'label']),
-  coverage: new Set(['type', 'complete', 'label']),
+  coverage: new Set(['type', 'complete', 'evidence', 'label']),
   correction: new Set(['type', 'corrects', 'replacement', 'reason', 'label']),
 }
 
@@ -138,6 +138,10 @@ function normalizeEvent(input, allowCorrection) {
   } else if (type === 'coverage') {
     if (typeof input.complete !== 'boolean') throw new Error('invalid event')
     event.complete = input.complete
+    if (input.evidence !== undefined) {
+      if (!Array.isArray(input.evidence)) throw new Error('invalid event')
+      event.evidence = cloneJson(input.evidence, 'invalid event')
+    }
   } else {
     if (!allowCorrection || !isBudgetInteger(input.corrects) || input.corrects < 1) {
       throw new Error('invalid correction')
@@ -184,7 +188,7 @@ function applyEvent(ws, event, rules = LINEAGE_RULES.current) {
       rewireInPlace(ws, event.id, event.inputs, event.groups)
       return
     case 'coverage':
-      setCoverageInPlace(ws, event.complete)
+      setCoverageInPlace(ws, event.complete, event.evidence)
       return
     default:
       // A correction or a migration changes how earlier revisions are read, not

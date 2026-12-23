@@ -314,9 +314,24 @@ export type LegacyNodeShape = {
   readonly generation?: undefined
   readonly restoration?: undefined
   readonly lineage?: undefined
+  readonly evidence?: undefined
 }
 
 export type DanglingReferencePolicy = 'reject' | 'report'
+
+/**
+ * EG-14: what one node states about itself, whatever `complete` says about the
+ * manifest as a whole. A statement that contradicts the node or the manifest is
+ * rejected with `invalid node`. No field means no statement.
+ *
+ * `observed`: this live node's version and its full dependency list were seen.
+ * `unobserved`: nothing about this live node was seen, not even whether it still
+ * exists. It has no version, and the manifest is incomplete.
+ */
+export type NodeEvidence = 'observed' | 'unobserved'
+
+/** EG-14: the removal of this node was confirmed independently of the manifest. */
+export type AbsenceEvidence = 'confirmedAbsent'
 
 /** A confirmed removal. `from` is the version being removed. A deletion has no `to`. */
 export type DeleteChange = {
@@ -325,6 +340,22 @@ export type DeleteChange = {
   readonly kind: 'delete'
   readonly from: string
   /** Opaque caller label for when the removal happened. Never interpreted. */
+  readonly tombstoneAt?: string | null | undefined
+  /** EG-14: needed on an incomplete manifest, which cannot confirm a removal by itself. */
+  readonly evidence?: AbsenceEvidence | undefined
+  readonly to?: never
+}
+
+/**
+ * EG-14: a confirmed removal of a node whose version was not known at the time.
+ * `from` must be an explicit `null`.
+ */
+export type ConfirmedAbsenceChange = {
+  readonly scope: string
+  readonly id: string
+  readonly kind: 'delete'
+  readonly from: null
+  readonly evidence: AbsenceEvidence
   readonly tombstoneAt?: string | null | undefined
   readonly to?: never
 }
@@ -341,6 +372,7 @@ export type GraphChange =
   | Change
   | UpdateChange
   | DeleteChange
+  | ConfirmedAbsenceChange
   | RestoreChange
   | ReappearChange
   | RegainVisibilityChange
@@ -351,8 +383,11 @@ export type EffectiveDeleteChange = {
   readonly scope: string
   readonly id: string
   readonly kind: 'delete'
-  readonly from: string
+  /** `null` only for a `ConfirmedAbsenceChange`. */
+  readonly from: string | null
   readonly tombstoneAt: string | null
+  /** EG-14: present only when the change carried it. */
+  readonly evidence?: AbsenceEvidence
 }
 
 export type EffectiveChange =
@@ -386,6 +421,8 @@ export type Tombstone = {
   /** EG-14b: `formerInputs` in the alternatives shape. A tombstone has at most one of the two. */
   readonly formerGroups?: readonly LifecycleDependencyGroup[] | undefined
   readonly lineage?: undefined
+  /** EG-14: the removal was confirmed independently of the manifest. */
+  readonly evidence?: AbsenceEvidence | undefined
   /** EG-09: generation of the incarnation that was deleted. Absent means 0. */
   readonly generation?: number | undefined
 }
@@ -402,6 +439,8 @@ export type LiveNodeState = {
    * `rewireInputs` (or a ledger `rewire` event) resolves it.
    */
   readonly lineage?: 'unresolved' | undefined
+  /** EG-14: what this node states about itself. */
+  readonly evidence?: NodeEvidence | undefined
 }
 
 export type LifecycleGraph = {
@@ -451,7 +490,7 @@ export type LifecycleAlternativeGraph = {
   readonly nodes: readonly (LifecycleAlternativeGraphNode | Tombstone)[]
 }
 
-/** `confirmed` is `false` whenever the manifest is incomplete. */
+/** `confirmed`: the manifest is complete, or the tombstone carries `evidence: 'confirmedAbsent'`. */
 export type TombstoneRecord = {
   readonly id: string
   readonly deletedFromVersion: string | null
@@ -549,7 +588,9 @@ export type LifecycleVersionedImpactNode = {
   readonly origin: LifecycleSnapshotSeedOrigin | null
   /**
    * `provenInvalid`: a mandatory prerequisite is confirmed absent (deleted, or
-   * missing from a complete manifest). Version changes stay `possibleImpact`.
+   * missing from a complete manifest). Version changes stay `possibleImpact`. On
+   * an incomplete manifest only an `observed` node can be proven invalid, by a
+   * chain of observed nodes from a removal with its own evidence.
    */
   readonly assessment: 'possibleImpact' | 'provenInvalid'
   readonly provenInvalid: boolean
@@ -632,7 +673,11 @@ export type LifecycleAlternativeEvaluationResult = {
   readonly tombstones?: TombstoneRecord[]
   readonly affected: LifecycleAlternativeAffectedNode[]
   readonly preserved: PreservedNode[]
-  /** Never contains a tombstone. Always empty when `complete` is `false`. */
+  /**
+   * Never contains a tombstone. When `complete` is `false`, holds only `observed`
+   * nodes that are grounded through `observed` nodes, so it is empty when no node
+   * carries evidence.
+   */
   readonly fresh: string[]
   readonly unresolvedCycleNodes: string[]
   readonly provenInvalidNodes?: string[]
@@ -698,19 +743,20 @@ export type LifecycleExplainImpactResult = {
 /**
  * Replace each deleted node with a tombstone, in place in declaration order.
  * Consumers keep their declared edges. Returns a new normalized snapshot.
- * Throws `unconfirmed deletion` when `complete` is `false`.
+ * Throws `unconfirmed deletion` when `complete` is `false` and a change carries
+ * no `evidence`.
  */
 export function applyDeletion(
   graph: LifecycleAlternativeGraph,
-  changes: readonly DeleteChange[],
+  changes: readonly (DeleteChange | ConfirmedAbsenceChange)[],
 ): LifecycleAlternativeGraph
 export function applyDeletion(
   graph: LifecycleVersionedGraph,
-  changes: readonly DeleteChange[],
+  changes: readonly (DeleteChange | ConfirmedAbsenceChange)[],
 ): LifecycleVersionedGraph
 export function applyDeletion(
   graph: LifecycleGraph,
-  changes: readonly DeleteChange[],
+  changes: readonly (DeleteChange | ConfirmedAbsenceChange)[],
 ): LifecycleGraph
 
 export type TombstoneMigrationOptions = {
@@ -959,8 +1005,18 @@ export type HistoryStateEventInput =
       readonly groups?: readonly LifecycleDependencyGroup[] | undefined
       readonly label?: string | undefined
     }
-  /** The manifest became complete or incomplete. */
-  | { readonly type: 'coverage'; readonly complete: boolean; readonly label?: string | undefined }
+  /**
+   * The manifest became complete or incomplete, or single nodes were observed,
+   * lost, or confirmed absent (EG-14). `evidence: null` withdraws a statement.
+   */
+  | {
+      readonly type: 'coverage'
+      readonly complete: boolean
+      readonly evidence?:
+        | readonly { readonly id: string; readonly evidence: NodeEvidence | AbsenceEvidence | null }[]
+        | undefined
+      readonly label?: string | undefined
+    }
 
 /**
  * A correction never edits the event it corrects. It is appended, and applies

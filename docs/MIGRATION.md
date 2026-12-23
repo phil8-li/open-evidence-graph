@@ -7,7 +7,7 @@
 | `0.1.0` | tag `v0.1.0` at `597447f` | EG-01..EG-04 |
 | `0.1.0` (unreleased) | `c232beb` on `main`, no tag | EG-05..EG-07 were merged without a version bump |
 | `0.2.0` | `3ec04fd` on `main`, no tag | EG-05..EG-13 |
-| `0.3.0` | not tagged yet | EG-14b |
+| `0.3.0` | not tagged yet | EG-14b, EG-14 |
 
 `package.json` said `0.1.0` both at the tag and two commits later, with five more exports. `0.2.0` ends that ambiguity: the tag `v0.1.0` stays where it is, no history is rewritten, and everything after it is `0.2.0`. A maintainer creates the tag `v0.2.0` at release.
 
@@ -97,6 +97,48 @@ These tests in this repository pinned the defect or the bytes that carried it. N
 
 [`test/eg-14b-lineage.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-14b-lineage.test.js). `test/fixtures/history-v1.json` holds ledgers recorded by the packed 0.2.0, with every answer it gave.
 
+## 0.2 to 0.3: evidence about single nodes (EG-14)
+
+This is an addition. A snapshot without the new field, and a change without it, give exactly what 0.2 gave.
+
+If you had to keep a removal out of a snapshot, or declare the whole manifest complete, because one part of it was not readable, state what you know per node instead:
+
+~~~js
+const snapshot = {
+  scope,
+  complete: false, // still true: one partition was not read
+  nodes: [
+    { scope, id: 'retired', state: 'deleted', deletedFromVersion: '1', evidence: 'confirmedAbsent' },
+    { scope, id: 'dark', version: null, evidence: 'unobserved', groups: [] },
+    { scope, id: 'mirror', version: '1', evidence: 'observed', groups: [] },
+    // ...
+  ],
+}
+applyChanges(snapshot, [{ scope, id: 'old', kind: 'delete', from: '1', evidence: 'confirmedAbsent' }])
+~~~
+
+- `'observed'` promises two things: the version, and that the dependency list is the full one. If you saw only the version, leave the field out.
+- `'confirmedAbsent'` needs a source other than the incomplete manifest: the owner said so, or a complete listing of that part shows it. "Not found" in a partial read, a lost permission, and a possible move are not evidence of absence. Use `loseVisibility` for those.
+- A change to a node drops `'observed'`. State it again when you have looked again. In a ledger, append `{ type: 'coverage', complete: false, evidence: [{ id: 'mirror', evidence: 'observed' }] }`.
+
+### Reserved keys
+
+| Key | Where | Accepted values | Otherwise |
+| --- | --- | --- | --- |
+| `evidence` | live node | absent, `'observed'`, `'unobserved'`, each only where it does not contradict the node | `invalid node` |
+| `evidence` | tombstone | absent, `'confirmedAbsent'` | `invalid node` |
+| `evidence` | change | absent, `'confirmedAbsent'` on `kind: 'delete'` | `invalid change` |
+
+If you stored one of these keys as private metadata, or one of the keys of EG-14b, rename it first. A 0.2 ledger whose events contain them fails to migrate with `invalid ledger`.
+
+### Types
+
+`from` in `EffectiveDeleteChange` is `string | null`. It is `null` only when the change was a `ConfirmedAbsenceChange`, a removal of a node whose version was not known. The type of an ordinary `DeleteChange` still needs a string.
+
+### Fixtures
+
+[`test/eg-14-evidence.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-14-evidence.test.js). No earlier assertion changed for EG-14.
+
 ## 0.1 to 0.2: deletion and tombstones (EG-08)
 
 ### What does not change
@@ -166,7 +208,7 @@ const { graph: upgraded, unresolvedReferences } = migrateToTombstoneSnapshot(sto
 
 An omitted node is appended as a tombstone. A reference you did not declare is returned in `unresolvedReferences` and left alone. The library does not guess that a missing node was deleted. To analyse a snapshot that still has such references, set `danglingReferences: 'report'`.
 
-**3. Downgrading to `complete: false` with `version: null`.** This still means "unknown", not "deleted": nothing is certified fresh and no alternative is preserved. If the removal is confirmed, keep `complete: true` and use a tombstone. If it is not confirmed, the downgrade is the right representation and needs no change.
+**3. Downgrading to `complete: false` with `version: null`.** This still means "unknown", not "deleted": nothing is certified fresh and no alternative is preserved. If the removal is confirmed, use a tombstone, with `complete: true` or, since 0.3, with its own `evidence: 'confirmedAbsent'`. If it is not confirmed, the downgrade is the right representation and needs no change.
 
 ### Fixtures
 

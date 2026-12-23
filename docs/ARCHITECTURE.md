@@ -52,7 +52,7 @@ Demonstrable freshness is defined by **least fixed-point (LFP) grounding** (`F*`
   - **Self-referential cycle with no fresh grounded escape** (e.g. `a: any-of(b)`, `b: any-of(a)`, or `a: any-of(b, src)` where `src` changed): neither `a` nor `b` enters `F*`. A cycle cannot self-justify freshness.
   - **Cycle with a fresh grounded escape** (e.g. `a: any-of(b, src)`, `b: all-of(a)` where `src` is unchanged and fresh): `src ∈ F_1`, `a ∈ F_2`, `b ∈ F_3`, so the cycle is grounded and resolved (`a, b ∈ F*`).
 - **Exact cycle diagnosis (`unresolvedCycleNodes`):** Let `G_local*` be the greatest fixed point of `T` (starting from `V`) and `F_local*` be the least fixed point of `T` (starting from `∅`), both evaluated locally without requiring `complete`. Then `unresolvedCycleNodes = G_local* \ F_local*`. On acyclic graphs `G_local* === F_local*`, so `unresolvedCycleNodes` is always empty; on cyclic graphs it isolates exactly those nodes that would be falsely marked fresh without LFP grounding.
-- **Incomplete coverage rule (`complete === false`):** Missing coverage must never count as a fresh alternative. When `complete === false`, `F* = ∅`, so no untouched branch in an `any-of` group can preserve a disturbed node. Unrelated, undisturbed, structurally grounded nodes remain outside `affected`, while `complete: false` is preserved on the output (consistent with EG-04).
+- **Incomplete coverage rule (`complete === false`):** Missing coverage must never count as a fresh alternative. When `complete === false` and no node carries evidence (EG-14), `F* = ∅`, so no untouched branch in an `any-of` group can preserve a disturbed node. Unrelated, undisturbed, structurally grounded nodes remain outside `affected`, while `complete: false` is preserved on the output (consistent with EG-04).
 - Both `F*` and `G*` are computed with iterative O(V + E) worklist algorithms (Dowling–Gallier unit propagation / reverse propagation) with zero recursion.
 
 ### Bounded causal explanations (`iterateCausalPaths` and `explainImpact`, EG-07)
@@ -107,7 +107,7 @@ A deletion is not a version. 0.1 could only express it with a fake `to` string, 
 - `validateSnapshot`: every input is mandatory, so the proof is downstream reachability from deleted nodes and from consumers of missing nodes.
 - `evaluateAlternatives`: a least fixed point. An `all-of` group fails when one input is absent or proven invalid. An `any-of` group fails only when every alternative is. A cycle cannot prove itself invalid, just as it cannot prove itself fresh.
 
-**Incomplete manifests assert nothing.** With `complete: false`:
+**Incomplete manifests assert nothing by themselves.** With `complete: false`, and no evidence on single nodes ([EG-14](#evidence-about-single-nodes-eg-14)):
 
 - a deletion change is refused with `unconfirmed deletion`, after malformed-input checks;
 - a recorded tombstone is accepted but reported `confirmed: false`, and nothing is `provenInvalid`;
@@ -188,6 +188,49 @@ Because the edges come back unrefreshed, whatever happened to an input in the me
 - Reinstating the edges for any `restore`. A restored version 2 was not necessarily built from what version 1 was built from.
 - Refusing a restoration without a record. The node does exist again. Refusing to record that would push hosts back to editing snapshots by hand.
 
+### Evidence about single nodes (EG-14)
+
+`complete` speaks for the whole manifest. One partition that could not be read made it `false`, and then nothing else could be said: a removal that its owner had confirmed was `confirmed: false`, and an alternative that had been checked was not certified. In 0.3 a node can also speak for itself, and `complete` keeps its meaning.
+
+**The field.** One optional field, `evidence`, with one value per situation:
+
+| `evidence` | On | Says |
+| --- | --- | --- |
+| `'observed'` | a live node | its version **and its full dependency list** were seen |
+| `'unobserved'` | a live node without a version, incomplete manifest | nothing about it was seen, not even whether it still exists |
+| `'confirmedAbsent'` | a tombstone | the removal was confirmed independently of the manifest |
+| absent | any node | no statement; only `complete` counts |
+
+`'unobserved'` changes no result: a node without a version is already unknown. It lets a host say that the gap is known, and it can contradict.
+
+**The rule on an incomplete manifest.** A conclusion holds only if everything it rests on was observed.
+
+- *Certified.* A node is `fresh` when it is observed and has a grounded derivation in which every node is observed and every edge is approved. It is `preserved` when, besides that, another input was disturbed. For an `any-of` group one such alternative is enough, whatever happened to the unseen ones.
+- *Proven invalid.* A tombstone with `'confirmedAbsent'` is `confirmed: true`, and so is a proposed deletion that carries the evidence. The proof passes from there only through observed nodes. A node that was not observed is possible impact even when it declares the deleted input, because its declared list may not be what it was built from. An undeclared reference is not seen, not missing.
+- *Everything else* stays `possibleImpact` or `uncertified`, as before. What happened to one input of a certified node neither affects that node nor passes through it.
+
+**Changes.** A `delete` on an incomplete manifest needs `evidence: 'confirmedAbsent'` on the change itself; otherwise the whole call fails with `unconfirmed deletion`. It is the only value and the only kind that accepts evidence. So a lost version, an unread partition, a possible move, or "unknown after" from a comparison of two partial bundles can never be written as a removal by accident. With the evidence, `from` may be an explicit `null` for a node whose version was not known when it was removed. Without that, a host that lost sight of a node and then learned of its removal would have to invent a version.
+
+**A change to a node ends what was observed about it.** An update, a regained version, a restoration, a reappearance, and a rewiring all drop `'observed'`: a new version is known, but nobody said that its dependency list was seen. `loseVisibility` turns it into `'unobserved'`. `reverifyInputs` keeps it, because an approval changes no fact about the node. A snapshot states the new evidence as a field; a ledger states it with a `coverage` event, `{ type: 'coverage', complete, evidence: [{ id, evidence }] }`, where `null` withdraws a statement.
+
+**Contradictions are refused** with `invalid node`: `'observed'` without a version or with an unresolved lineage, `'confirmedAbsent'` on a live node, `'unobserved'` with a version or on a complete manifest, and either live value on a tombstone. On a complete manifest `'observed'` and `'confirmedAbsent'` are redundant and change no answer.
+
+**Checked against every completion.** The test oracle builds every world that agrees with a small snapshot: each thing that was not seen may be gone, at another version, or built from something else. A certificate or a proof is given exactly when it holds in all of them. A library that refused to say anything would fail that test as well.
+
+**Compared with partition coverage.** The other design put `coverage: [{ partition, complete }]` on the graph and a `partition` on every node.
+
+| | Evidence per node | Coverage per partition |
+| --- | --- | --- |
+| A removal confirmed inside an unread partition | the tombstone says so | needs an exception to the partition's `complete: false` |
+| A node seen inside an unread partition | the node says so | needs the same exception |
+| Undeclared references | not seen, whatever the rest says | need a partition to be judged by, which they do not have |
+| Size | one field per node that has something to say | a list, a field on every node, and rules for partitions without nodes and nodes without a partition |
+| A fully read partition | each of its nodes is marked | one entry |
+
+Partitions are how a host reads its sources. The library needs only what follows for each node, and a host that has partitions can mark the nodes of a fully read one in a loop. So the smaller shape was chosen. A comparison tool's `partitionIncomplete` maps to "no evidence" on the nodes of that partition.
+
+**Rejected alternatives.** `complete: true` with exceptions would change what an existing field promises. A free-text or structured proof on the node would be stored but could not be checked; the host keeps the proof and states the conclusion. Accepting `'observed'` for the version alone would certify a node whose newest input nobody had listed.
+
 ### Complex alternatives and grounding (EG-10)
 
 `evaluateAlternatives` already used least-fixed-point grounding (EG-06). EG-10 makes the result checkable on topologies where intuition fails: mixed `all-of` and `any-of` groups on one node, alternatives that share inputs, consumers that approved different versions of one input, missing and unknown inputs, diamonds, and cycles.
@@ -201,7 +244,7 @@ Because the edges come back unrefreshed, whatever happened to an input in the me
 | `provenInvalidNodes` | every declared way of grounding it needs a confirmed absent node |
 | `uncertifiedNodes` | live, not affected, not certified; only an incomplete manifest has any |
 
-A version change, a stale edge, an unknown version, an unresolved cycle, or a restored input can only put a node in `possibleImpactNodes`. Only a tombstone, a proposed deletion, or a node missing from a complete manifest can put a node in `provenInvalidNodes`, and only when no alternative survives.
+A version change, a stale edge, an unknown version, an unresolved cycle, or a restored input can only put a node in `possibleImpactNodes`. Only a tombstone, a proposed deletion, or a node missing from a complete manifest can put a node in `provenInvalidNodes`, and only when no alternative survives. On an incomplete manifest, `fresh` and `provenInvalidNodes` hold only what the evidence of single nodes supports (EG-14).
 
 **A cycle cannot justify itself.** `grounding` holds one step `{ id, via, groupIndex, depth }` per fresh node. `via` is the input whose grounding completed the node, and it was grounded strictly earlier. So following `via` always descends and ends, after `depth` steps, at a node with no dependencies. A node on a cycle is fresh only when its chain leaves the cycle. Two nodes that only support each other have no chain, are not fresh, and are reported as `unresolvedCycle` with `possibleImpact`. The dual holds for invalidity: a cycle cannot prove itself invalid.
 

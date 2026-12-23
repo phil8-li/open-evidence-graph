@@ -41,6 +41,31 @@ The four 0.1 benchmarks (20,000-node chain), 0.1 source against this tree, in on
 
 Run-to-run noise on this shared machine is of the same size as most of these differences. The extra work on a 0.1 input is reading a few more keys per node and per edge.
 
+## Version 0.3 (EG-14b, EG-14)
+
+macOS `darwin` `arm64`, 15 CPUs, Node.js `v22.23.5`, 2026-12-23. Other work was loading the machine at the same time (load average above 100), so the absolute times are high. One run of the lines that are new in `npm run bench`:
+
+~~~text
+evaluateAlternatives (incomplete, all but one observed): 189.99 ms | heap delta 67.99 MB | 20000 fresh, 1 uncertified
+evaluateAlternatives (incomplete, confirmed removal of the head): 255.28 ms | heap delta -26.61 MB | 20000 proven invalid
+applyChanges (delete then restore 10000 derived nodes): 98.57 ms | heap delta 38.43 MB | 19999 derived nodes with their edges
+~~~
+
+In the same run, `evaluateAlternatives (grounding)`, the same chain on a complete manifest without evidence, took 403.98 ms. The runs are cold and in a fixed order, so the lines are not a comparison of the two paths. With evidence on an incomplete manifest the least fixed point is computed twice, which stays O(V + E).
+
+Cost of the new checks on 0.1 inputs: the packed 0.2.0 against this tree, interleaved in one process, 21 warm runs each. The script was run three times.
+
+| Function | 0.2 | 0.3 | Change in the three runs |
+| --- | --- | --- | --- |
+| `impact` | 12.3 to 19.9 ms | 12.8 to 21.0 ms | +4%, +6%, +4% |
+| `validateSnapshot` | 30.7 to 78.5 ms | 29.9 to 76.5 ms | -3%, +1%, -3% |
+| `evaluateAlternatives` | 130.5 to 164.2 ms | 128.6 to 173.9 ms | +6%, +3%, -7% |
+| `explainImpact` | 25.3 to 40.0 ms | 28.5 to 42.2 ms | -3%, +13%, +5% |
+
+The differences are the size of the noise. The extra work on a 0.1 input is reading four more keys per node.
+
+A tombstone now holds the dependencies of the node it replaced, so a snapshot does not shrink when a derived node is deleted.
+
 ## Two-prototype experiment
 
 Before choosing how to explain impact on deep and wide graphs and how to reconstruct history, two materially different designs were built and measured with [`prototypes/experiment.mjs`](https://github.com/phil8-li/open-evidence-graph/blob/main/prototypes/experiment.mjs).

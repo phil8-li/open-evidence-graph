@@ -12,12 +12,14 @@
 import { tombstoneRecord } from './alternatives.js'
 import {
   forEachFormerEdge,
+  isConfirmedAbsent,
   isNonEmptyCode,
   isOptionalVersion,
   isRecord,
   isTombstoneState,
   nextGeneration,
   normalizeOptionalVersion,
+  parseEvidence,
   parseGeneration,
   parseLineage,
   parseRestoration,
@@ -36,6 +38,13 @@ function pushTo(map, id, record) {
   const list = map.get(id)
   if (list === undefined) map.set(id, [record])
   else list.push(record)
+}
+
+function withoutChanged(observedSet, changedIds) {
+  if (observedSet.size === 0 || changedIds.length === 0) return observedSet
+  const out = new Set(observedSet)
+  for (const id of changedIds) out.delete(id)
+  return out
 }
 
 function classifyEdge(from, to, consumedVersion, currentVersion) {
@@ -184,9 +193,22 @@ function propagateVersionedImpact(
 
   // A prerequisite is confirmed absent when it is deleted, or missing from a
   // complete manifest. Every input is mandatory here, so the proof is plain
-  // downstream reachability from those nodes. An incomplete manifest proves nothing.
+  // downstream reachability from those nodes. On an incomplete manifest the proof
+  // starts only at a removal that was confirmed by itself, and passes only
+  // through nodes that were observed (EG-14): the dependency list of any other
+  // node may not be what it was built from.
   const provenInvalidSet = new Set()
-  if (lifecycle.complete) {
+  if (!lifecycle.complete) {
+    const provenQueue = [...lifecycle.confirmedRootIds]
+    for (const id of provenQueue) provenInvalidSet.add(id)
+    for (let i = 0; i < provenQueue.length; i++) {
+      for (const next of children.get(provenQueue[i])) {
+        if (provenInvalidSet.has(next) || !lifecycle.observedSet.has(next)) continue
+        provenInvalidSet.add(next)
+        provenQueue.push(next)
+      }
+    }
+  } else {
     for (const id of deletionReached) provenInvalidSet.add(id)
     const missingQueue = []
     for (const id of nodeOrder) {
@@ -265,6 +287,9 @@ export function validateSnapshot(graph, changes = []) {
   // EG-14b: live nodes whose dependencies are not known, in declaration order.
   const unresolvedSet = new Set()
   let usesGenerations = false
+  // EG-14: live nodes whose version and full dependency list were seen.
+  const observedSet = new Set()
+  let usesEvidence = false
 
   for (const n of nodes) {
     if (!isRecord(n)) throw new Error('invalid node')
@@ -282,8 +307,10 @@ export function validateSnapshot(graph, changes = []) {
       lineage,
       formerInputs,
       formerGroups,
+      evidence: rawEvidence,
     } = n
     if (rawGeneration !== undefined || rawRestoration !== undefined) usesGenerations = true
+    if (rawEvidence !== undefined) usesEvidence = true
     if (isTombstoneState(state)) {
       const tombstone = parseTombstone(scope, {
         nodeScope,
@@ -297,6 +324,7 @@ export function validateSnapshot(graph, changes = []) {
         lineage,
         formerInputs,
         formerGroups,
+        evidence: rawEvidence,
       })
       if (versions.has(id) || rawRestoration !== undefined) throw new Error('invalid node')
       if (tombstone.generation !== 0) generations.set(id, tombstone.generation)
@@ -325,6 +353,10 @@ export function validateSnapshot(graph, changes = []) {
     const generation = parseGeneration(rawGeneration, 'invalid node')
     const restoration = parseRestoration(rawRestoration, generation)
     if (parseLineage({ lineage, formerInputs, formerGroups }, rawInputs, groups)) unresolvedSet.add(id)
+    const unresolved = unresolvedSet.has(id)
+    if (parseEvidence(rawEvidence, { isTombstone: false, version, unresolved, complete }) === 'observed') {
+      observedSet.add(id)
+    }
 
     const seenInputs = new Set()
     const normalizedInputs = []
@@ -397,7 +429,7 @@ export function validateSnapshot(graph, changes = []) {
           deletedFromVersion: tombstone.deletedFromVersion,
           tombstoneAt: tombstone.tombstoneAt,
           status: 'deletedInput',
-          confirmed: complete,
+          confirmed: isConfirmedAbsent(tombstone, complete),
           proposed: false,
         }
         deletedInputEdges.push(record)
@@ -452,7 +484,8 @@ export function validateSnapshot(graph, changes = []) {
     unresolvedSet.size > 0 ||
     reportDangling ||
     lifecycleOptIn ||
-    usesGenerations
+    usesGenerations ||
+    usesEvidence
 
   if (!lifecycleAware) {
     // Phase 1: Explain stale and unknown-version snapshot impact BEFORE proposed changes.
@@ -500,6 +533,7 @@ export function validateSnapshot(graph, changes = []) {
   // A recorded tombstone that nothing references any more is history, not a
   // root: it stays in `tombstones` but is not listed as affected.
   const tombstoneRootIds = tombstoneIds.filter((id) => children.get(id).length > 0)
+  const confirmedTombstoneIds = tombstoneRootIds.filter((id) => isConfirmedAbsent(tombstones.get(id), complete))
 
   // Phase 1: the snapshot as recorded. Tombstones root the witnesses of their
   // former consumers.
@@ -512,6 +546,8 @@ export function validateSnapshot(graph, changes = []) {
     {
       complete,
       deletionRootIds: tombstoneRootIds,
+      confirmedRootIds: confirmedTombstoneIds,
+      observedSet,
       deletedSet: tombstoneSet,
       proposedDeletionSet: new Set(),
       rootCause: new Map(),
@@ -624,6 +660,12 @@ export function validateSnapshot(graph, changes = []) {
         ...proposedDeletionSet,
         ...tombstoneRootIds.filter((id) => !restorationById.has(id)),
       ],
+      confirmedRootIds: [
+        ...proposedDeletionSet,
+        ...confirmedTombstoneIds.filter((id) => !restorationById.has(id)),
+      ],
+      // A change to a node ends what was observed about it before.
+      observedSet: withoutChanged(observedSet, changeRootIds),
       deletedSet,
       proposedDeletionSet,
       rootCause,

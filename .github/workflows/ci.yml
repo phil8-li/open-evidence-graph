@@ -259,6 +259,33 @@ jobs:
           assert.deepEqual(oldPoint.impact.affected, ['report'])
           assert.deepEqual(reconstructAsOf(migratedLedger, 3).impact.unresolvedLineage, ['plot'])
 
+          // EG-14: a confirmed removal, an unseen part and a certified alternative
+          // in one incomplete snapshot.
+          const mixed = {
+            scope: 'demo',
+            complete: false,
+            nodes: [
+              { scope: 'demo', id: 'gone', state: 'deleted', deletedFromVersion: '1', evidence: 'confirmedAbsent' },
+              { ...alt('dark'), version: null, evidence: 'unobserved' },
+              { ...alt('src'), evidence: 'observed' },
+              { ...alt('strict', [anyOf('gone')]), evidence: 'observed' },
+              { ...alt('dash', [anyOf('gone', 'src')]), evidence: 'observed' },
+              { ...alt('blind', [{ mode: 'any-of', inputs: [{ id: 'dark', consumedVersion: '1' }] }]), evidence: 'observed' },
+            ],
+          }
+          const l7 = evaluateAlternatives(mixed)
+          assert.equal(l7.tombstones[0].confirmed, true)
+          assert.deepEqual(l7.provenInvalidNodes, ['gone', 'strict'])
+          assert.deepEqual(l7.fresh, ['src', 'dash'])
+          assert.deepEqual(l7.preserved.map((p) => p.id), ['dash'])
+          assert.deepEqual(l7.possibleImpactNodes, ['blind'])
+          assert.deepEqual(l7.uncertifiedNodes, ['dark'])
+          const partial = { ...vgraph, complete: false }
+          const unconfirmed = [{ scope: 'demo', id: 'data', kind: 'delete', from: '1' }]
+          assert.throws(() => applyChanges(partial, unconfirmed), { message: 'unconfirmed deletion' })
+          const confirmed = applyChanges(partial, [{ ...unconfirmed[0], evidence: 'confirmedAbsent' }])
+          assert.equal(validateSnapshot(confirmed).tombstones[0].confirmed, true)
+
           // Emit actual runtime JSON outputs as TypeScript object literals so tsc
           // performs non-tautological excess-property and missing-property checks.
           writeFileSync(
@@ -274,6 +301,7 @@ jobs:
               "  HistoryVerification,",
               "  ImpactResult,",
               "  LifecycleAlternativeEvaluationResult,",
+              "  LifecycleAlternativeGraph,",
               "  LifecycleExplainImpactResult,",
               "  LifecycleImpactResult,",
               "  LifecycleSnapshotValidationResult,",
@@ -293,6 +321,9 @@ jobs:
               `export const lt7: LifecycleVersionedGraph = ${stored}`,
               `export const lt8: LifecycleVersionedGraph = ${JSON.stringify(lost)}`,
               `export const lt9: LifecycleSnapshotValidationResult = ${JSON.stringify(l6)}`,
+              `export const lt10: LifecycleAlternativeEvaluationResult = ${JSON.stringify(l7)}`,
+              `export const lt11: LifecycleAlternativeGraph = ${JSON.stringify(mixed)}`,
+              `export const lt12: LifecycleVersionedGraph = ${JSON.stringify(confirmed)}`,
               `export const ht0: HistoryLedger = ${JSON.stringify(migratedLedger)}`,
               `export const ht0b: HistoryPoint = ${JSON.stringify(oldPoint)}`,
               `export const ht1: HistoryLedger = ${JSON.stringify(ledger)}`,
@@ -347,6 +378,7 @@ jobs:
             type AlternativeGraph,
             type CausalPath,
             type Change,
+            type ConfirmedAbsenceChange,
             type DeleteChange,
             type ExplainImpactResult,
             type Graph,
@@ -512,6 +544,20 @@ jobs:
           // @ts-expect-error a ledger that 0.2 recorded must be migrated first
           const notMigrated: HistoryLedger = v1
           const upgraded: HistoryLedger = migrateHistoryLedger(v1)
+          // EG-14 types
+          const absent: ConfirmedAbsenceChange = { scope: 'demo', id: 'b', kind: 'delete', from: null, evidence: 'confirmedAbsent' }
+          // @ts-expect-error a removal of an unknown version needs its own evidence
+          const unproven: GraphChange = { scope: 'demo', id: 'b', kind: 'delete', from: null }
+          // @ts-expect-error a live node is not confirmed absent
+          const contradiction: LifecycleVersionedGraph = { scope: 'demo', complete: false, nodes: [{ scope: 'demo', id: 'b', version: '1', evidence: 'confirmedAbsent', inputs: [] }] }
+          const seen: LifecycleVersionedGraph = { scope: 'demo', complete: false, nodes: [{ scope: 'demo', id: 'b', version: '1', evidence: 'observed', inputs: [] }, { scope: 'demo', id: 'c', version: null, evidence: 'unobserved', inputs: [] }] }
+          const seenProven: boolean | undefined = validateSnapshot(seen, [absent]).affected[0]?.provenInvalid
+          const coverage: HistoryEventInput = { type: 'coverage', complete: false, evidence: [{ id: 'b', evidence: 'observed' }, { id: 'c', evidence: null }] }
+          // An un-annotated snapshot with evidence does not resolve to the 0.1 overload.
+          const inferredSeen = { scope: 'demo', complete: false, nodes: [{ scope: 'demo', id: 'b', version: '1', evidence: 'observed' as const, inputs: [{ id: 'gone', consumedVersion: '1' }] }] }
+          // @ts-expect-error the runtime value can be `true` here
+          const inferredSeenLie: false | undefined = validateSnapshot(inferredSeen).affected[0]?.provenInvalid
+          void [unproven, contradiction, seenProven, coverage, inferredSeenLie]
           void [badTombstone, unresolvedIds, rewired, rewiredAlt, notMigrated, upgraded]
           void r1
           void r2

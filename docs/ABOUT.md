@@ -20,6 +20,7 @@ You describe artifacts and what each was built from, as plain JSON. The library 
 | Is the snapshot already out of date, before any change? | `validateSnapshot` |
 | Does an independent alternative still support this artifact? | `evaluateAlternatives` |
 | Show me the paths | `explainImpact`, `iterateCausalPaths` |
+| One part could not be read. What still holds? | `evidence` on single nodes |
 | A source was deleted | deletion changes, tombstones, `applyDeletion` |
 | It came back. Is the old approval valid? | No, until `reverifyInputs` |
 | It came back. What does it depend on? | What was recorded when it was deleted, or unresolved until `rewireInputs` |
@@ -33,7 +34,7 @@ An explorer under `demo/` shows all of it in a browser, locally.
 
 - It does not decide. Every result is evidence for a human or a calling system. Nothing it returns authorizes an action.
 - It does not fetch, watch files, or call a network. Input is JSON you give it; output is JSON.
-- It does not guess. An incomplete manifest certifies nothing. A missing node is never assumed deleted. A version label is never taken as proof that content is unchanged.
+- It does not guess. An incomplete manifest certifies nothing beyond the nodes that carry their own evidence. A missing node is never assumed deleted. A version label is never taken as proof that content is unchanged.
 - It does not store anything. A history ledger is a value you keep.
 - It has no runtime dependencies.
 
@@ -47,4 +48,4 @@ An explorer under `demo/` shows all of it in a browser, locally.
 
 ## Status
 
-Version `0.3.0`, tickets EG-01 to EG-13 and EG-14b. MIT licensed. The package is marked `private` so it cannot be published by accident; nothing is on a registry. See the [handoff](HANDOFF.md) for the current state and limits, and the [roadmap](ROADMAP.md) for open tickets.
+Version `0.3.0`, tickets EG-01 to EG-14b. MIT licensed. The package is marked `private` so it cannot be published by accident; nothing is on a registry. See the [handoff](HANDOFF.md) for the current state and limits, and the [roadmap](ROADMAP.md) for open tickets.

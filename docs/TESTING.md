@@ -4,7 +4,7 @@ Run these commands in a clean clone with Node.js 22.12 or later. No installation
 
 ~~~sh
 npm ci                 # installs nothing: there are no dependencies
-npm test               # 160 tests, about 5 to 12 s
+npm test               # 174 tests, about 5 to 12 s
 node example.mjs
 npm run bench
 npm pack --dry-run
@@ -32,7 +32,7 @@ Install the tarball in an empty ESM project, run the package-name smoke test, an
 | 0.2.0: GitHub Actions, `ubuntu-latest`, Node `22.12.0`, `22`, `24` | push workflow passed at `3ec04fd` on 2026-12-23 |
 | 0.3.0: macOS arm64, Node `v22.12.0`, `v22.23.5`, `v24.22.3` | every step of `ci.yml` on a clean clone: `npm ci`, `npm test`, `node example.mjs`, and the packed consumer with strict TypeScript |
 | 0.3.0: GitHub Actions | not run; the branch is not pushed |
-| Explorer in a browser | headless Chrome screenshots only. No screen reader, Firefox or Safari run |
+| Explorer in a browser | 0.2.0: headless Chrome screenshots only. 0.3.0: a pasted EG-14 snapshot, a pasted 0.2 ledger and the restore scenario in headless Playwright Chromium and WebKit, by text checks and screenshots. Playwright Firefox did not start on that machine. No screen reader and no native Safari run |
 
 ## Acceptance cases
 
@@ -49,10 +49,11 @@ Install the tarball in an empty ESM project, run the package-name smoke test, an
 - **EG-12:** 25,000-node chains run in every API without recursion. A hub with 10,000 consumers is evaluated in linear time and explained in three steps when a target is given. Dense diamonds with 9,960 edges return exactly the path budget and say so. Truncated output is identical on repeated runs.
 - **EG-13:** A ledger reconstructs the snapshot and impact of every revision. Appending never changes an earlier as-recorded answer. A correction is appended, changes only views with a later `knownAt`, and is refused when it would leave a history that cannot replay.
 - **EG-14b:** `data -> plot -> report`; `plot` is deleted and restored at the same version, with a JSON round trip after every step. The edge to `data` is back as it was approved, and an edit of `data` reaches `plot` and `report`. What happened to `data` meanwhile shows on that edge. A return without a usable record is unresolved, in the snapshot and in every result, until `rewireInputs`.
+- **EG-14:** One incomplete snapshot: `retired` is confirmed absent, `dark` was not read, `mirror` was observed. `strict` needs `retired` and is proven invalid. `dash` can use `mirror`, is fresh and preserved. `blind` needs `dark` and is possible impact. `footnote` was declared but not observed and is uncertified. Without the evidence fields the same snapshot certifies and proves nothing, as in 0.2.
 
 ## Oracle & property verification
 
-`npm test` runs 160 tests in eleven files: 36 in [`index.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/index.test.js) (EG-01..EG-07, unchanged since 0.1) and 124 under [`test/`](https://github.com/phil8-li/open-evidence-graph/blob/main/test) (EG-08..EG-14b). Test files are in the source repository and are not included in the consumer tarball.
+`npm test` runs 174 tests in twelve files: 36 in [`index.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/index.test.js) (EG-01..EG-07, unchanged since 0.1) and 138 under [`test/`](https://github.com/phil8-li/open-evidence-graph/blob/main/test) (EG-08..EG-14b). Test files are in the source repository and are not included in the consumer tarball.
 
 - **EG-08 oracle (`test/eg-08-oracle.test.js`):** an independent reference that shares no code or algorithm with `src/`. It enumerates every subset of nodes to find fixed points (least fixed point = intersection of all closed subsets, greatest = union of all consistent ones), uses a Floyd-Warshall matrix for reachability and shortest distance, and plain recursion for simple paths. Four seeded sweeps cover 1,200 graphs of at most 6 nodes:
   - 400 complete manifests with tombstones, deletions, updates, `all-of`/`any-of` groups, and cycles;
@@ -69,6 +70,8 @@ Install the tarball in an empty ESM project, run the package-name smoke test, an
 - **EG-14b oracle (`test/eg-14b-lineage.test.js`):** a model that shares nothing with `src/` and never stores a tombstone. It keeps the dependencies of every version of every node, and numbers incarnations itself. 800 random walks of batched updates, deletions, restorations and reappearances, re-verifications and rewirings, with a JSON round trip after each step, are compared with it at 9,600 points: the fresh set and the unresolved set must match exactly. 300 more walks in the versioned and standard shapes check that an edit of any live node reaches everything that really depends on it, by the model's own record, or that the lost lineage is exposed on the way.
 - **EG-14b, 0.2 ledgers:** `test/fixtures/history-v1.json` was written by the packed 0.2.0 (`test/fixtures/make-history-v1.mjs`). It holds three ledgers and the 109 answers 0.2.0 gave for every `(revision, knownAt)`. After the migration each one is identical as serialized JSON.
 - **EG-14b compatibility:** a differential run compared 390,000 generated calls that use no new field with the packed 0.2.0 (179,566 results and 210,434 errors). No difference. The script needs the 0.2.0 tarball and is not part of `npm test`.
+- **EG-14 oracle (`test/eg-14-evidence.test.js`):** for a small incomplete snapshot it builds every world that agrees with it (each thing that was not seen may be gone, at another version, or built from something else) and judges each world as fully known, with its own two fixed points. Over 1,500 seeded graphs, `fresh` and `provenInvalidNodes` must equal what holds in every world, in both directions, and so must `provenInvalid` in `validateSnapshot`. 800 more graphs check that an incomplete manifest without evidence says nothing and that one with evidence on every node agrees with a complete one. 1,000 more check that proposing changes and applying them give the same certificates and proofs.
+- **Fault injection for EG-14b and EG-14:** 39 deliberate faults were put into `src/` one at a time (20 for EG-14b, 19 for EG-14) and the suite was run against each. It caught 38. The other one changes no output: `evaluateAlternatives` keeps the projected generation of a proposed restoration on an internal record that it does not return (`validateSnapshot` returns it, and the same fault there is caught).
 - **EG-12 stress (`test/eg-12-stress.test.js`):** exact step counts, not timings, wherever possible. One wall-clock bound is asserted (bounded enumeration of dense diamonds under 2 s; it takes about 5 ms).
 - **Fault injection:** 21 deliberate faults were put into `src/` one at a time (9 for EG-08, 12 for EG-09..EG-13) and the suite was run against each. It caught 18. Two of the three misses are equivalent mutants in EG-08 that change no output (a redundant edge label and a redundant seed). The third was a real gap: two ledgers appended from the same parent sharing one checkpoint cache. That is now pinned as `EG-13 regression: ledgers forked from one parent never read each other's checkpoints`, and the suite catches the fault.
 
@@ -102,6 +105,7 @@ Sizes, runtime, memory, environment and limitations are in [docs/BENCHMARKS.md](
 - Reject a tombstone with a version or dependencies, an unknown `state`, a negative or non-integer `generation`, a `restoration` on generation 0, and a `consumedGeneration` that differs between two groups of one node.
 - Reject a re-verification against an input that is deleted, undeclared, of unknown version, or not an input of the consumer.
 - Reject a `lineage` other than `'unresolved'`, an unresolved node that declares dependencies, former dependencies on a live node, a tombstone with both `formerInputs` and `formerGroups`, and a record in another shape than the snapshot. Reject a `history@1` ledger with `ledger needs migration`, a `migration` event from a caller, and a correction of one.
+- Reject evidence that contradicts the node or the manifest, evidence on a change other than a deletion, any value other than `'confirmedAbsent'` there, a deletion with `from: null` when the version is known or without evidence, and a `coverage` event that names an unknown node, a node twice, or a statement that does not fit it.
 - Reject an unknown event type or key, an event that does not apply to the state before it, a correction of a correction, a correction that leaves a history that cannot replay, and an altered stored ledger (`invalid ledger`).
 
 ## Before a release

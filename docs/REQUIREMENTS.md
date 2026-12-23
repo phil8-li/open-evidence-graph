@@ -46,7 +46,7 @@ Acceptance tests —
 - With `data -> plot -> report`, a confirmed deletion of `data` exposes both `plot` and `report`, each with an explicit deletion cause and a witness rooted at `data`. Impact is computed against the pre-delete snapshot.
 - A tombstone is never listed as fresh. Edges into it are reported apart from stale and unknown-version edges.
 - A surviving independent `any-of` alternative preserves its consumer. Deleting a prerequisite shared by every alternative affects every dependent.
-- An incomplete manifest, or a node whose version is unknown, never asserts a confirmed deletion and never certifies a clean graph.
+- An incomplete manifest, or a node whose version is unknown, never asserts a confirmed deletion and never certifies a clean graph. (Since EG-14, single nodes and removals can carry their own evidence.)
 - A deletion with a `to`, an empty `from`, or an unknown `kind` is rejected.
 - A pre-tombstone snapshot (omitted node or sentinel version) migrates without guessing.
 - Compare every case with an independent brute-force oracle on seeded random small graphs.
@@ -118,6 +118,20 @@ Acceptance tests —
 - A ledger recorded by 0.2 keeps every answer byte for byte and is not trusted from the migration on.
 - Compare random walks of deletions, returns, updates, re-verifications and rewirings with an independent model that keeps its own full history.
 
+### EG-14 | Evidence about single nodes
+*(Status: implemented; see [testing](TESTING.md#what-was-run) for the environments)*
+
+A confirmed removal and an unrelated unknown version must coexist in one snapshot. `complete` keeps its meaning, and a snapshot without the new field gives the 0.2 result.
+
+Acceptance tests —
+
+- One incomplete snapshot holds an independently confirmed removal that proves its dependents invalid, a part that nobody could read, and an unaffected alternative that is certified and preserves its consumer. `impact`, `validateSnapshot`, `evaluateAlternatives`, `explainImpact`, `applyChanges` and the ledger read the same evidence.
+- One node without evidence on the way withholds a certificate or a proof.
+- Contradictory statements are rejected.
+- A `delete` on an incomplete manifest fails with `unconfirmed deletion` unless the change carries the evidence. A lost version, a dangling reference, an unconfirmed tombstone, an unread partition, an unknown state after a comparison, and a possible move never become a deletion.
+- A change to a node ends what was observed about it.
+- Compare with an independent oracle that enumerates every completion of what was not seen: nothing certified is wrong in any completion, nothing proven invalid is valid in any, and whatever holds in all of them is reported.
+
 ## Requirement-to-test matrix
 
 EG-01..EG-07: 36 tests live in [`index.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/index.test.js) in the source repository (not packed in the consumer tarball):
@@ -132,7 +146,7 @@ EG-01..EG-07: 36 tests live in [`index.test.js`](https://github.com/phil8-li/ope
 | EG-06 | verified locally (Node v26.8.2); CI passed on Node 22.12.0, 22 and 24 (ubuntu-latest, `3ec04fd`, 2026-12-23) | `EG-06 acceptance: fresh alternative in any-of preserves derived item when coverage is complete`; `EG-06 acceptance: missing coverage (complete:false or unknown input version) MUST NOT count as fresh alternative`; `EG-06: unresolved cycles cannot self-justify freshness; grounded escapes resolve cycles`; `EG-06: rejects invalid groups (empty inputs, duplicates, conflicting versions, bad mode)`; `EG-06: 20,000-node alternatives chain is iterative without recursion`; `EG-06 oracle: matches independent brute-force recursive oracle on 100 small acyclic graphs`; `EG-06 oracle: matches independent finite derivation-tree proof-search oracle on 80 cyclic graphs`; `Regression EG-06: via chains terminate at null within affected for pure cycles, self-loops, and random cyclic graphs` |
 | EG-07 | verified locally (Node v26.8.2); CI passed on Node 22.12.0, 22 and 24 (ubuntu-latest, `3ec04fd`, 2026-12-23) | `EG-07 acceptance: diamond yields two distinct simple causal witnesses when requested`; `EG-07 acceptance: stops deterministically on cycles (simple paths only) without false truncation`; `EG-07 acceptance: exposes truncation explicitly for every budget and never falsely truncates exact fit`; `EG-07: handles 20,000-node chain iteratively without stack overflow`; `EG-07: rejects invalid options eagerly`; `EG-07 oracle: matches independent recursive simple-path enumerator on 60 random cyclic graphs`; `Zero-budget boundaries and no-op changes behave deterministically in EG-07`; `Regression EG-07: maxDepth pops after first witness so examinedEdges stays bounded regardless of hub out-degree`; `Regression EG-07: targets prune dead branches so exact fit does not falsely report maxDepth`; `Regression EG-07: iterator return()/throw() before first next() and truncated while !done` |
 
-`npm test` runs 160 tests in eleven files. `index.test.js` is unchanged since 0.1.
+`npm test` runs 174 tests in twelve files. `index.test.js` is unchanged since 0.1.
 
 | ID | Status | Test file | Tests |
 | --- | --- | --- | --- |
@@ -142,6 +156,7 @@ EG-01..EG-07: 36 tests live in [`index.test.js`](https://github.com/phil8-li/ope
 | EG-11 | model verified locally; pages checked with headless Chrome only | [`test/eg-11-demo.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-11-demo.test.js): scenarios, deterministic view-model, truncation banners, explanation data, server allowlist | 24 |
 | EG-12 | verified locally (Linux, Node v22.23.2, v24.23.0) | [`test/eg-12-stress.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-12-stress.test.js): 25,000-node chain, 10,000-edge fan-out, dense diamonds, truncation determinism, 20,000-node ledger | 5 |
 | EG-09, EG-13 | verified locally | [`test/eg-review-regressions.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-review-regressions.test.js): one test per finding of the independent review and the black-box audit | 9 |
+| EG-14 | verified locally (macOS arm64, Node v22.12.0, v22.23.5, v24.22.3) | [`test/eg-14-evidence.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-14-evidence.test.js): two `EG-14 acceptance:` tests; what a certificate needs; certified nodes do not pass a disturbance on; contradictions; removals with and without evidence; lost access, dangling references and unconfirmed tombstones; changes that end evidence; ledger; explorer; 20,000-node chain; three oracle tests, 3,300 graphs | 14 |
 | EG-14b | verified locally (macOS arm64, Node v22.12.0, v22.23.5, v24.22.3) | [`test/eg-14b-lineage.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-14b-lineage.test.js): three `EG-14b acceptance:` tests (one per shape); input changed, deleted or restored meanwhile; batches; deleted twice; no usable record; source or unknown; `rewireInputs`; migration; cycles; `any-of`; remembered approvals; contradictions; 0.2 ledgers from `test/fixtures/history-v1.json`; the explorer; two oracle tests, 1,100 random walks | 22 |
 | EG-13 | verified locally (Linux, Node v22.23.2, v24.23.0) | [`test/eg-13-history.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-13-history.test.js): as-of reconstruction, append-only, corrections, comparison, all event types, tampering, 180 random ledgers compared bit for bit with a from-scratch replay | 13 |
 
