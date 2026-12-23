@@ -112,7 +112,13 @@ A second independent review reported three medium findings (plus two round-1 low
 | EG15-R2-2: automatic reclamation of `<realPath>.lock.recover` via rename-check-restore allowed a missing-lock window producing either an orphaned live recovery lock or a lost commit, and `force: true` did not cover a recycled cleaner PID | medium | fixed: removed automatic reclamation of `<realPath>.lock.recover` so cleaners remain strictly mutually exclusive; added explicit `clearStaleLedgerLock(path, { clearRecoveryLock: true })` for a dead recovery lock and extended `force: true` to clear both `.lock` and `.lock.recover` (documented as safe only when no writer or cleaner runs); added both interleavings and recycled-PID tests |
 | EG15-R2-3: R1-4 cleaner-race test had a 50 ms timing race that flaked under load on Node 22.23.5; `recoverLedgerFile` lock re-check lacked a direct test; `verify()` prefix comparison was over-described | medium | fixed: replaced sleep with barrier-ordered handoff asserting one exact outcome (50/50 pass under load); added direct tests for `recoverLedgerFile` lock re-check before truncate, `safeRemoveInspectedLock` displaced-lock compare/restore, and raw control byte rejection (19/19 single-fault mutants caught); documented `verify()` prefix loop honestly as an internal self-consistency check |
 
-The round-2 fixes have not had a third review yet.
+A third review approved the round-2 fixes on 2026-12-24 with three low findings. It found no lost acknowledged commit in 182 kill points and 569 random kills.
+
+| Finding | Severity | Status |
+| --- | --- | --- |
+| EG15-R3-1: concurrent `clearRecoveryLock: true` calls can still lose an acknowledged commit, and the docs did not say so | low | documented here, in the types, README and architecture; the risk stays |
+| EG15-R3-2: `createLedgerFile` deletes a ledger that was given a reserved `.init.<24 hex>` name | low | the name pattern is documented as reserved |
+| EG15-R3-3: three safety checks had no test that fails without them | low | fixed: `EG-15 R3-3 regression` |
 
 ### Self-review of EG-16
 

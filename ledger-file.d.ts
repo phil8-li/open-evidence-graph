@@ -189,7 +189,9 @@ export type ClearStaleLockOptions = {
   /**
    * Explicit recovery for a stale `<realPath>.lock.recover` file left by a
    * crashed cleaner (refuses with `lock active` if its PID appears alive).
-   * Pass only after confirming no cleaner is running. Default `false`.
+   * Pass only after confirming no cleaner is running: concurrent use can lose
+   * an acknowledged commit, so never pass it from automatic start-up code.
+   * Default `false`.
    */
   readonly clearRecoveryLock?: boolean | undefined
   /**

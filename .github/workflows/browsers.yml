@@ -27,7 +27,13 @@ jobs:
       - name: Browser tools (outside the repository)
         run: |
           npm install --prefix "$RUNNER_TEMP/browsers" --no-audit --no-fund playwright@1.53.0 axe-core@4.10.3
-          cd "$RUNNER_TEMP/browsers" && npx playwright install --with-deps ${{ matrix.browser }}
+          cd "$RUNNER_TEMP/browsers"
+          # The install sometimes hangs without output. Stop it after 4 minutes and try again; the checks below run once.
+          for attempt in 1 2 3; do
+            timeout --kill-after=10 240 npx playwright install --with-deps ${{ matrix.browser }} && break
+            echo "::warning::browser install attempt $attempt did not finish"
+            [ "$attempt" -lt 3 ]
+          done
           mkdir -p "$RUNNER_TEMP/out"
 
       - name: Axe, keyboard, focus, announcements, recovery and the editable preview

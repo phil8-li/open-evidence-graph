@@ -2546,3 +2546,47 @@ test('EG-15 R2-2 regression: cleaners never auto-reclaim recovery lock (preventi
     })
   })
 })
+
+test('EG-15 R3-3 regression: an unrelated init temp never excuses a real hard link, create keeps a linked temp, and torn-tail recovery finishes an unfinished create', async () => {
+  await withTempDir(async (dir) => {
+    const filePath = path.join(fs.realpathSync(dir), 'l.eglf')
+    const temp = `${filePath}.init.${'0a'.repeat(12)}`
+    const handle = await createLedgerFile(filePath, makeVersionedLab())
+
+    // A hard link in another folder shares the ledger; the sibling temp is another file.
+    const alias = path.join(dir, 'other', 'alias')
+    fs.mkdirSync(path.dirname(alias))
+    fs.linkSync(filePath, alias)
+    fs.writeFileSync(temp, 'junk')
+    for (const call of [
+      () => inspectLedgerFile(filePath),
+      () => openLedgerFile(filePath),
+      () => recoverLedgerFile(filePath),
+      () => clearStaleLedgerLock(filePath),
+      () => handle.load(),
+    ]) await assert.rejects(call, { message: 'invalid path' })
+    assert.equal(fs.readFileSync(temp, 'utf8'), 'junk')
+    fs.unlinkSync(alias)
+    fs.unlinkSync(temp)
+
+    // A create killed before its unlink, then a commit cut short: one recovery repairs both.
+    fs.linkSync(filePath, temp)
+    fs.appendFileSync(filePath, 'EGLF\0')
+    const result = await recoverLedgerFile(filePath)
+    assert.equal(result.recovered, true)
+    assert.equal(result.droppedBytes, 5)
+    assert.equal(fs.statSync(filePath).nlink, 1)
+    assert.equal(fs.existsSync(temp), false)
+    assert.equal((await inspectLedgerFile(filePath)).status, 'ok')
+
+    // A temp name that something else also links is not an orphan of a killed create.
+    const next = path.join(path.dirname(filePath), 'next.eglf')
+    const linked = `${next}.init.${'0b'.repeat(12)}`
+    const orphan = `${next}.init.${'0c'.repeat(12)}`
+    fs.linkSync(filePath, linked)
+    fs.writeFileSync(orphan, 'junk')
+    await createLedgerFile(next, makeVersionedLab())
+    assert.equal(fs.existsSync(linked), true)
+    assert.equal(fs.existsSync(orphan), false)
+  })
+})
