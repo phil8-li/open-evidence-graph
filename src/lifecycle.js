@@ -19,6 +19,7 @@ import {
   parseLineage,
   parseRestoration,
   parseTombstone,
+  readArray,
   validateChanges,
   validateGraphShell,
 } from './validation.js'
@@ -31,7 +32,8 @@ function shapeOfRaw(raw) {
   return null
 }
 
-// Read each caller node exactly once into a plain record.
+// Read each caller node exactly once into a plain record. The arrays are copied
+// too: `shapeOfRaw` looks at an element that `parseDeps` reads again.
 function readRawNode(n) {
   if (!isRecord(n)) throw new Error('invalid node')
   const {
@@ -54,16 +56,16 @@ function readRawNode(n) {
     scope,
     id,
     version,
-    inputs,
-    groups,
+    inputs: readArray(inputs),
+    groups: readArray(groups),
     tombstone: isTombstoneState(state),
     deletedFromVersion,
     tombstoneAt,
     generation,
     restoration,
     lineage,
-    formerInputs,
-    formerGroups,
+    formerInputs: readArray(formerInputs),
+    formerGroups: readArray(formerGroups),
     evidence,
   }
 }
@@ -77,7 +79,7 @@ function readEvidence(ws, entry, value) {
 function addNode(ws, raw) {
   let entry
   if (raw.tombstone) {
-    const tombstone = parseTombstone(ws.scope, {
+    const tombstone = parseTombstone(ws.scope, ws.shape, {
       nodeScope: raw.scope,
       id: raw.id,
       version: raw.version,
@@ -92,9 +94,6 @@ function addNode(ws, raw) {
       evidence: raw.evidence,
     })
     if (raw.restoration !== undefined) throw new Error('invalid node')
-    // A restoration puts the record back as live edges, so it must fit the snapshot.
-    const formerShape = tombstone.former === null ? null : tombstone.former.shape
-    if (formerShape !== null && formerShape !== ws.shape) throw new Error('invalid node')
     entry = {
       id: raw.id,
       tombstone,
@@ -168,7 +167,7 @@ export function readSnapshot(graph, changes, invalidChangesMessage, options = {}
     changes,
     invalidChangesMessage,
   )
-  const rawNodes = nodes.map(readRawNode)
+  const rawNodes = readArray(nodes).map(readRawNode)
   let shape = null
   for (const raw of rawNodes) {
     if (raw.tombstone) continue
@@ -288,6 +287,8 @@ export function markReturnedWithoutDeps(ws, entries = ws.entries) {
   for (const entry of entries) {
     if (entry.tombstone === null && entry.restoration !== null && entry.deps.length === 0) {
       entry.unresolved = true
+      // `'observed'` promised the full dependency list, which is now not known.
+      if (entry.evidence === 'observed') entry.evidence = null
     }
   }
 }
@@ -342,11 +343,13 @@ export function applyChangesInPlace(ws, changes, rules = LINEAGE_RULES.current) 
         tombstoneAt: c.tombstoneAt,
         generation: entry.generation,
         // The edges as they were approved. A node whose own lineage is not known
-        // leaves no record, because an empty one would call it a source.
+        // leaves no record, because an empty one would call it a source. Nor does
+        // one whose version is not known: nobody saw what that version was built
+        // from, and no restoration could name it.
         former:
-          rules !== LINEAGE_RULES.current || entry.unresolved
+          rules !== LINEAGE_RULES.current || entry.unresolved || c.from === null
             ? null
-            : { shape: entry.deps.length === 0 ? null : ws.shape, deps: entry.deps },
+            : { shape: ws.shape, deps: entry.deps },
         evidence: c.evidence ?? null,
       }
       entry.evidence = null
@@ -434,7 +437,7 @@ export function reverifyInPlace(ws, request) {
 
 export function declareInPlace(ws, nodes) {
   if (!Array.isArray(nodes) || nodes.length === 0) throw new Error('invalid node')
-  const rawNodes = nodes.map(readRawNode)
+  const rawNodes = readArray(nodes).map(readRawNode)
   for (const raw of rawNodes) {
     if (raw.tombstone) continue
     const s = shapeOfRaw(raw)
@@ -472,6 +475,8 @@ export function rewireInPlace(ws, id, rawInputs, rawGroups) {
   if (entry.evidence === 'observed') entry.evidence = null
 }
 
+const EVIDENCE_ITEM_KEYS = new Set(['id', 'evidence'])
+
 // `evidence` (EG-14) sets or, with `null`, withdraws what single nodes state.
 export function setCoverageInPlace(ws, complete, evidence) {
   if (typeof complete !== 'boolean') throw new Error('invalid graph')
@@ -486,6 +491,9 @@ export function setCoverageInPlace(ws, complete, evidence) {
   const seen = new Set()
   for (const item of evidence ?? []) {
     if (!isRecord(item)) throw new Error('invalid node')
+    for (const key of Object.keys(item)) {
+      if (!EVIDENCE_ITEM_KEYS.has(key)) throw new Error('invalid node')
+    }
     const { id, evidence: value } = item
     const entry = ws.byId.get(id)
     if (entry === undefined || seen.has(id) || value === undefined) throw new Error('invalid node')
@@ -504,10 +512,14 @@ export function setCoverageInPlace(ws, complete, evidence) {
 // still reports every former consumer through `deletedInputEdges`.
 export function applyDeletion(graph, changes) {
   const ws = readSnapshot(graph, changes, 'invalid change')
-  for (const c of changes) {
-    if (!isRecord(c) || c.kind !== 'delete') throw new Error('invalid change')
-  }
-  applyChangesInPlace(ws, changes)
+  // Read each change once: the kind that is checked here is the kind that is applied.
+  const deletions = readArray(changes).map((c) => {
+    if (!isRecord(c)) throw new Error('invalid change')
+    const { scope, id, kind, from, to, tombstoneAt, evidence } = c
+    if (kind !== 'delete') throw new Error('invalid change')
+    return { scope, id, kind, from, to, tombstoneAt, evidence }
+  })
+  applyChangesInPlace(ws, deletions)
   return writeSnapshot(ws)
 }
 
@@ -540,7 +552,9 @@ export function rewireInputs(graph, request) {
   for (const key of Object.keys(request)) {
     if (!REWIRE_KEYS.has(key)) throw new Error('invalid options')
   }
-  const { id, inputs, groups } = request
+  const { id, inputs: rawInputs, groups: rawGroups } = request
+  const inputs = readArray(rawInputs)
+  const groups = readArray(rawGroups)
   const ws = readSnapshot(graph, [], 'invalid options', { defaultShape: shapeOfRaw({ inputs, groups }) })
   rewireInPlace(ws, id, inputs, groups)
   return writeSnapshot(ws)

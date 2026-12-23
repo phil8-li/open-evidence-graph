@@ -312,7 +312,7 @@ export function validateSnapshot(graph, changes = []) {
     if (rawGeneration !== undefined || rawRestoration !== undefined) usesGenerations = true
     if (rawEvidence !== undefined) usesEvidence = true
     if (isTombstoneState(state)) {
-      const tombstone = parseTombstone(scope, {
+      const tombstone = parseTombstone(scope, 'versioned', {
         nodeScope,
         id,
         version,

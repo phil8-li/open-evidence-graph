@@ -55,7 +55,7 @@ function flattenForTest(snapshot) {
     ...(snapshot.danglingReferences === undefined ? {} : { danglingReferences: snapshot.danglingReferences }),
     nodes: snapshot.nodes.map((node) => {
       if (node.state === 'deleted') {
-        const { groups, ...tombstone } = node
+        const { groups, formerGroups, ...tombstone } = node
         return tombstone
       }
       const { groups, version, ...rest } = node

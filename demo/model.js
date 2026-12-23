@@ -619,6 +619,11 @@ export function createSessionFromText(text) {
 
 // ── Snapshot adapters ────────────────────────────────────────────────────────
 
+function asGroups(inputs, shape) {
+  if (inputs.length === 0) return []
+  return [{ mode: 'all-of', inputs: shape === 'standard' ? inputs.map((id) => ({ id })) : inputs }]
+}
+
 /**
  * Read any snapshot shape as an alternatives snapshot. A versioned node's
  * inputs become one all-of group. A standard node's inputs carry no approved
@@ -628,15 +633,10 @@ export function toAlternatives(source, shape) {
   if (shape === 'alternatives') return source.lifecycle === true ? source : { ...source, lifecycle: true }
   const nodes = new Array(source.nodes.length)
   for (let i = 0; i < source.nodes.length; i++) {
-    const { inputs, ...rest } = source.nodes[i]
-    if (rest.state === 'deleted') {
-      nodes[i] = rest
-    } else if (inputs.length === 0) {
-      nodes[i] = { ...rest, groups: [] }
-    } else {
-      const members = shape === 'standard' ? inputs.map((id) => ({ id })) : inputs
-      nodes[i] = { ...rest, groups: [{ mode: 'all-of', inputs: members }] }
-    }
+    const { inputs, formerInputs, ...rest } = source.nodes[i]
+    if (rest.state !== 'deleted') nodes[i] = { ...rest, groups: asGroups(inputs, shape) }
+    // What a tombstone remembers has to be in the shape of the snapshot too.
+    else nodes[i] = formerInputs === undefined ? rest : { ...rest, formerGroups: asGroups(formerInputs, shape) }
   }
   return { ...source, lifecycle: true, nodes }
 }
@@ -653,7 +653,8 @@ export function flattenSnapshot(alt) {
   for (let i = 0; i < alt.nodes.length; i++) {
     const node = alt.nodes[i]
     if (node.state === 'deleted') {
-      const { groups, inputs, ...tombstone } = node
+      // A path never follows what a tombstone remembers.
+      const { groups, inputs, formerInputs, formerGroups, ...tombstone } = node
       nodes[i] = tombstone
       continue
     }

@@ -8,6 +8,10 @@ Not tagged, not published. Steps to upgrade are in [docs/MIGRATION.md](docs/MIGR
 
 - **EG-14b: A derived node that was deleted and restored came back looking like a source.** It could be certified fresh, and an edit of its former inputs did not reach it. A tombstone now records the node's dependencies, and a `restore` to exactly the deleted version puts them back as they were approved. Every other return, and every `reappear`, has `lineage: 'unresolved'` until its dependencies are declared. This is a behavior change and it is on by default.
 
+- A stored ledger with an event that no caller could have appended (an unknown type or key, or a correction that holds anything but an ordinary event) is refused with `invalid ledger`. 0.2 read an unknown type as an event that does nothing.
+- Event properties, the kind of a change in `applyDeletion`, and the ledger in `replayCorrections` are read once. An accessor could store a label that was not JSON, or have a change applied that was not the one checked.
+- A hole in an array is refused as a bad element by the snapshot helpers and the ledger.
+
 ### Added
 
 - **EG-14: Evidence about single nodes.** A node can state `evidence: 'observed'`, `'unobserved'` or, on a tombstone, `'confirmedAbsent'`. One incomplete snapshot can now hold a removal that was confirmed independently, a part that nobody could read, and an alternative that is still certified. `complete` keeps its meaning, and a snapshot without the field gives the 0.2 result.

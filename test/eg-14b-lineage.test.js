@@ -435,11 +435,11 @@ test('EG-14b: contradictory lineage is rejected with fixed errors', () => {
     assert.equal(messageOf(() => impact(graphOf([p, std('b')]), [])), 'invalid node')
   }
   assert.equal(messageOf(() => validateSnapshot(graphOf([{ ...LEGACY, formerInputs: [{ id: '' }] }]))), 'invalid edge')
-  assert.equal(messageOf(() => validateSnapshot(graphOf([{ ...LEGACY, formerGroups: [{ mode: 'x', inputs: [] }] }]))), 'invalid group')
+  assert.equal(messageOf(() => evaluateAlternatives(graphOf([{ ...LEGACY, formerGroups: [{ mode: 'x', inputs: [] }] }]))), 'invalid group')
   // A record in another shape cannot become live edges of this snapshot.
   const wrong = graphOf([ver('data'), ver('plot2', 'data'), { ...LEGACY, formerGroups: [allOf('data')] }])
   assert.equal(messageOf(() => applyChanges(wrong, [])), 'invalid node')
-  assert.deepEqual(validateSnapshot(wrong).affected, []) // reading does not need it
+  assert.equal(messageOf(() => validateSnapshot(wrong)), 'invalid node')
   // A record that names an undeclared node cannot come back, and nothing is applied.
   const lost = graphOf([ver('data'), { ...LEGACY, formerInputs: [edge('SECRET')] }])
   assert.equal(messageOf(() => applyChanges(lost, [upd('data'), restore('plot')])), 'unresolved edge')

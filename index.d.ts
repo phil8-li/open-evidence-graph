@@ -291,10 +291,10 @@ export function explainImpact(
 //
 // Every 0.1 call keeps its 0.1 types and returns a deep-equal 0.1 result. A call
 // is lifecycle-aware when the snapshot holds a tombstone, uses `generation`,
-// `restoration` or `consumedGeneration`, sets `lifecycle: true` or
-// `danglingReferences: 'report'`, or any change carries `kind`. Only
-// lifecycle-aware calls return the optional fields declared below, and only they
-// can report `provenInvalid: true`.
+// `restoration`, `consumedGeneration`, `lineage` or `evidence`, sets
+// `lifecycle: true` or `danglingReferences: 'report'`, or any change carries
+// `kind`. Only lifecycle-aware calls return the optional fields declared below,
+// and only they can report `provenInvalid: true`.
 
 /**
  * 0.1 behaviour: an edge to an undeclared node fails the call with
@@ -399,7 +399,9 @@ export type EffectiveChange =
 /**
  * A node that existed and was removed. It has no current version and no live
  * dependencies. A tombstone without a dependency record is valid in all three
- * snapshot shapes.
+ * snapshot shapes. One with a record is valid only in the shape of that record,
+ * even when the record is empty; every function refuses it elsewhere with
+ * `invalid node`.
  */
 export type Tombstone = {
   readonly scope: string
@@ -416,6 +418,8 @@ export type Tombstone = {
    * EG-14b: what the deleted version depended on, as it was approved. Written by
    * `applyDeletion`, `applyChanges` and ledger events; never traversed. An empty
    * list says that the node was a source. Absent means that nobody recorded it.
+   * A removal of a node whose version was not known records nothing.
+   * Standard snapshots take ids, versioned snapshots take edges.
    */
   readonly formerInputs?: readonly (string | VersionedLifecycleInput)[] | undefined
   /** EG-14b: `formerInputs` in the alternatives shape. A tombstone has at most one of the two. */
@@ -1008,6 +1012,7 @@ export type HistoryStateEventInput =
   /**
    * The manifest became complete or incomplete, or single nodes were observed,
    * lost, or confirmed absent (EG-14). `evidence: null` withdraws a statement.
+   * An item takes no other key than `id` and `evidence`.
    */
   | {
       readonly type: 'coverage'
@@ -1065,7 +1070,9 @@ export type HistoryLedgerV1 = {
  * EG-14b: upgrade a ledger that 0.2 recorded, by appending one `migration`
  * event. Views up to the old head still give the answer 0.2 gave, marked
  * `recordedUnder`. In every later view a node that came back has unresolved
- * lineage until it is rewired. A current ledger is returned unchanged.
+ * lineage until it is rewired. A current ledger is returned unchanged. A ledger
+ * with a view that does not replay, or with an event that 0.2 could not have
+ * recorded, throws `invalid ledger`.
  */
 export function migrateHistoryLedger(ledger: HistoryLedger | HistoryLedgerV1): HistoryLedger
 

@@ -37,7 +37,7 @@ node demo/serve.mjs
 
 ## How the pieces fit
 
-1. **0.1 calls are untouched.** Each evaluator keeps its 0.1 code path. A call becomes lifecycle-aware only when it uses a tombstone, a change `kind`, a `generation` field, `lifecycle: true`, or `danglingReferences: 'report'`. Only then are new result fields returned. A differential fuzz compared 300,000 generated 0.1 calls with the 0.1 source and found no difference.
+1. **0.1 calls are untouched.** Each evaluator keeps its 0.1 code path. A call becomes lifecycle-aware only when it uses a tombstone, a change `kind`, a `generation` field, `lineage`, `evidence`, `lifecycle: true`, or `danglingReferences: 'report'`. Only then are new result fields returned. A differential fuzz compared 300,000 generated 0.1 calls with the 0.1 source and found no difference.
 2. **Deletion (EG-08).** A deleted node is a root. Traversal claims everything downstream of deletions first, so those witnesses end at the deleted node. Edges into a tombstone are their own class. A confirmed absent prerequisite is `provenInvalid`; a version change is not.
 3. **Restoration (EG-09).** A node that comes back has a higher `generation`. An edge approved against an earlier generation is `restoredInput` and its approval is invalid until `reverifyInputs`.
 4. **Alternatives (EG-10).** Four disjoint node classes and one grounding step per fresh node.
@@ -67,7 +67,26 @@ A black-box audit of the committed branch then found two more: `compareHistoryPo
 
 The fixes were not reviewed a second time.
 
+### Review of EG-14b and EG-14, round 1
+
+A reviewer from another model family reported five medium findings and one low. It found no wrong certificate or proof in its own oracles. All six were reproduced and fixed, and each is a group of tests in `test/eg-14-review-regressions.test.js`.
+
+| Finding | Severity | Outcome |
+| --- | --- | --- |
+| R1-01: `unresolvedRestorations` left `evidence: 'observed'` on a node it marked, and every evaluator refused the result | medium | fixed: the mark ends the statement |
+| R1-02: the evaluators accepted a tombstone record in the shape of another snapshot, and all functions accepted an empty one | medium | fixed: refused everywhere; the explorer converts or drops the record |
+| R1-03: removing a node of unknown version wrote an empty record, which says "source" | medium | fixed: no record |
+| R1-04: a stored ledger with an unknown event type was read as if the event did nothing; the migration accepted a ledger whose older views could not replay | medium | fixed: every stored event is checked, and the migration replays every timeline |
+| R1-05: event properties and first array elements were read more than once | medium | fixed: read once; a test counts reads in every function |
+| R1-06: unknown keys in a `coverage` statement were ignored; five lists of lifecycle triggers were incomplete | low | fixed |
+
+The same mistakes were found in four more places and fixed with them: `applyDeletion` read `kind` twice, `replayCorrections` read the ledger twice, a ledger that somebody else froze was cached as trusted, and a 0.2 ledger with a key that 0.2 had ignored could migrate with a changed answer.
+
+The reviewer's own scripts were run again on the fixed package and report none of the six findings. The fixes have not had a second review.
+
 ## Residual risks and known limitations
+
+- **The largest generation.** An edge or a tombstone may claim `Number.MAX_SAFE_INTEGER - 1`. A node that comes back then gets the largest safe integer, and the next call refuses that snapshot with `invalid node`. 0.2 did the same, and a test pins it. It needs a hand-written claim.
 
 - **CI ran on `main` only.** The push workflow passed on `ubuntu-latest` with Node `22.12.0`, `22` and `24` at `3ec04fd` on 2026-12-23. The 0.3.0 branch has local runs only.
 - **The explorer was checked by its model tests and by text checks and screenshots in headless Chromium and WebKit.** No screen reader, no Firefox, no native Safari, no real touch input (EG-16).

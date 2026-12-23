@@ -61,6 +61,9 @@ If you compare tombstones or restored nodes with strict equality, expect the new
 
    Every answer that 0.2 gave stays byte for byte the same and carries `recordedUnder`. From the migration on, nodes that came back are unresolved until a `rewire` event. The call returns a current ledger unchanged, so it is safe on every load.
 
+   A ledger with a view that does not replay fails with `invalid ledger`, also when a later correction voided the bad event. So does an event that 0.2 could not have recorded.
+6. **Do you convert snapshots from one shape to another?** Convert the record on a tombstone as well, or drop it. A `formerGroups` that is left in a standard or versioned snapshot is refused with `invalid node`.
+
 Do not hand a 0.3 snapshot to 0.2. It ignores `lineage` and `formerInputs`, and would call an unresolved node a source. A 0.3 ledger is safe there: 0.2 refuses its format.
 
 ### Reserved keys
@@ -68,7 +71,7 @@ Do not hand a 0.3 snapshot to 0.2. It ignores `lineage` and `formerInputs`, and 
 | Key | Where | Accepted values | Otherwise |
 | --- | --- | --- | --- |
 | `lineage` | live node | absent, `'unresolved'` on a node that declares no dependencies | `invalid node` |
-| `formerInputs`, `formerGroups` | tombstone | absent, or one of the two with a valid dependency list | `invalid node`, `invalid edge`, `invalid group` |
+| `formerInputs`, `formerGroups` | tombstone | absent, or a valid dependency list in the shape of the snapshot: `formerGroups` with `groups`, `formerInputs` otherwise | `invalid node`, `invalid edge`, `invalid group` |
 
 `migrateToTombstoneSnapshot` accepts the option `unresolvedRestorations`. New fixed errors: `ledger needs migration`. A `restore` whose recorded dependencies name an undeclared node fails with `unresolved edge`, unless the snapshot has `danglingReferences: 'report'`.
 
@@ -87,6 +90,7 @@ These tests in this repository pinned the defect or the bytes that carried it. N
 | `eg-09-restoration`, both `a reappear at the identical version` tests | the reappeared node is a fresh source at once | it is unresolved first; the old assertions hold after `rewireInputs` |
 | `eg-09-restoration`, `every deletion and return is a new incarnation` | tombstone without a record; `affected[0]` is `plot` | adds `formerInputs: []`; the reappeared `data` is listed before `plot` |
 | `eg-09-restoration`, `applyChanges applies every kind atomically` | `b` has no record; `c`, from a tombstone without one, is a source | `b` has `formerInputs`; `c` has `lineage: 'unresolved'` |
+| `eg-11-demo`, helper `flattenForTest` | drops `groups` from a tombstone | also drops `formerGroups`; no assertion changed |
 | `eg-13-history`, `a ledger reconstructs the snapshot` | `history@1` | `history@2` |
 | `eg-13-history`, helper `fromScratch` | a `rewire` replaces the edges | also drops `lineage` |
 | `eg-review-regressions`, F1 and F1b | `x`, from a tombstone without a record, is `fresh` | `x` is unresolved; F1 ends with `x` declared a source |
@@ -129,7 +133,7 @@ applyChanges(snapshot, [{ scope, id: 'old', kind: 'delete', from: '1', evidence:
 | `evidence` | tombstone | absent, `'confirmedAbsent'` | `invalid node` |
 | `evidence` | change | absent, `'confirmedAbsent'` on `kind: 'delete'` | `invalid change` |
 
-If you stored one of these keys as private metadata, or one of the keys of EG-14b, rename it first. A 0.2 ledger whose events contain them fails to migrate with `invalid ledger`.
+If you stored one of these keys as private metadata, or one of the keys of EG-14b, rename it first. A 0.2 ledger that contains one of them in its baseline, in a change or in a declared node fails to migrate with `invalid ledger`, whatever the value: 0.2 ignored the key, and reading it now would change an answer that 0.2 gave.
 
 ### Types
 
@@ -167,7 +171,7 @@ If your 0.1 inputs carried one of these keys as private metadata, rename it befo
 
 ### New result fields
 
-New fields appear only in lifecycle-aware calls: the snapshot holds a tombstone, uses `generation`, `restoration` or `consumedGeneration`, sets `lifecycle: true` or `danglingReferences: 'report'`, or a change carries `kind`. Set `lifecycle: true` to get the same result shape whether or not a tombstone is present. In TypeScript they are optional (`res.deletedInputEdges ?? []`).
+New fields appear only in lifecycle-aware calls: the snapshot holds a tombstone, uses `generation`, `restoration` or `consumedGeneration`, sets `lifecycle: true` or `danglingReferences: 'report'`, or a change carries `kind`. Since 0.3, `lineage` and `evidence` count too. Set `lifecycle: true` to get the same result shape whether or not a tombstone is present. In TypeScript they are optional (`res.deletedInputEdges ?? []`).
 
 | API | Added in lifecycle-aware calls |
 | --- | --- |

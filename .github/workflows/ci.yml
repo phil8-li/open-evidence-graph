@@ -285,6 +285,15 @@ jobs:
           assert.throws(() => applyChanges(partial, unconfirmed), { message: 'unconfirmed deletion' })
           const confirmed = applyChanges(partial, [{ ...unconfirmed[0], evidence: 'confirmedAbsent' }])
           assert.equal(validateSnapshot(confirmed).tombstones[0].confirmed, true)
+          // A removal of an unknown version records no dependencies, and a record
+          // in the shape of another snapshot is refused.
+          const unseen = applyChanges(mixed, [{ scope: 'demo', id: 'dark', kind: 'delete', from: null, evidence: 'confirmedAbsent' }])
+          assert.equal('formerGroups' in unseen.nodes[1], false)
+          const misplaced = { ...vgraph, nodes: [...vgraph.nodes, { scope: 'demo', id: 'x', state: 'deleted', formerGroups: [] }] }
+          assert.throws(() => validateSnapshot(misplaced), { message: 'invalid node' })
+          const altered = JSON.parse(JSON.stringify(migratedLedger))
+          altered.events[0].type = 'unknown'
+          assert.throws(() => reconstructAsOf(altered, 3), { message: 'invalid ledger' })
 
           // Emit actual runtime JSON outputs as TypeScript object literals so tsc
           // performs non-tautological excess-property and missing-property checks.

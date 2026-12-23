@@ -5,6 +5,17 @@ export function isRecord(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+// Copy a caller's array so that each element is read once. A hole becomes
+// `undefined` and is then rejected like any other bad element. Anything that is
+// not an array is returned as it is, for the caller to reject.
+export function readArray(value) {
+  if (!Array.isArray(value)) return value
+  const { length } = value
+  const out = []
+  for (let i = 0; i < length; i++) out.push(value[i])
+  return out
+}
+
 export function isNonEmptyCode(value) {
   return typeof value === 'string' && value.trim().length > 0
 }
@@ -62,9 +73,10 @@ export function parseDeps(shape, rawInputs, rawGroups) {
   if (shape === 'alternatives') {
     if (!Array.isArray(rawGroups)) throw new Error('invalid node')
     const consumedByInput = new Map()
-    return rawGroups.map((g) => {
+    return readArray(rawGroups).map((g) => {
       if (!isRecord(g)) throw new Error('invalid group')
-      const { mode, inputs } = g
+      const { mode, inputs: rawMembers } = g
+      const inputs = readArray(rawMembers)
       if ((mode !== 'all-of' && mode !== 'any-of') || !Array.isArray(inputs) || inputs.length === 0) {
         throw new Error('invalid group')
       }
@@ -91,7 +103,7 @@ export function parseDeps(shape, rawInputs, rawGroups) {
   }
   if (!Array.isArray(rawInputs)) throw new Error('invalid node')
   const seen = new Set()
-  return rawInputs.map((inp) => {
+  return readArray(rawInputs).map((inp) => {
     if (shape === 'standard') {
       if (!isNonEmptyCode(inp)) throw new Error('invalid edge')
       if (seen.has(inp)) throw new Error('invalid node')
@@ -108,18 +120,21 @@ export function parseDeps(shape, rawInputs, rawGroups) {
 // EG-14b: what a tombstone remembers about the dependencies of the version that
 // was deleted. `null` means nothing was recorded, which is not the same as an
 // empty record: an empty record says the deleted node was a source.
-// `shape` is `null` for an empty record, which fits every snapshot shape.
-function parseFormerDeps(formerInputs, formerGroups) {
-  if (formerInputs !== undefined && formerGroups !== undefined) throw new Error('invalid node')
-  if (formerGroups !== undefined) {
-    const deps = parseDeps('alternatives', undefined, formerGroups)
-    return { shape: deps.length === 0 ? null : 'alternatives', deps }
+// A restoration turns the record into live edges, so it must have the shape of
+// the snapshot: `formerGroups` with `groups`, `formerInputs` with `inputs`, and
+// the same kind of element. An empty record under the wrong key is refused too.
+function parseFormerDeps(shape, formerInputs, formerGroups) {
+  if (formerInputs === undefined && formerGroups === undefined) return null
+  if (shape === 'alternatives') {
+    if (formerInputs !== undefined) throw new Error('invalid node')
+    return { shape, deps: parseDeps(shape, undefined, formerGroups) }
   }
-  if (formerInputs === undefined) return null
-  if (!Array.isArray(formerInputs)) throw new Error('invalid node')
-  if (formerInputs.length === 0) return { shape: null, deps: [] }
-  const shape = typeof formerInputs[0] === 'string' ? 'standard' : 'versioned'
-  return { shape, deps: parseDeps(shape, formerInputs, undefined) }
+  const inputs = readArray(formerInputs)
+  if (formerGroups !== undefined || !Array.isArray(inputs)) throw new Error('invalid node')
+  if (inputs.length > 0 && (typeof inputs[0] === 'string') !== (shape === 'standard')) {
+    throw new Error('invalid node')
+  }
+  return { shape, deps: parseDeps(shape, inputs, undefined) }
 }
 
 // Every approval a tombstone remembers. The standard shape records none.
@@ -216,8 +231,8 @@ function isAbsentOrEmptyArray(value) {
 
 // A tombstone records that a node existed and was removed. It carries no
 // current version and no live dependencies. What it depended on may be recorded
-// apart, as `formerInputs` or `formerGroups` (EG-14b).
-export function parseTombstone(scope, fields) {
+// apart, as `formerInputs` or `formerGroups` (EG-14b), in the snapshot's `shape`.
+export function parseTombstone(scope, shape, fields) {
   const {
     nodeScope,
     id,
@@ -249,7 +264,7 @@ export function parseTombstone(scope, fields) {
     deletedFromVersion: normalizeOptionalVersion(deletedFromVersion),
     tombstoneAt: normalizeOptionalVersion(tombstoneAt),
     generation: parseGeneration(generation, 'invalid node'),
-    former: parseFormerDeps(formerInputs, formerGroups),
+    former: parseFormerDeps(shape, formerInputs, formerGroups),
     evidence: parseEvidence(evidence, { isTombstone: true }),
   }
 }

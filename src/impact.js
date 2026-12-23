@@ -56,7 +56,7 @@ export function buildStandardGraph(graph, changes, invalidChangesMessage = 'inva
     if (rawGeneration !== undefined || rawRestoration !== undefined) usesGenerations = true
     if (rawEvidence !== undefined) usesEvidence = true
     if (isTombstoneState(state)) {
-      const tombstone = parseTombstone(scope, {
+      const tombstone = parseTombstone(scope, 'standard', {
         nodeScope,
         id,
         version,
