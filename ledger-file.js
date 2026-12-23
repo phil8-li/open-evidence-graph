@@ -59,7 +59,7 @@ const CREATE_OPTION_KEYS = new Set(['checkpointInterval', 'shape', 'lockTimeoutM
 const OPEN_OPTION_KEYS = new Set(['lockTimeoutMs'])
 const APPEND_OPTION_KEYS = new Set(['expectedSequence', 'commitId', 'lockTimeoutMs'])
 const RECOVER_OPTION_KEYS = new Set(['mode', 'breakStaleLock', 'staleAfterMs', 'lockTimeoutMs'])
-const CLEAR_LOCK_OPTION_KEYS = new Set(['staleAfterMs', 'force'])
+const CLEAR_LOCK_OPTION_KEYS = new Set(['staleAfterMs', 'force', 'clearRecoveryLock'])
 
 const BASELINE_RECORD_KEYS = new Set([
   'format',
@@ -262,9 +262,115 @@ function mapPathError(err, notFoundMessage) {
   throw new Error('ledger io error')
 }
 
+function isInitTempName(baseName, entryName) {
+  const prefix = `${baseName}.init.`
+  if (!entryName.startsWith(prefix)) return false
+  const hex = entryName.slice(prefix.length)
+  return hex.length === 24 && /^[0-9a-f]{24}$/.test(hex)
+}
+
+function findUnfinishedCreateTempPath(canonicalPath, stat) {
+  if (!stat.isFile() || stat.nlink !== 2) return null
+  const dir = path.dirname(canonicalPath)
+  const base = path.basename(canonicalPath)
+  let entries
+  try {
+    entries = fs.readdirSync(dir)
+  } catch {
+    return null
+  }
+  for (const name of entries) {
+    if (!isInitTempName(base, name)) continue
+    const candidate = path.join(dir, name)
+    try {
+      const lst = fs.lstatSync(candidate)
+      if (lst.isFile() && lst.dev === stat.dev && lst.ino === stat.ino) {
+        return candidate
+      }
+    } catch {
+      // Entry vanished concurrently; continue.
+    }
+  }
+  return null
+}
+
 function assertSingleLinkRegularFile(stat) {
   if (!stat.isFile() || (typeof stat.nlink === 'number' && stat.nlink > 1)) {
     throw new Error('invalid path')
+  }
+}
+
+// Allow nlink === 1, or nlink === 2 solely when the second link is an
+// unfinished createLedgerFile temp file (`<basename>.init.<24-hex>`) sharing
+// the exact same (dev, ino), or when a concurrent createLedgerFile just
+// unlinked its temp file between stat and directory scan. Refuse every other
+// hard link (`nlink > 1`) with `invalid path`.
+function assertValidLedgerLinks(canonicalPath, stat, fd) {
+  if (!stat.isFile()) throw new Error('invalid path')
+  if (typeof stat.nlink !== 'number' || stat.nlink <= 1) return null
+  if (stat.nlink === 2) {
+    const initTemp = findUnfinishedCreateTempPath(canonicalPath, stat)
+    if (initTemp !== null) return initTemp
+    try {
+      const refreshed = fd !== undefined ? fs.fstatSync(fd) : fs.statSync(canonicalPath)
+      if (refreshed.isFile() && typeof refreshed.nlink === 'number' && refreshed.nlink <= 1) {
+        return null
+      }
+    } catch {
+      // Fall through to invalid path.
+    }
+  }
+  throw new Error('invalid path')
+}
+
+function cleanupUnfinishedCreateLink(canonicalPath, fd, lock) {
+  let stat
+  try {
+    stat = fs.fstatSync(fd)
+  } catch {
+    throw new Error('ledger io error')
+  }
+  const initTemp = assertValidLedgerLinks(canonicalPath, stat, fd)
+  if (initTemp !== null) {
+    if (!verifyLockHeld(lock)) {
+      throw new Error('ledger locked')
+    }
+    try {
+      fs.unlinkSync(initTemp)
+    } catch (err) {
+      if (!err || err.code !== 'ENOENT') throw new Error('ledger io error')
+    }
+    fsyncDirBestEffort(path.dirname(canonicalPath))
+  }
+  let afterStat
+  try {
+    afterStat = fs.fstatSync(fd)
+  } catch {
+    throw new Error('ledger io error')
+  }
+  assertSingleLinkRegularFile(afterStat)
+}
+
+function cleanupOrphanInitTemps(canonicalPath) {
+  const dir = path.dirname(canonicalPath)
+  const base = path.basename(canonicalPath)
+  let entries
+  try {
+    entries = fs.readdirSync(dir)
+  } catch {
+    return
+  }
+  for (const name of entries) {
+    if (!isInitTempName(base, name)) continue
+    const candidate = path.join(dir, name)
+    try {
+      const lst = fs.lstatSync(candidate)
+      if (lst.isFile() && lst.nlink === 1) {
+        fs.unlinkSync(candidate)
+      }
+    } catch {
+      // Best-effort cleanup of orphan init temps from an earlier crashed create.
+    }
   }
 }
 
@@ -312,7 +418,7 @@ function canonicalizeLockTargetPath(filePath) {
   try {
     const real = fs.realpathSync(resolved)
     const stat = fs.statSync(real)
-    assertSingleLinkRegularFile(stat)
+    assertValidLedgerLinks(real, stat)
     return real
   } catch (err) {
     if (err instanceof Error && err.message === 'invalid path') throw err
@@ -387,9 +493,9 @@ function writeAllSync(fd, buf, position) {
   }
 }
 
-function readAllFromFd(fd) {
+function readAllFromFd(fd, canonicalPath) {
   const stat = fs.fstatSync(fd)
-  assertSingleLinkRegularFile(stat)
+  assertValidLedgerLinks(canonicalPath, stat, fd)
   const total = stat.size
   const buf = Buffer.allocUnsafe(total)
   let offset = 0
@@ -639,10 +745,10 @@ function restoreClaimedLock(claimPath, lockFile) {
 }
 
 // Atomically move an inspected lock to a unique claim name, re-verify that what
-// was moved is the exact inspected lock (same dev/ino/token and still stale when
-// not forced), unlink it if matched, or restore it untouched if another process
-// replaced it in the meantime.
-function safeRemoveInspectedLock(lockFile, expectedInfo, staleAfterMs, force) {
+// was moved is the exact inspected lock (same dev/ino/token and still stale),
+// unlink it if matched, or restore it untouched if another process replaced it
+// in the meantime.
+function safeRemoveInspectedLock(lockFile, expectedInfo, staleAfterMs) {
   const claimPath = `${lockFile}.reclaim.${process.pid}.${crypto.randomBytes(12).toString('hex')}`
   try {
     fs.renameSync(lockFile, claimPath)
@@ -666,9 +772,7 @@ function safeRemoveInspectedLock(lockFile, expectedInfo, staleAfterMs, force) {
 
   let matches = false
   if (sameInode) {
-    if (force) {
-      matches = movedInfo.token === expectedInfo.token
-    } else if (expectedInfo.token !== null) {
+    if (expectedInfo.token !== null) {
       matches = movedInfo.token === expectedInfo.token && movedInfo.lockStale === true
     } else {
       matches = movedInfo.token === null && movedInfo.lockStale === true
@@ -1146,7 +1250,7 @@ function readAndScanPath(resolvedPath) {
     throw new Error('ledger io error')
   }
   try {
-    const buf = readAllFromFd(fd)
+    const buf = readAllFromFd(fd, resolvedPath)
     return scanBuffer(buf)
   } catch (err) {
     if (err instanceof Error && err.message === 'invalid path') throw err
@@ -1253,7 +1357,7 @@ function createHandle(canonicalPath, defaultLockTimeoutMs) {
         }
         let buf
         try {
-          buf = readAllFromFd(fd)
+          buf = readAllFromFd(fd, targetPath)
         } catch (err) {
           if (err instanceof Error && err.message === 'invalid path') throw err
           throw new Error('ledger io error')
@@ -1318,16 +1422,12 @@ function createHandle(canonicalPath, defaultLockTimeoutMs) {
         }
         const encoded = encodeRecordFrame(nextSequence, body)
 
-        // Re-verify lock ownership and single-link status immediately before writing.
+        // Re-verify lock ownership, finish any unfinished-create temp unlink,
+        // and enforce strict nlink === 1 immediately before writing.
         if (!verifyLockHeld(lock)) {
           throw new Error('ledger locked')
         }
-        try {
-          assertSingleLinkRegularFile(fs.fstatSync(fd))
-        } catch (err) {
-          if (err instanceof Error && err.message === 'invalid path') throw err
-          throw new Error('ledger io error')
-        }
+        cleanupUnfinishedCreateLink(targetPath, fd, lock)
 
         // Write -> fsync -> unlock -> acknowledge.
         try {
@@ -1495,6 +1595,7 @@ export async function createLedgerFile(filePath, baseline, options) {
       if (err instanceof Error && err.message === 'ledger file exists') throw err
       if (!err || err.code !== 'ENOENT') throw new Error('ledger io error')
     }
+    cleanupOrphanInitTemps(canonicalPath)
     const body = {
       format: LEDGER_FILE_FORMAT,
       kind: 'baseline',
@@ -1627,52 +1728,128 @@ export async function clearStaleLedgerLock(filePath, options) {
   validateFilePath(filePath)
   let staleAfterMs = DEFAULT_STALE_AFTER_MS
   let force = false
+  let clearRecoveryLock = false
   if (options !== undefined) {
     checkOptionKeys(options, CLEAR_LOCK_OPTION_KEYS)
-    const { staleAfterMs: rawStale, force: rawForce } = options
+    const {
+      staleAfterMs: rawStale,
+      force: rawForce,
+      clearRecoveryLock: rawClearRecoveryLock,
+    } = options
     staleAfterMs = parseTimeoutMs(rawStale, DEFAULT_STALE_AFTER_MS)
     if (rawForce !== undefined) {
       if (typeof rawForce !== 'boolean') throw new Error('invalid options')
       force = rawForce
     }
+    if (rawClearRecoveryLock !== undefined) {
+      if (typeof rawClearRecoveryLock !== 'boolean') throw new Error('invalid options')
+      clearRecoveryLock = rawClearRecoveryLock
+    }
   }
 
   const canonicalPath = canonicalizeLockTargetPath(filePath)
   const targetLock = lockPathOf(canonicalPath)
+  const recoverLockFile = recoverLockPathOf(canonicalPath)
+
+  // Operator emergency override: safe ONLY when no writer or cleaner is running.
+  // Removes both `<realPath>.lock.recover` and `<realPath>.lock` even if the
+  // recorded PID appears alive (e.g. OS PID recycling after a crash).
+  if (force) {
+    const targetInfo = inspectLockFile(targetLock, staleAfterMs)
+    const recoverInfo = inspectLockFile(recoverLockFile, staleAfterMs)
+    if (!targetInfo.locked && !recoverInfo.locked) {
+      return deepFreeze({ cleared: false, reason: 'notLocked', pid: null })
+    }
+    if (recoverInfo.locked) {
+      try {
+        fs.unlinkSync(recoverLockFile)
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') throw new Error('ledger io error')
+      }
+    }
+    if (targetInfo.locked) {
+      try {
+        fs.unlinkSync(targetLock)
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') throw new Error('ledger io error')
+      }
+    }
+    return deepFreeze({
+      cleared: true,
+      reason: 'forced',
+      pid: targetInfo.locked ? targetInfo.pid : recoverInfo.pid,
+    })
+  }
+
+  // Explicit operator step for a leftover `<realPath>.lock.recover` from a
+  // crashed cleaner. Never runs automatically so concurrent cleaners remain
+  // mutually exclusive; refuses if the recovery lock PID appears alive.
+  let clearedRecoverInfo = null
+  if (clearRecoveryLock) {
+    const recoverInfo = inspectLockFile(recoverLockFile, staleAfterMs)
+    if (recoverInfo.locked) {
+      if (recoverInfo.lockStale !== true) {
+        throw new Error('lock active')
+      }
+      const removedRecover = safeRemoveInspectedLock(recoverLockFile, recoverInfo, staleAfterMs)
+      if (removedRecover.raced) {
+        throw new Error('lock active')
+      }
+      if (removedRecover.removed) {
+        clearedRecoverInfo = recoverInfo
+      }
+    }
+  }
+
   const initial = inspectLockFile(targetLock, staleAfterMs)
   if (!initial.locked) {
+    if (clearedRecoverInfo !== null) {
+      return deepFreeze({
+        cleared: true,
+        reason: clearedRecoverInfo.reason,
+        pid: clearedRecoverInfo.pid,
+      })
+    }
     return deepFreeze({ cleared: false, reason: 'notLocked', pid: null })
   }
 
-  // Safely reclaim a dead recovery lock (never unlinking by path without atomic
-  // rename + inode/token re-verification, so a live cleaner's recovery lock is
-  // never deleted).
-  const recoverLockFile = recoverLockPathOf(canonicalPath)
-  const recoverInfo = inspectLockFile(recoverLockFile, staleAfterMs)
-  if (recoverInfo.locked && recoverInfo.lockStale === true) {
-    safeRemoveInspectedLock(recoverLockFile, recoverInfo, staleAfterMs, false)
-  }
-
+  // Never reclaim `<realPath>.lock.recover` automatically. Acquiring it with
+  // O_CREAT | O_EXCL serializes all cleaners so an inspected stale writer lock
+  // cannot be replaced by a live writer under a concurrent cleaner.
   const recoverLock = await acquireLockFile(recoverLockFile, RECOVER_LOCK_TIMEOUT_MS, 'ledger locked')
   try {
     const info = inspectLockFile(targetLock, staleAfterMs)
     if (!info.locked) {
+      if (clearedRecoverInfo !== null) {
+        return deepFreeze({
+          cleared: true,
+          reason: clearedRecoverInfo.reason,
+          pid: clearedRecoverInfo.pid,
+        })
+      }
       return deepFreeze({ cleared: false, reason: 'notLocked', pid: null })
     }
-    if (!force && info.lockStale !== true) {
+    if (info.lockStale !== true) {
       throw new Error('lock active')
     }
     if (!verifyLockHeld(recoverLock)) {
       throw new Error('ledger locked')
     }
-    const removal = safeRemoveInspectedLock(targetLock, info, staleAfterMs, force)
+    const removal = safeRemoveInspectedLock(targetLock, info, staleAfterMs)
     if (removal.notFound) {
+      if (clearedRecoverInfo !== null) {
+        return deepFreeze({
+          cleared: true,
+          reason: clearedRecoverInfo.reason,
+          pid: clearedRecoverInfo.pid,
+        })
+      }
       return deepFreeze({ cleared: false, reason: 'notLocked', pid: null })
     }
     if (removal.raced) {
-      throw new Error(force ? 'ledger locked' : 'lock active')
+      throw new Error('lock active')
     }
-    return deepFreeze({ cleared: true, reason: force ? 'forced' : info.reason, pid: info.pid })
+    return deepFreeze({ cleared: true, reason: info.reason, pid: info.pid })
   } finally {
     releaseLockFile(recoverLock)
   }
@@ -1744,7 +1921,7 @@ export async function recoverLedgerFile(filePath, options) {
     }
     let buf
     try {
-      buf = readAllFromFd(fd)
+      buf = readAllFromFd(fd, canonicalPath)
     } catch (err) {
       if (err instanceof Error && err.message === 'invalid path') throw err
       throw new Error('ledger io error')
@@ -1756,12 +1933,7 @@ export async function recoverLedgerFile(filePath, options) {
       if (!verifyLockHeld(lock)) {
         throw new Error('ledger locked')
       }
-      try {
-        assertSingleLinkRegularFile(fs.fstatSync(fd))
-      } catch (err) {
-        if (err instanceof Error && err.message === 'invalid path') throw err
-        throw new Error('ledger io error')
-      }
+      cleanupUnfinishedCreateLink(canonicalPath, fd, lock)
       try {
         fs.ftruncateSync(fd, scan.validBytes)
         fs.fsyncSync(fd)
@@ -1782,6 +1954,7 @@ export async function recoverLedgerFile(filePath, options) {
       })
     }
 
+    cleanupUnfinishedCreateLink(canonicalPath, fd, lock)
     try {
       fs.fsyncSync(fd)
     } catch {

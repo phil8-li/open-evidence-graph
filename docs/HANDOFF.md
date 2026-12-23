@@ -100,7 +100,17 @@ An independent reviewer from another model family reported three high, two mediu
 | EG15-R1-6: boundary-aligned truncation and zero-filled power-loss tails not documented under "What is not covered" | low | fixed: documented both limits, host `(sequence, headHash)` check, and manual operator recovery in `docs/ARCHITECTURE.md` |
 | EG15-R1-7: `docs/MIGRATION.md` lacked a working stored-`HistoryLedger` conversion snippet and linked to `open-tools-r4` | low | fixed: added working `revision`-stripping conversion snippet, noted `migration`-event exclusion, fixed link to `open-evidence-graph` |
 
-The fixes have not had a second review yet.
+### Review of EG-15, round 2
+
+A second independent review reported three medium findings (plus two round-1 low findings already fixed in round 1). All three medium findings were reproduced and fixed, with minimized regression tests added to `test/eg-15-ledger-file.test.js`.
+
+| Finding | Severity | Outcome |
+| --- | --- | --- |
+| EG15-R2-1: `SIGKILL` in `createLedgerFile` between `linkSync` and `unlinkSync` left `nlink === 2` with sibling `.init.<hex>`, permanently refusing all entry points with `invalid path` and causing transient `invalid path` for concurrent readers | medium | fixed: allow `nlink === 2` only when the sole second link is a sibling `<basename>.init.<24-hex>` with identical `(dev, ino)` (or transient unlink finishing before re-stat), finish unlinking `.init.<hex>` under the writer lock in `recoverLedgerFile`/`append`, clean orphan `.init.<hex>` in `createLedgerFile`, keep refusing all other hard links and `.init.<hex>` as a direct path; added child-process `SIGKILL` tests at all 4 create steps and 25 concurrent-create polling runs |
+| EG15-R2-2: automatic reclamation of `<realPath>.lock.recover` via rename-check-restore allowed a missing-lock window producing either an orphaned live recovery lock or a lost commit, and `force: true` did not cover a recycled cleaner PID | medium | fixed: removed automatic reclamation of `<realPath>.lock.recover` so cleaners remain strictly mutually exclusive; added explicit `clearStaleLedgerLock(path, { clearRecoveryLock: true })` for a dead recovery lock and extended `force: true` to clear both `.lock` and `.lock.recover` (documented as safe only when no writer or cleaner runs); added both interleavings and recycled-PID tests |
+| EG15-R2-3: R1-4 cleaner-race test had a 50 ms timing race that flaked under load on Node 22.23.5; `recoverLedgerFile` lock re-check lacked a direct test; `verify()` prefix comparison was over-described | medium | fixed: replaced sleep with barrier-ordered handoff asserting one exact outcome (50/50 pass under load); added direct tests for `recoverLedgerFile` lock re-check before truncate, `safeRemoveInspectedLock` displaced-lock compare/restore, and raw control byte rejection (19/19 single-fault mutants caught); documented `verify()` prefix loop honestly as an internal self-consistency check |
+
+The round-2 fixes have not had a third review yet.
 
 ## Residual risks and known limitations
 

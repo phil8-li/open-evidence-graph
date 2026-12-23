@@ -696,6 +696,7 @@ jobs:
             })
             const clr: ClearStaleLockResult = await clearStaleLedgerLock('x.eglf', {
               staleAfterMs: undefined,
+              clearRecoveryLock: undefined,
               force: undefined,
             })
             // @ts-expect-error invalid recovery mode

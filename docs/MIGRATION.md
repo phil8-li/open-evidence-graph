@@ -173,7 +173,7 @@ try {
 }
 ~~~
 
-A migrated `history@1` ledger that holds a `{ type: 'migration', from: 'open-evidence-graph/history@1' }` event cannot be imported directly into `ledger-file@1` because `append` does not accept `migration` events; keep those ledgers in JSON, or start a new `ledger-file@1` file from the migrated head snapshot. Hard-linked ledger files (`nlink > 1`) are refused with `invalid path`; symlink aliases resolve to the target's real path and share its writer lock.
+A migrated `history@1` ledger that holds a `{ type: 'migration', from: 'open-evidence-graph/history@1' }` event cannot be imported directly into `ledger-file@1` because `append` does not accept `migration` events; keep those ledgers in JSON, or start a new `ledger-file@1` file from the migrated head snapshot. Hard-linked ledger files (`nlink > 1`) are refused with `invalid path` (except an unfinished `createLedgerFile` sibling `<realPath>.init.<24-hex>` sharing `(dev, ino)`, which `recoverLedgerFile` or the next `append` unlinks under the writer lock); symlink aliases resolve to the target's real path and share its writer lock. If a cleaner crashes leaving `<realPath>.lock.recover` behind, default `clearStaleLedgerLock` refuses with `ledger locked`; recover explicitly with `clearStaleLedgerLock(path, { clearRecoveryLock: true })` once no cleaner is running, or `clearStaleLedgerLock(path, { force: true })` (covering both `<realPath>.lock` and `<realPath>.lock.recover`, including recycled PIDs) only after all writers and cleaners have stopped.
 
 ### New subpath exports
 
@@ -185,7 +185,7 @@ From `'open-evidence-graph/ledger-file'`: `LEDGER_FILE_FORMAT`, `createLedgerFil
 
 ### Fixtures
 
-[`test/eg-15-ledger-file.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-15-ledger-file.test.js). No earlier assertion changed for EG-15.
+[`test/eg-15-ledger-file.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-15-ledger-file.test.js). No earlier release test changed for EG-15. Within the unreleased EG-15 test file, round-2 review fixes replaced the round-1 assertion in `EG-15 R1-5 regression` sub-check `4b` (which previously asserted automatic recovery-lock reclamation by default `clearStaleLedgerLock`) with assertions verifying that default `clearStaleLedgerLock` refuses a dead recovery lock (`ledger locked`) while `clearStaleLedgerLock(..., { clearRecoveryLock: true })` clears it, and replaced the timing-sensitive R1-4 cleaner-race test with a barrier-ordered version asserting one exact outcome.
 
 ## 0.1 to 0.2: deletion and tombstones (EG-08)
 

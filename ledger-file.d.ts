@@ -186,7 +186,17 @@ export type LedgerRecoveryResult = {
 export type ClearStaleLockOptions = {
   /** Age threshold in milliseconds for clearing an empty/unreadable lock file. Default 30000. */
   readonly staleAfterMs?: number | undefined
-  /** Force removal even when the lock owner PID appears alive. Default `false`. */
+  /**
+   * Explicit recovery for a stale `<realPath>.lock.recover` file left by a
+   * crashed cleaner (refuses with `lock active` if its PID appears alive).
+   * Pass only after confirming no cleaner is running. Default `false`.
+   */
+  readonly clearRecoveryLock?: boolean | undefined
+  /**
+   * Force removal of `<realPath>.lock` and any `<realPath>.lock.recover` even
+   * when the recorded PID appears alive (e.g. OS PID recycling). Safe only when
+   * no writer or cleaner is running. Default `false`.
+   */
   readonly force?: boolean | undefined
 }
 
@@ -220,9 +230,10 @@ export type LedgerFileHandle = {
   readonly readRecords: () => Promise<readonly LedgerRecordInfo[]>
   /**
    * Verify on-disk frame integrity (headers, SHA-256 checksums, hash chain,
-   * sequences, and schemas), cross-check incremental per-commit replay against
-   * batch prefix replay and full-ledger as-recorded reconstruction for every
-   * prefix `0..headSequence`, and run `verifyHistoryLedger`.
+   * sequences, and schemas), run an internal self-consistency check across
+   * incremental per-commit replay, batch prefix replay, and full-ledger
+   * as-recorded reconstruction for every prefix `0..headSequence`, and run
+   * `verifyHistoryLedger`.
    */
   readonly verify: () => Promise<LedgerFileVerification>
 }
@@ -262,7 +273,10 @@ export function recoverLedgerFile(
 
 /**
  * Safely clear a stale writer lock left by a killed process. Refuses to remove
- * an active lock (`lock active`) unless `force: true` is passed.
+ * an active lock (`lock active`) unless `force: true` is passed, and never
+ * automatically reclaims a leftover `<realPath>.lock.recover` (use
+ * `clearRecoveryLock: true` for a dead cleaner lock or `force: true` once all
+ * writers and cleaners have stopped).
  */
 export function clearStaleLedgerLock(
   filePath: string,
