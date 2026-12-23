@@ -1,4 +1,5 @@
 import {
+  applyDeletion,
   evaluateAlternatives,
   explainImpact,
   impact,
@@ -84,3 +85,16 @@ console.log('iterateCausalPaths (maxPaths=1):', {
   truncated: iter.truncated,
   reasons: iter.reasons,
 })
+
+// 5. Deletion as a first-class change (EG-08)
+// A deletion has `kind: 'delete'` and no `to`. It is evaluated against the
+// pre-delete snapshot, so `plot` and `report` are both reached.
+const deletion = [{ scope: 'demo', id: 'data', kind: 'delete', from: '1' }]
+console.log('impact (deletion):', impact(graph, deletion))
+
+// After the deletion the node stays in the snapshot as a tombstone. A surviving
+// any-of alternative still preserves `dashboard`; the tombstone is never fresh.
+const afterDeletion = applyDeletion(altGraph, [
+  { scope: 'demo', id: 'primaryFeed', kind: 'delete', from: '1' },
+])
+console.log('evaluateAlternatives (tombstone):', evaluateAlternatives(afterDeletion))

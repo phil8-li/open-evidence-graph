@@ -19,9 +19,24 @@ Install the tarball in an empty ESM project, run the package-name smoke test, an
 - **EG-06:** A second demonstrably fresh alternative (`complete: true`, matching `consumedVersion`, unaffected, finitely grounded) in an `any-of` group preserves a derived item. Missing coverage (`complete: false` or unknown input version) never counts as a fresh alternative. Unresolved cycles cannot self-justify freshness. Every `via` chain terminates at `null` within `affected`, with seed edges reported in `origin`.
 - **EG-07:** A diamond yields two distinct simple causal witnesses when requested. Cycles stop deterministically (simple paths only). Truncation is explicit (`truncated: true`, `reasons: [...]`), exact budget fits without `targets` are not falsely flagged, `targets` prunes dead branches, `maxDepth` pops on the first non-path child, `iterateCausalPaths` stays `truncated: true` until `done` is `true` (including early `return()`/`throw()` before first `next()`), and 20,000-node chains walk iteratively.
 
+- **EG-08:** With `data -> plot -> report`, deleting `data` exposes `plot` (`deletedInput`) and `report` (`deletedUpstream`) with witnesses rooted at `data`, computed against the pre-delete snapshot. The post-delete tombstone snapshot gives the same answer. A tombstone is never fresh. Edges into it are `deletedInputEdges`, never stale or unknown. A surviving `any-of` alternative preserves its consumer; a deleted shared prerequisite affects every dependent. An incomplete manifest refuses a deletion and proves nothing. All four failures reproduced on 0.1 are pinned as `EG-08 Gate 1.1` to `Gate 1.4`.
+
 ## Oracle & property verification
 
-All 36 tests live in [`index.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/index.test.js) in the source repository (not included in the consumer tarball):
+`npm test` runs 64 tests: 36 in [`index.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/index.test.js) (EG-01..EG-07, unchanged) and 28 under [`test/`](https://github.com/phil8-li/open-evidence-graph/tree/main/test) (EG-08). Test files are in the source repository and are not included in the consumer tarball.
+
+- **EG-08 oracle (`test/eg-08-oracle.test.js`):** an independent reference that shares no code or algorithm with `src/`. It enumerates every subset of nodes to find fixed points (least fixed point = intersection of all closed subsets, greatest = union of all consistent ones), uses a Floyd-Warshall matrix for reachability and shortest distance, and plain recursion for simple paths. Four seeded sweeps cover 1,200 graphs of at most 6 nodes:
+  - 400 complete manifests with tombstones, deletions, updates, `all-of`/`any-of` groups, and cycles;
+  - 300 graphs with dangling references in report mode, on complete and incomplete manifests;
+  - 300 incomplete manifests, with and without tombstones;
+  - 200 0.1-shaped graphs, which must gain no lifecycle fields.
+
+  Each graph is checked in all three snapshot shapes: fresh, affected, preserved, proven-invalid and unresolved-cycle sets; all four edge lists; per-entry causes; `via` termination; shortest deletion witnesses; the exact simple-path set from `explainImpact`; and equality between the pre-delete evaluation and the post-delete tombstone snapshot. Each sweep asserts minimum counts of the interesting cases so a generator change cannot silently hollow it out. `EG_ORACLE_SCALE=40 npm test` runs a 40x deeper sweep (48,000 graphs).
+  - **Oracle strength:** nine deliberate faults were injected into `src/` one at a time. The oracle caught seven. The two it missed are equivalent mutants (a redundant edge label and a redundant seed) that do not change any output.
+  - **Edge cases found while building it, kept as regression tests:** a cycle through a tombstone alternative stays an unresolved cycle and is not proven invalid (`EG-08: provenInvalid needs a confirmed absent prerequisite on every alternative`); a recorded tombstone with no affected consumer is history, not an affected entry (`EG-08: a recorded tombstone is listed as affected only while it explains an affected consumer`).
+- **EG-08 compatibility:** a differential fuzz ran 300,000 generated 0.1-shaped calls, including malformed inputs, against the 0.1 source and this tree. Every result and every error message was identical. The script needs a checkout of the 0.1 source and is not part of `npm test`.
+
+EG-01..EG-07 (`index.test.js`):
 
 - **EG-05 oracle & property checks:** Independent fixed-point reachability oracle across 60 random synthetic versioned graphs plus a 200-graph cyclic `via`-forest termination/membership property test.
 - **EG-06 oracles & property checks:**

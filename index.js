@@ -6,3 +6,4 @@ export {
   explainImpact,
   iterateCausalPaths,
 } from './src/explain.js'
+export { applyDeletion, migrateToTombstoneSnapshot } from './src/lifecycle.js'

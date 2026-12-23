@@ -8,7 +8,7 @@
 
 `impact(graph, changes)` validates a single scoped snapshot and change preconditions. It reverses the input edges and performs iterative multi-source breadth-first traversal. Each affected node has one shortest predecessor `via`, with `null` for changed roots. Ties follow change order then node declaration order. Follow `via` backwards to reconstruct one shortest cause; the walk always stays within `affected` and terminates at `null`.
 
-Expected O(nodes + edges + changes) time and space. All dependencies are mandatory. Cycles are allowed and terminate. Transitive reachability signals possible impact only. Input versions belong to one trusted snapshot. Missing nodes are rejected even in partial graphs. Deletions are out of scope.
+Expected O(nodes + edges + changes) time and space. All dependencies are mandatory. Cycles are allowed and terminate. Transitive reachability signals possible impact only. Input versions belong to one trusted snapshot. Missing nodes are rejected even in partial graphs unless the snapshot opts in to `danglingReferences: 'report'`. Deletions are first-class changes; see [Deletion and tombstones](#deletion-and-tombstones-eg-08).
 
 ### Versioned edges and snapshot validation (`validateSnapshot`, EG-05)
 
@@ -72,6 +72,57 @@ Demonstrable freshness is defined by **least fixed-point (LFP) grounding** (`F*`
   - With `targets`, reverse-reachability pruning eliminates dead branches; on cyclic multi-target graphs, a branch whose remaining target is reachable only through nodes already on the current simple path may still conservatively report truncation when cut off by `maxDepth` or `maxSteps` (soundness: `truncated: false` is always exhaustive).
   - On `iterateCausalPaths`, `truncated` is always `true` while `done` is `false` (meaningful as an exhaustiveness check only once `done` is `true`). Stopping iteration early via `break`, `return()`, or `throw()` (including before the first `next()`) sets `done = true` and records `'consumerStopped'`.
 - **Cycles & stats:** Encountering a node already on the current path skips that edge (`stats.cyclesSkipped++`) and terminates deterministically without triggering false truncation. `stats` reports `{ visitedSteps, emittedPaths, cyclesSkipped, examinedEdges }`. Total DFS edge examinations are bounded by O(`maxSteps * min(V, maxDepth + 1)`), independent of node out-degree.
+
+### Deletion and tombstones (EG-08)
+
+A deletion is not a version. 0.1 could only express it with a fake `to` string, by omitting the node, or by downgrading the manifest to `complete: false`. Each workaround gave a wrong answer: a deleted node certified `fresh`, an `unresolved edge` failure, or a snapshot that can certify nothing. EG-08 adds two typed inputs and keeps every 0.1 call unchanged.
+
+**Inputs**
+
+- Deletion change: `{ scope, id, kind: 'delete', from, tombstoneAt? }`. It has no `to`. `from` must equal the node's current version. `kind: 'update'` is an optional explicit spelling of the 0.1 change. Any other `kind` is rejected.
+- Tombstone node, valid in all three snapshot shapes: `{ scope, id, state: 'deleted', deletedFromVersion?, tombstoneAt? }`. It has no `version` and no dependencies (`inputs` and `groups` are absent or empty). `state: 'live'` is an optional explicit spelling of an ordinary node. Any other `state` is rejected.
+- Snapshot opt-in `lifecycle: true`, and snapshot policy `danglingReferences: 'reject' | 'report'`. The default `'reject'` is the 0.1 contract: an edge to an undeclared node fails the call with `unresolved edge`. `'report'` records the edge instead.
+- `tombstoneAt` is an opaque caller label. The library never reads a clock and never interprets it.
+
+**Lifecycle-aware calls.** A call is lifecycle-aware when the snapshot holds a tombstone, sets `lifecycle: true` or `danglingReferences: 'report'`, or any change carries `kind`. `lifecycle: true` is the explicit opt-in for a snapshot that holds no tombstone yet. Only lifecycle-aware calls return the fields below. Every other call returns a result deep-equal to 0.1. This was checked differentially against the 0.1 source on 300,000 generated calls, including malformed inputs.
+
+**Pre-delete semantics.** A proposed deletion is evaluated against the snapshot as it stands, before any edge is removed. With `data -> plot -> report`, deleting `data` reaches `plot` (`deletedInput`) and `report` (`deletedUpstream`). `applyDeletion` then replaces the node with a tombstone in place and keeps the consumers' declared edges, so evaluating the post-delete snapshot reaches the same consumers. The oracle suite asserts this pre/post equality on every generated deletion.
+
+**Witnesses root at deleted nodes.** Traversal runs in two phases. Phase 1 starts from deleted nodes (proposed deletions in change order, then recorded tombstones in declaration order) and claims their whole downstream closure. Phase 2 starts from updates and snapshot seeds and claims only what no deletion reaches. So any entry a deletion can explain has a `via` chain that is a shortest path from a deleted node. In `explainImpact`, a node being deleted starts a path and never appears inside one.
+
+**A tombstone is listed as affected only while it explains something.** A proposed deletion is a change root and is always listed, as in 0.1. A recorded tombstone is listed only as the root of an affected consumer's witness. Once every consumer is preserved or has dropped the reference, the tombstone is history: it stays in `tombstones` and `deletions`, never in `fresh`, and no longer in `affected`.
+
+**Edge classes.** Every declared edge falls in exactly one class:
+
+| Class | Upstream node | Reported in |
+| --- | --- | --- |
+| fresh | live, versions match | nowhere |
+| stale | live, versions differ | `staleEdges` |
+| unknown version | live, a version is absent | `unknownVersionEdges` |
+| deleted input | tombstone | `deletedInputEdges` |
+| dangling | not declared (`'report'` only) | `danglingReferences` |
+
+**Possible impact versus proven invalid.** A version change never proves that a derived artifact is wrong, so it stays `assessment: 'possibleImpact'`. A confirmed absent prerequisite is different: the recorded derivation can no longer be reproduced. An entry is `provenInvalid` when the manifest is complete and every declared way of grounding it needs a node that is deleted or missing.
+
+- `validateSnapshot`: every input is mandatory, so the proof is downstream reachability from deleted nodes and from consumers of missing nodes.
+- `evaluateAlternatives`: a least fixed point. An `all-of` group fails when one input is absent or proven invalid. An `any-of` group fails only when every alternative is. A cycle cannot prove itself invalid, just as it cannot prove itself fresh.
+
+**Incomplete manifests assert nothing.** With `complete: false`:
+
+- a deletion change is refused with `unconfirmed deletion`, after malformed-input checks;
+- a recorded tombstone is accepted but reported `confirmed: false`, and nothing is `provenInvalid`;
+- a dangling reference resolves to `unobserved`, not `missingNode`;
+- `fresh` and `preserved` stay empty, as in 0.1.
+
+A node whose current version is unknown (`version: null`) stays an `unknownVersionEdge`. Lost access is never reported as deletion.
+
+**Helpers.** `applyDeletion(graph, deletions)` and `migrateToTombstoneSnapshot(graph, options)` return new normalized snapshots and never mutate or alias their inputs. Migration converts declared deletions and sentinel versions. It returns references it cannot resolve instead of guessing that they were deleted.
+
+**Rejected alternatives.**
+
+- `to: null` as the deletion marker. One missing property would turn an update into a deletion, and TypeScript consumers under `exactOptionalPropertyTypes` could not tell the two apart.
+- A separate `tombstones` array beside `nodes`. It loses declaration order, which decides witness ties, and splits one ID namespace across two lists.
+- Always returning the new fields. `impact` results are compared with strict deep equality by existing consumers and by this repository's tests, so new keys on 0.1 calls would be a breaking change.
 
 ## Reuse assessment
 

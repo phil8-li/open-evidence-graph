@@ -1,6 +1,6 @@
 # Contributor contract
 
-Read docs/HANDOFF.md, docs/REQUIREMENTS.md and docs/ARCHITECTURE.md first. Inspect git status, index.js, index.d.ts and index.test.js. Reproduce the example before changing a public interface. Start at EG-05 unless another ticket is assigned or already complete.
+Read docs/HANDOFF.md, docs/REQUIREMENTS.md and docs/ARCHITECTURE.md first. Inspect git status, index.js, index.d.ts, index.test.js and test/. Reproduce the example before changing a public interface. Start at the next open ticket in docs/ROADMAP.md unless another ticket is assigned.
 
 Work from this repository alone. Use only synthetic, redistributable inputs. Never require sibling source, private credentials, external services or production logs. No automatic publishing, user permissions, data collection, analytics or model calls. Keep runtime dependencies optional unless an explicit design review documents the tradeoff.
 

@@ -29,6 +29,21 @@ Local verification (`darwin` `arm64`, Node `v26.8.2`): `36/36` tests pass, `node
 - **Simple-path & partial-graph scope in `explainImpact`:** Exhaustiveness (`truncated: false`) applies only to simple paths in the supplied snapshot; non-simple walks are excluded by definition and `complete: false` snapshots make no claim about unobserved nodes.
 - **Caller-raised budgets in `explainImpact`:** Default limits are bounded and hub out-degree amplification at `maxDepth` is eliminated, but raising `maxPaths`/`maxDepth`/`maxSteps` arbitrarily on deep chains or dense graphs can still materialize O(N²) path elements or O(`maxSteps * min(V, maxDepth + 1)`) examined edges.
 
+## EG-08 (branch `feat/eg-08-first-class-tombstones`)
+
+Deletion is a first-class change. See [architecture](ARCHITECTURE.md#deletion-and-tombstones-eg-08) and [migration](MIGRATION.md).
+
+- Inputs: deletion change `{ scope, id, kind: 'delete', from }`, tombstone node `{ scope, id, state: 'deleted', ... }`, snapshot policy `danglingReferences: 'report'`.
+- Shared parsing lives in `src/validation.js` (`validateChanges`, `parseTombstone`, `isTombstoneState`). `src/lifecycle.js` holds `applyDeletion` and `migrateToTombstoneSnapshot`.
+- Each API keeps its 0.1 code path and returns 0.1 results for 0.1 inputs. Lifecycle fields are added only when a tombstone, a `kind`, or `'report'` is present.
+- Verified locally on Linux, Node `v22.23.2` and `v24.23.0`: `64/64` tests (`36` unchanged in `index.test.js`, `28` in `test/`).
+
+Known limits of EG-08:
+
+- A snapshot cannot hold both a confirmed deletion and an unknown version. `version: null` needs `complete: false`, and an incomplete manifest reports every tombstone as unconfirmed.
+- `provenInvalid` means the declared derivation cannot be reproduced. It does not say the artifact's content is wrong.
+- A restored node is not modelled yet. A change of any kind that targets a tombstone is rejected.
+
 ## Next unresolved ticket
 
-- **EG-08 | Node deletions and tombstones:** Define explicit node deletion/tombstone inputs without breaking EG-01..EG-07 contracts, specify how deleted upstream inputs interact with `validateSnapshot` and `evaluateAlternatives` (`any-of` preservation vs. missing endpoints), and add an independent oracle and migration fixtures.
+- **EG-09 | Restoration and reappearance:** Model restoring a deleted node separately from regaining visibility of an unobserved one. Restoring a source, even at the same version, must not reinstate an approval that the deletion invalidated.
