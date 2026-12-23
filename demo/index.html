@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="referrer" content="no-referrer" />
+    <link rel="icon" href="data:," />
+    <title>Evidence Graph Explorer · open-evidence-graph</title>
+    <link rel="stylesheet" href="styles/vendor/palette.css" />
+    <link rel="stylesheet" href="styles/vendor/tokens.css" />
+    <link rel="stylesheet" href="styles/app.css" />
+    <script type="module" src="app.js"></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#node-list">Skip to the node list</a>
+
+    <!-- Inline copy of the symbols in icons/sprite.svg, so that icons render in the
+         same frame as the element that uses them. test/eg-11-demo.test.js keeps the
+         two identical. Sources and licences: NOTICE.md. -->
+    <svg class="sprite" aria-hidden="true" focusable="false" width="0" height="0">
+      <symbol id="icon-arrow-right" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><g transform="rotate(180 12 12)"><path d="M21 12H3m8-8-8 8 8 8"></path></g></symbol>
+      <symbol id="icon-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11.5 8.2 17c.5.5 1 .5 1.5 0L21 5.5"></path></symbol>
+      <symbol id="icon-chevron-left" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><g transform="rotate(90 12 12)"><path d="m3 7.5 9 9 9-9"></path></g></symbol>
+      <symbol id="icon-chevron-right" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><g transform="rotate(-90 12 12)"><path d="m3 7.5 9 9 9-9"></path></g></symbol>
+      <symbol id="icon-circle-alert" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.5"></circle><path d="M12 7v6"></path><circle cx="12" cy="17" r="1.4" fill="currentColor" stroke="none"></circle></symbol>
+      <symbol id="icon-circle-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.5"></circle><path d="m7.5 12 3 3 6-6"></path></symbol>
+      <symbol id="icon-circle-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.5"></circle><path d="m9 9 6 6m0-6-6 6"></path></symbol>
+      <symbol id="icon-eye" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12c2-5 5.3-7.5 10-7.5s8 2.5 10 7.5c-2 5-5.3 7.5-10 7.5S4 17 2 12Z"></path><circle cx="12" cy="12" r="3.5"></circle></symbol>
+      <symbol id="icon-file-code-2" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11.5V7c0-3 1.5-4.5 5-4.5h5.3c1 0 1.7.3 2.4 1L20 7.8c.7.7 1 1.4 1 2.4V17c0 3-1.5 4.5-4.5 4.5H16"></path><path d="M14 3v4c0 2 1 3 3 3h3"></path><path d="m6 15.5-3 3 3 3"></path><path d="m10 21.5 3-3-3-3"></path></symbol>
+      <symbol id="icon-file-x-2" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.5 21.5h-3C4.5 21.5 3 20 3 17V7c0-3 1.5-4.5 5-4.5h5.3c1 0 1.7.3 2.4 1L20 7.8c.7.7 1 1.4 1 2.4v2.3"></path><path d="M14 3v4c0 2 1 3 3 3h3"></path><path d="m15 16 5 5"></path><path d="m20 16-5 5"></path></symbol>
+      <symbol id="icon-flag" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 22V3h16l-3 5 3 5H4"></path></symbol>
+      <symbol id="icon-folder-open" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" data-folder-state="open"><path d="M2 10V6c0-1.1.4-2 1.5-2h4c.7 0 1.1.2 1.5.8L11 7h9c1.1 0 2 .9 2 2v1.5"></path><path d="M2 18l4.6-6.3c.5-.8 1.3-1.2 2.2-1.2H20c1.3 0 2.2 1.2 1.9 2.5l-1.3 5.1c-.3 1.2-1.1 1.9-2.4 1.9H4c-1.1 0-2-.9-2-2Z"></path></symbol>
+      <symbol id="icon-git-branch" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8.5c0 4-2.8 5.6-6.5 6.1-1.6.2-2.9.9-3.7 2.1"></path><path d="M6 3v13"></path><circle cx="18" cy="6" r="2.5"></circle><circle cx="6" cy="18.5" r="2.5"></circle></symbol>
+      <symbol id="icon-git-fork" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="5" r="2"></circle><circle cx="18" cy="5" r="2"></circle><circle cx="12" cy="19" r="2"></circle><path d="M6 7v2c0 3 2 3 6 3s6 0 6-3V7M12 12v5"></path></symbol>
+      <symbol id="icon-layers-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m4 7 7-4c.7-.4 1.3-.4 2 0l7 4c1.3.7 1.3 1.3 0 2l-7 4c-.7.4-1.3.4-2 0l-7-4c-1.3-.7-1.3-1.3 0-2ZM3 13l8 4c.7.4 1.3.4 2 0l8-4M3 17l8 4c.7.4 1.3.4 2 0l8-4"></path></symbol>
+      <symbol id="icon-list-checks" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m2.5 7 1.5 1.5L7 5m3 2h11M2.5 16l1.5 1.5L7 14m3 2h11"></path></symbol>
+      <symbol id="icon-loader-circle" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 12a8.5 8.5 0 1 1-5.73-8.04"></path></symbol>
+      <symbol id="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 13.5A8.5 8.5 0 1 1 10.5 3.5a7.5 7.5 0 0 0 10 10Z"></path></symbol>
+      <symbol id="icon-plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16"></path><path d="M12 4v16"></path></symbol>
+      <symbol id="icon-refresh-cw" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 12a8.5 8.5 0 1 1-2.5-6l2.5 2.5"></path><path d="M20.5 4v4.5H16"></path></symbol>
+      <symbol id="icon-rotate-ccw" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 12a8.5 8.5 0 1 0 2.5-6L3.5 8.5"></path><path d="M3.5 4v4.5H8"></path></symbol>
+      <symbol id="icon-search" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16.5 16.5 21 21"></path><circle cx="10.5" cy="10.5" r="8"></circle></symbol>
+      <symbol id="icon-sliders-horizontal" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 7h6m6 0h8M2 17h11m6 0h3"></path><circle cx="11" cy="7" r="3"></circle><circle cx="16" cy="17" r="3"></circle></symbol>
+      <symbol id="icon-trash-2" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path data-trash-part="body" d="M5 5.5l1.2 13.7c.1 1.2.9 1.8 2 1.8h7.6c1.1 0 1.9-.6 2-1.8L19 5.5"></path><path data-trash-part="lid" d="M3 5.5h18"></path><path data-trash-part="lid" d="M9 5.5v-2c0-1 .5-1.5 1.5-1.5h3c1 0 1.5.5 1.5 1.5v2"></path></symbol>
+      <symbol id="icon-triangle-alert" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.3 3.9c.8-1.4 2.6-1.4 3.4 0l7.9 13.9c.8 1.4-.1 3.2-1.7 3.2H4.1c-1.6 0-2.5-1.8-1.7-3.2Z"></path><path d="M12 8.5V13"></path><circle cx="12" cy="17" r="1.25" fill="currentColor" stroke="none"></circle></symbol>
+      <symbol id="icon-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m4.5 4.5 15 15M19.5 4.5l-15 15"></path></symbol>
+      <symbol id="icon-status-unknown" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9" stroke-dasharray="2.6 4.47"></circle><path d="M8.5 12h7"></path></symbol>
+    </svg>
+
+    <header class="app-header">
+      <div class="brand">
+        <svg class="icon brand-mark" aria-hidden="true" focusable="false"><use href="#icon-git-branch"></use></svg>
+        <div>
+          <h1>Evidence Graph Explorer</h1>
+          <p class="tagline">Which derived artifacts need review, and why</p>
+        </div>
+      </div>
+
+      <div class="header-controls">
+        <div class="field">
+          <label for="scenario">Scenario</label>
+          <select id="scenario"></select>
+        </div>
+        <button type="button" class="button" id="paste-open">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-file-code-2"></use></svg>
+          <span>Paste snapshot JSON</span>
+        </button>
+        <button type="button" class="button button--quiet" id="clear">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-x"></use></svg>
+          <span>Clear</span>
+        </button>
+        <button type="button" class="button button--quiet" id="theme-toggle" aria-pressed="false">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-moon"></use></svg>
+          <span>Dark theme</span>
+        </button>
+      </div>
+
+      <p class="state-chip" id="app-state" data-state="loading">
+        <svg class="icon" aria-hidden="true" focusable="false"><use id="app-state-icon" href="#icon-loader-circle"></use></svg>
+        <span class="state-chip__label" id="app-state-label">Loading</span>
+      </p>
+    </header>
+
+    <div id="live" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></div>
+
+    <main id="main">
+      <noscript>
+        <p class="inline-notice">This explorer needs JavaScript, so it will stay in the loading state. It loads only local files and makes no network requests.</p>
+      </noscript>
+
+      <!-- Shown as-is until app.js has loaded: the loading state needs no script. -->
+      <section id="stage" class="stage" aria-labelledby="stage-title">
+        <div class="stage-card" id="stage-card" data-state="loading">
+          <svg class="icon icon--feature spin" aria-hidden="true" focusable="false"><use href="#icon-loader-circle"></use></svg>
+          <h2 id="stage-title" tabindex="-1">Loading the explorer</h2>
+          <p class="muted">Building the snapshot, replaying its history and evaluating it with the library.</p>
+          <div class="progress-track" role="progressbar" aria-label="Loading" aria-valuetext="In progress"></div>
+        </div>
+      </section>
+
+      <div id="workspace" class="workspace" hidden>
+        <section class="overview" aria-labelledby="overview-title">
+          <h2 id="overview-title" tabindex="-1"></h2>
+          <p id="overview-summary" class="muted"></p>
+          <div id="notices" class="notices"></div>
+        </section>
+
+        <div class="layout">
+          <section class="panel panel--list" aria-labelledby="list-title">
+            <div class="panel__head">
+              <h2 id="list-title">Nodes</h2>
+              <p id="list-count" class="muted"></p>
+            </div>
+            <div id="legend" class="legend" role="group" aria-label="Filter the list by status"></div>
+            <div class="field field--search">
+              <label for="list-search">Find by id</label>
+              <input id="list-search" type="search" autocomplete="off" spellcheck="false" maxlength="64" />
+            </div>
+            <ul id="node-list" class="node-list" role="listbox" aria-labelledby="list-title" aria-describedby="list-help" tabindex="-1"></ul>
+            <p id="list-help" class="visually-hidden">
+              Use the up and down arrow keys to move, Page Up and Page Down to change page, Enter or Space to select a node,
+              and Escape to close the explanation.
+            </p>
+            <p id="list-range" class="range-note"></p>
+            <nav class="pager" aria-label="List pages">
+              <button type="button" class="button button--small" id="page-prev">
+                <svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-chevron-left"></use></svg>
+                <span>Previous</span>
+              </button>
+              <span id="page-label" class="pager__label"></span>
+              <button type="button" class="button button--small" id="page-next">
+                <span>Next</span>
+                <svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-chevron-right"></use></svg>
+              </button>
+            </nav>
+
+            <details class="limits" id="limits">
+              <summary>
+                <svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-sliders-horizontal"></use></svg>
+                <span>Limits</span>
+              </summary>
+              <p class="muted">Every list, drawing and path search is bounded. A limit can be raised up to its hard cap.</p>
+              <form id="limits-form" class="limits__form"></form>
+            </details>
+          </section>
+
+          <section class="panel panel--history" aria-labelledby="history-title">
+            <div class="panel__head">
+              <h2 id="history-title">History</h2>
+              <p id="history-position" class="muted"></p>
+            </div>
+            <div class="scrubber">
+              <button type="button" class="button button--small" id="rev-prev">
+                <svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-chevron-left"></use></svg>
+                <span>Earlier</span>
+              </button>
+              <input id="rev-range" type="range" min="0" max="0" step="1" value="0" aria-label="As-of revision" />
+              <button type="button" class="button button--small" id="rev-next">
+                <span>Later</span>
+                <svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-chevron-right"></use></svg>
+              </button>
+            </div>
+            <p id="rev-current" class="rev-current"></p>
+            <fieldset class="mode" id="mode">
+              <legend>Read this revision</legend>
+              <label><input type="radio" name="mode" value="recorded" /> <span>As recorded</span></label>
+              <label><input type="radio" name="mode" value="corrected" /> <span>As corrected</span></label>
+            </fieldset>
+            <p id="mode-text" class="muted"></p>
+            <p id="history-summary" class="history-summary"></p>
+            <ul id="applied-corrections" class="plain-list"></ul>
+          </section>
+
+          <section class="panel panel--graph" aria-labelledby="graph-title">
+            <div class="panel__head">
+              <h2 id="graph-title">Graph</h2>
+              <p id="graph-count" class="muted"></p>
+            </div>
+            <p id="graph-truncation" class="inline-notice" hidden></p>
+            <div id="graph-scroll" class="graph-scroll"></div>
+            <p id="graph-help" class="muted graph-help">
+              Arrows run from an input to the node that consumes it. With the graph focused, the arrow keys move between
+              nodes and Enter or Space selects one. The node list holds the same nodes and is the primary view for
+              assistive technology.
+            </p>
+            <ul class="edge-legend" aria-label="Edge styles">
+              <li><svg class="edge-sample" aria-hidden="true" focusable="false" viewBox="0 0 36 8"><path class="edge" d="M0 4H36" /></svg> approved version matches</li>
+              <li><svg class="edge-sample" aria-hidden="true" focusable="false" viewBox="0 0 36 8"><path class="edge edge--stale" d="M0 4H36" /></svg> stale</li>
+              <li><svg class="edge-sample" aria-hidden="true" focusable="false" viewBox="0 0 36 8"><path class="edge edge--unknownVersion" d="M0 4H36" /></svg> version unknown or undeclared</li>
+              <li><svg class="edge-sample" aria-hidden="true" focusable="false" viewBox="0 0 36 8"><path class="edge edge--deletedInput" d="M0 4H36" /></svg> input deleted</li>
+              <li><svg class="edge-sample" aria-hidden="true" focusable="false" viewBox="0 0 36 8"><path class="edge edge--restoredInput" d="M0 4H36" /></svg> input came back</li>
+              <li><svg class="edge-sample" aria-hidden="true" focusable="false" viewBox="0 0 36 8"><path class="edge edge--chain" d="M0 4H36" /></svg> on the review chain</li>
+            </ul>
+          </section>
+
+          <aside class="panel panel--why" id="why" aria-labelledby="why-title">
+            <div class="panel__head">
+              <h2 id="why-title" tabindex="-1">Why affected?</h2>
+              <button type="button" class="button button--small button--quiet" id="why-close" hidden>
+                <svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-x"></use></svg>
+                <span>Close <span class="visually-hidden">explanation</span> (Esc)</span>
+              </button>
+            </div>
+            <div id="why-body"></div>
+          </aside>
+
+          <section class="panel panel--compare" aria-labelledby="compare-title">
+            <div class="panel__head">
+              <h2 id="compare-title">Revisions and comparison</h2>
+            </div>
+            <div class="compare-grid">
+              <div>
+                <h3 id="revisions-title">Revision list</h3>
+                <ol id="revision-list" class="revision-list" aria-labelledby="revisions-title"></ol>
+              </div>
+              <div>
+                <h3 id="compare-heading">Compare two revisions</h3>
+                <div class="compare-controls">
+                  <div class="field">
+                    <label for="compare-from">From</label>
+                    <select id="compare-from"></select>
+                  </div>
+                  <div class="field">
+                    <label for="compare-to">To</label>
+                    <select id="compare-to"></select>
+                  </div>
+                  <button type="button" class="button button--small" id="compare-run" hidden>Compare</button>
+                </div>
+                <div id="compare-result" aria-live="polite"></div>
+                <div id="replay"></div>
+                <div class="verify">
+                  <button type="button" class="button button--small" id="verify-run">
+                    <svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-list-checks"></use></svg>
+                    <span>Verify ledger by full replay</span>
+                  </button>
+                  <p id="verify-result" class="muted" role="status"></p>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+    </main>
+
+    <dialog id="paste-dialog" aria-labelledby="paste-title">
+      <form method="dialog" id="paste-form" class="dialog">
+        <h2 id="paste-title">Paste snapshot JSON</h2>
+        <p class="muted" id="paste-help">
+          Accepts a snapshot in any of the three library shapes, an object <code>{ "snapshot": …, "events": […], "changes": […] }</code>,
+          or a history ledger. The text stays in this page; nothing is sent anywhere.
+        </p>
+        <div class="examples" role="group" aria-label="Insert an example">
+          <span class="muted">Insert an example:</span>
+          <span id="paste-examples"></span>
+        </div>
+        <label for="paste-text">Snapshot JSON</label>
+        <textarea id="paste-text" rows="12" spellcheck="false" autocomplete="off" aria-describedby="paste-help paste-size"></textarea>
+        <p id="paste-size" class="muted"></p>
+        <div class="dialog__actions">
+          <button type="button" class="button button--quiet" id="paste-cancel">Cancel</button>
+          <button type="submit" class="button button--primary" id="paste-load" value="load">Load</button>
+        </div>
+      </form>
+    </dialog>
+
+    <footer class="app-footer">
+      <p>
+        Zero dependencies, no network requests. Design tokens and icons are vendored under the MIT License; see
+        <a href="NOTICE.md">NOTICE.md</a>.
+      </p>
+    </footer>
+  </body>
+</html>

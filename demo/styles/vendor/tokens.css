@@ -1,0 +1,284 @@
+/* ─────────────────────────────────────────────────────────────────────────────
+ * Tier 3 — the tokens components consume.
+ *
+ * Every color here points at a --sem-* role from palette.css; nothing here is a
+ * raw color except the composite shadows and blends, which live in this layer
+ * on purpose. Appearance is switched by a `.dark` class on <html> (the same
+ * element :root matches — keep it there, see ADOPTION-GUIDE.md § Theme).
+ *
+ * Product code reads THESE names. It never reads --base-*, and it reaches for a
+ * --sem-* role only when no alias below answers the question.
+ * ───────────────────────────────────────────────────────────────────────────── */
+
+:root {
+  /* ── Brand input: the ONE knob your app sets ─────────────────────────────────
+     Chrome is the frame around the reading canvas (navigation rail, window
+     band). It is the only place the system carries a hue of its own. Set these
+     three to your own identity; everything downstream derives. Keep
+     --chrome-foreground at ≥ 4.5:1 on --chrome. */
+  --chrome: var(--sem-background-chrome);
+  --chrome-foreground: var(--sem-fixed-always-light);
+  --chrome-accent: var(--sem-decorative-on-chrome);
+
+  /* Derived chrome ink and washes. Hover / selected / pressed are translucent
+     layers of the chrome's own ink, so no second brand colour ever appears. */
+  --chrome-muted-alpha: 75%;
+  --chrome-muted-foreground: color-mix(in srgb, var(--chrome-foreground) var(--chrome-muted-alpha), transparent);
+  --chrome-hover: color-mix(in srgb, var(--chrome-foreground) 10%, transparent);
+  --chrome-selected: color-mix(in srgb, var(--chrome-foreground) 12%, transparent);
+  --chrome-pressed: color-mix(in srgb, var(--chrome-foreground) 26%, transparent);
+  --chrome-shelf: color-mix(in srgb, var(--chrome-foreground) 6%, transparent);
+  --chrome-border: color-mix(in srgb, var(--chrome-foreground) 32%, transparent);
+  --chrome-ring: var(--chrome-accent);
+
+  /* ── Core surface + ink roles (shadcn/Radix-compatible names) ─────────────── */
+  --background: var(--sem-background-primary);
+  --foreground: var(--sem-text-icon-primary);
+  --canvas: var(--sem-background-canvas);
+  --canvas-foreground: var(--sem-text-icon-primary);
+  --card: var(--sem-background-elevated);
+  --card-foreground: var(--sem-text-icon-primary);
+  --card-body-foreground: var(--sem-text-icon-primary-weak);
+  --popover: var(--sem-background-elevated);
+  --popover-foreground: var(--sem-text-icon-primary);
+  --primary: var(--sem-background-inverse);
+  --primary-foreground: var(--sem-text-icon-inverse-strong);
+
+  /* The near-white ladder. Four rungs within 8/255 of each other; which one a
+     surface wears is a decision, not a shade. Never collapse two together. */
+  --secondary: var(--sem-background-secondary);            /* secondary button, selected tab pill */
+  --secondary-hover: var(--sem-background-secondary-stronger); /* its hover; selected segment */
+  --secondary-foreground: var(--sem-text-icon-primary);
+  --glyph-plate: var(--sem-background-secondary-weak);      /* leading glyph plate, and only it */
+  --muted: var(--sem-background-secondary-weakest);         /* chips, card faces, ghost hover */
+  --muted-foreground: var(--sem-text-icon-secondary);
+  --accent: var(--sem-background-secondary-weakest);
+  --accent-foreground: var(--sem-text-icon-primary);
+  --row-hover: var(--sem-background-primary-hover);         /* list-row hover on the canvas */
+
+  --destructive: var(--sem-status-alert);
+  --border: var(--sem-border-primary);
+  --input: var(--sem-border-secondary);
+  --ring: var(--sem-border-focus);
+  --ring-outline: color-mix(in srgb, var(--ring) 50%, transparent);
+  --hairline: var(--sem-border-hairline);                   /* card-family outline */
+  --hairline-strong: var(--sem-border-hairline-strong);     /* same edge, interactive */
+
+  /* Unseen / new state: carried by hue, never by another grey. */
+  --unseen: var(--sem-background-unseen);
+  --unseen-hover: var(--sem-background-unseen-hover);
+  --unseen-plate: var(--sem-background-unseen-plate);
+
+  /* Controls */
+  --tab-pill-selected: var(--sem-background-secondary);
+  --segmented-track: var(--sem-background-secondary-weakest);
+  --segmented-selected: var(--sem-background-secondary-stronger);
+
+  /* Materials */
+  --glass: var(--sem-background-blur);                      /* floating controls, with backdrop-filter */
+  --glass-hover: var(--sem-background-blur-hover);
+  --glass-strong: var(--sem-background-blur-strong);        /* floating cards */
+  --glass-strongest: var(--sem-background-blur-strongest);  /* floating reader */
+  --recessed: var(--sem-background-recessed);               /* a bay below the page */
+  --overlay-scrim: var(--sem-overlay-primary);              /* modal / sheet veil, static, no blur */
+
+  /* Decorative hues: dots, glyphs, avatar fills (≥ 3:1, SC 1.4.11). */
+  --hue-teal: var(--sem-decorative-teal);
+  --hue-coral: var(--sem-decorative-coral);
+  --hue-green: var(--sem-decorative-green);
+  --hue-violet: var(--sem-decorative-violet);
+  --hue-amber: var(--sem-decorative-amber);
+  --hue-blue: var(--sem-decorative-blue);
+  --hue-indigo: var(--sem-decorative-indigo);
+  --hue-lime: var(--sem-decorative-lime);
+  --hue-ochre: var(--sem-decorative-ochre);
+  --on-hue: var(--sem-text-icon-on-decorative);             /* ink ON a solid hue fill; flips in dark */
+  /* The same statuses spoken as TEXT (≥ 4.5:1, SC 1.4.3). A label and the dot
+     beside it deliberately differ in lightness in light appearance. */
+  --positive-text: var(--sem-text-icon-positive);
+  --warning-text: var(--sem-text-icon-warning);
+  --alert-text: var(--sem-text-icon-alert);
+  --record: var(--sem-status-record);
+  --link: var(--sem-text-icon-link);
+
+  /* Data vis: one hue stepping deep → faint, plus one negative. Not a rainbow. */
+  --chart-1: var(--sem-data-vis-sequential-1);
+  --chart-2: var(--sem-data-vis-sequential-2);
+  --chart-3: var(--sem-data-vis-sequential-3);
+  --chart-4: var(--sem-data-vis-sequential-4);
+  --chart-5: var(--sem-data-vis-sequential-5);
+  --chart-negative: var(--sem-data-vis-negative);
+
+  /* Reading surface palette: ink/muted only, one accent (the link). */
+  --doc-highlight: var(--sem-reading-highlight);
+  --doc-code-bg: var(--sem-reading-code-surface);
+  --doc-rule: var(--sem-reading-rule);
+  --doc-link: var(--sem-text-icon-link);
+  --doc-marker: var(--sem-reading-marker);
+  --doc-selection: var(--sem-reading-selection);
+  --doc-row-hover: var(--sem-reading-row-hover);
+
+  /* ── Radius ladder (px in comments) ──────────────────────────────────────── */
+  --radius-xs: 0.25rem;   /*  4  protected micro floor */
+  --radius-sm: 0.5rem;    /*  8 */
+  --radius-md: 0.625rem;  /* 10 */
+  --radius-lg: 0.75rem;   /* 12  default, menus, context menus, hover previews */
+  --radius-xl: 0.75rem;   /* 12  segmented control, nav row highlight */
+  --radius-2xl: 0.875rem; /* 14  action buttons, menu items, minimized tabs */
+  --radius-3xl: 1rem;     /* 16  cards, contextual surfaces */
+  --radius-4xl: 1rem;     /* 16 */
+  --radius-5xl: 1.125rem; /* 18  modals, dialogs, overlay windows */
+  --radius-6xl: 1.375rem; /* 22  large cards */
+  --radius-7xl: 1.625rem; /* 26  composer, large card */
+  --radius-8xl: 1.875rem; /* 30  big marketing panel */
+  --radius-9xl: 2.125rem; /* 34  expanded shell */
+  --radius-pill: 999px;
+  --radius: var(--radius-lg);
+  --action-button-radius: var(--radius-2xl);
+  --modal-radius: var(--radius-5xl);
+  --row-radius: var(--radius-xl);
+  --corner-smoothing-shape: squircle;
+
+  /* ── Spacing (4px grid; the 2px step is micro-only) ──────────────────────── */
+  --space-3xs: 2px;
+  --space-2xs: 4px;
+  --space-xs: 6px;
+  --space-sm: 8px;
+  --space-md: 12px;
+  --space-lg: 16px;
+  --space-xl: 20px;
+  --space-2xl: 24px;
+  --space-3xl: 28px;
+  --space-4xl: 32px;
+  --space-5xl: 40px;
+  --row-height: 36px;
+  --header-height: 56px;
+  --section-label-height: 32px;
+  --touch-target: 44px;
+  --content-max: 1240px;
+  --content-max-wide: 1320px;
+  --page-gutter: 16px;          /* 32 at ≥768, 40 at ≥1024 (see base.css) */
+  --section-beat: 40px;         /* between page sections */
+
+  /* Reading rhythm (rem, ratio-based, independent of the 4px grid) */
+  --doc-space-block: 1.5rem;
+  --doc-space-h4: 2rem;
+  --doc-space-h3: 2.75rem;
+  --doc-space-h2: 3.75rem;
+  --doc-space-kicker: 2.9rem;
+  --doc-space-media: 2rem;
+  --doc-space-rule: 2.5rem;
+  --doc-space-bind: 0.55rem;
+  --doc-space-bind-kicker: 0.4rem;
+
+  /* ── Typography ─────────────────────────────────────────────────────────── */
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "SF Pro", ui-sans-serif, system-ui, sans-serif;
+  --font-sans-alt: "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+
+  --type-display-size: 40px;  --type-display-leading: 44px;  --type-display-weight: 650;  --type-display-tracking: -0.035em;
+  --type-h1-size: 36px;       --type-h1-leading: 40px;       --type-h1-weight: 650;       --type-h1-tracking: -0.035em;
+  --type-h2-size: 32px;       --type-h2-leading: 36px;       --type-h2-weight: 650;       --type-h2-tracking: -0.03em;
+  --type-h3-size: 24px;       --type-h3-leading: 26px;       --type-h3-weight: 650;       --type-h3-tracking: -0.025em;
+  --type-h4-size: 20px;       --type-h4-leading: 22px;       --type-h4-weight: 650;       --type-h4-tracking: -0.02em;
+  --type-body-size: 16px;     --type-body-leading: 26px;     --type-body-weight: 400;     --type-body-tracking: -0.02em;
+  --type-body-strong-weight: 600;
+  --type-body-sm-size: 14px;  --type-body-sm-leading: 22px;  --type-body-sm-weight: 400;  --type-body-sm-tracking: -0.01em;
+  --type-body-sm-strong-weight: 600;
+  --type-caption-size: 12px;  --type-caption-leading: 16px;  --type-caption-weight: 500;  --type-caption-tracking: 0em;
+  --type-caption-strong-weight: 600;
+  --type-badge-size: 10px;    --type-badge-leading: 10px;
+  --eyebrow-tracking: 0.08em;
+
+  /* ── Icons ──────────────────────────────────────────────────────────────── */
+  --icon-marker: 12px;   /* passive status markers, dense pills */
+  --icon-inline: 14px;   /* inline chrome, breadcrumb, small tags */
+  --icon-action: 16px;   /* DEFAULT: rows, toolbars, menus, close */
+  --icon-chrome: 18px;   /* primary floating chrome, search fields */
+  --icon-header: 20px;   /* detail-view header controls */
+  --icon-feature: 24px;  /* empty states, success confirmation */
+  --icon-stroke-width: 2;
+  --icon-stroke-quiet: 1.75; /* badges/eyebrows only, never a peer in an action band */
+
+  /* ── Elevation: one cool top-front key light, five tiers ──────────────────
+     Light reads elevation from cast shadow; dark from a top rim highlight. */
+  --sh: var(--sem-elevation-ink);
+  --rim-light: var(--sem-fixed-always-light-weakest);
+  --rim-dark: var(--sem-fixed-always-dark-weakest);
+  --elev-0: 0 0 #0000;
+  --elev-1: 0 1px 1px oklch(var(--sh) / 0.05), 0 2px 6px -1px oklch(var(--sh) / 0.07);
+  --elev-2: 0 1px 1px oklch(var(--sh) / 0.06), 0 6px 16px -3px oklch(var(--sh) / 0.1);
+  --elev-3: 0 2px 2px oklch(var(--sh) / 0.07), 0 14px 30px -6px oklch(var(--sh) / 0.13);
+  --elev-4: 0 2px 3px oklch(var(--sh) / 0.08), 0 30px 60px -12px oklch(var(--sh) / 0.18);
+  /* Definition ring for an elevated surface on a same-colour ground. Always
+     paired with an --elev-* shadow, never alone. */
+  --elev-ring: inset 0 0 0 1px oklch(var(--sh) / 0.06);
+  /* Floating chrome recipes */
+  --elev-overlay: 0 14px 44px rgb(0 0 0 / 0.12);  /* popover, menu, floating card */
+  --elev-modal: 0 18px 56px rgb(0 0 0 / 0.13);
+  --elev-tooltip: 0 10px 30px rgb(0 0 0 / 0.16);
+  --card-shadow: 0 1px 1px oklch(0 0 0 / 2%), 0 12px 36px -22px oklch(0 0 0 / 18%);
+  --floating-shadow: 0 18px 70px -28px oklch(0 0 0 / 22%);
+  --recessed-shadow: inset 0 1px 3px oklch(0 0 0 / 5%);
+  /* Specular rim on a floating glass capsule: bright top, gone at the
+     shoulders, lifted at the bottom by bounce. Use the whole ramp. */
+  --specular-ring: linear-gradient(180deg,
+    color-mix(in oklch, white 85%, transparent) 0%,
+    color-mix(in oklch, white 26%, transparent) 32%,
+    color-mix(in oklch, white 12%, transparent) 64%,
+    color-mix(in oklch, white 45%, transparent) 100%);
+  --specular-edge: var(--rim-light);
+
+  /* Identity rim: one hairline over every portrait, initials tile and logo. */
+  --identity-rim: var(--sem-border-hairline);
+  --identity-rim-hover: var(--sem-border-hairline-strong);
+  --identity-rim-width: 1px;
+
+  /* ── Motion ─────────────────────────────────────────────────────────────── */
+  --ease-reveal: cubic-bezier(0.22, 1, 0.36, 1);      /* settle-in: appearing things */
+  --ease-exit: cubic-bezier(0.23, 1, 0.32, 1);        /* crisp ease-out: leaving things */
+  --ease-strong-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);     /* a secondary mass carried by an action */
+  --ease-out-gentle: cubic-bezier(0.25, 0.46, 0.45, 1); /* a follower that must still read as moving */
+  --ease-emphasized: cubic-bezier(0.32, 0.72, 0, 1);  /* lateral panel slides */
+  --duration-exit: 150ms;
+  --duration-reveal: 250ms;
+  --duration-resize: 320ms;
+  --duration-hover: 150ms;
+
+  /* ── Misc treatments ────────────────────────────────────────────────────── */
+  --dash-color: color-mix(in oklch, var(--foreground) 16%, transparent);
+  --dash-width: 1px;
+  --dash-length: 4px;
+  --dash-gap: 4px;
+  --scrollbar-size: 12px;
+  --scrollbar-thumb: var(--sem-scrollbar-thumb);
+  --scrollbar-thumb-hover: var(--sem-scrollbar-thumb-hover);
+}
+
+/* Dark appearance. Semantic roles already flipped in palette.css; this block
+   re-declares only the composite values that cannot be a single var() hop.
+   `.dark` must sit on <html>, the element :root matches, so the aliases above
+   re-resolve against the dark roles. */
+.dark {
+  --sh: var(--sem-elevation-ink);
+  --ring-outline: color-mix(in srgb, var(--ring) 50%, transparent);
+  --elev-1: 0 1px 1px oklch(0 0 0 / 0.3), 0 2px 6px -1px oklch(0 0 0 / 0.4), inset 0 1px 0 var(--rim-light);
+  --elev-2: 0 1px 2px oklch(0 0 0 / 0.35), 0 8px 20px -4px oklch(0 0 0 / 0.55), inset 0 1px 0 var(--rim-light);
+  --elev-3: 0 3px 6px oklch(0 0 0 / 0.4), 0 18px 40px -8px oklch(0 0 0 / 0.65), inset 0 1px 0 var(--rim-light);
+  --elev-4: 0 4px 8px oklch(0 0 0 / 0.45), 0 36px 72px -16px oklch(0 0 0 / 0.72), inset 0 1px 0 var(--rim-light);
+  --elev-ring: inset 0 0 0 1px oklch(1 0 0 / 0.06);
+  --elev-overlay: 0 18px 54px rgb(0 0 0 / 0.36);
+  --elev-modal: 0 24px 70px rgb(0 0 0 / 0.42);
+  --elev-tooltip: 0 14px 40px rgb(0 0 0 / 0.36);
+  --card-shadow: 0 1px 1px oklch(0 0 0 / 16%), 0 14px 40px -24px oklch(0 0 0 / 55%);
+  --floating-shadow: 0 24px 90px -30px oklch(0 0 0 / 70%);
+  --recessed-shadow: inset 0 1px 3px oklch(0 0 0 / 35%);
+  /* Dark glass compresses the specular: key light on top, shoulders still
+     legible, bounce well below the top so the edge never reads as an outline. */
+  --specular-ring: linear-gradient(180deg,
+    var(--rim-light) 0%,
+    color-mix(in oklch, var(--rim-light) 45%, transparent) 30%,
+    color-mix(in oklch, var(--rim-light) 35%, transparent) 62%,
+    color-mix(in oklch, var(--rim-light) 60%, transparent) 100%);
+}

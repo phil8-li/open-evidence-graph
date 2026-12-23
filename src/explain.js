@@ -132,6 +132,10 @@ export function iterateCausalPaths(graph, changes, options) {
       effectiveRootIds.push(id)
       rootKind.set(id, 'delete')
     }
+    for (const r of g.restorations) {
+      effectiveRootIds.push(r.id)
+      rootKind.set(r.id, 'restore')
+    }
     for (const id of g.updateIds) {
       effectiveRootIds.push(id)
       rootKind.set(id, 'update')
@@ -161,6 +165,8 @@ export function iterateCausalPaths(graph, changes, options) {
     let cause
     if (kind === 'delete') {
       cause = depth === 0 ? 'deletedNode' : depth === 1 ? 'deletedInput' : 'deletedUpstream'
+    } else if (kind === 'restore') {
+      cause = depth === 0 ? 'restoredNode' : depth === 1 ? 'restoredInput' : 'restoredUpstream'
     } else if (depth > 0) {
       cause = 'transitive'
     } else {

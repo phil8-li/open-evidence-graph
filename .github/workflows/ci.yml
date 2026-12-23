@@ -15,7 +15,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node-version: [22, 24]
+        # 22.12.0 is the lowest version `engines` allows.
+        node-version: ['22.12.0', '22', '24']
     steps:
       - uses: actions/checkout@v4
 
@@ -26,7 +27,7 @@ jobs:
       - name: Install lockfile (zero runtime deps)
         run: npm ci
 
-      - name: Run unit, regression, and oracle tests
+      - name: Run unit, regression, oracle, stress, and demo-model tests
         run: npm test
 
       - name: Run local example
@@ -60,11 +61,21 @@ jobs:
           import { writeFileSync } from 'node:fs'
           import {
             DEFAULT_EXPLAIN_LIMITS,
+            appendHistory,
+            applyChanges,
+            applyDeletion,
+            compareHistoryPoints,
+            createHistoryLedger,
             evaluateAlternatives,
             explainImpact,
             impact,
             iterateCausalPaths,
+            migrateToTombstoneSnapshot,
+            reconstructAsOf,
+            replayCorrections,
+            reverifyInputs,
             validateSnapshot,
+            verifyHistoryLedger,
           } from 'open-evidence-graph'
 
           const node = (id, inputs = []) => ({ id, inputs, scope: 'demo', version: '1' })
@@ -171,6 +182,53 @@ jobs:
           assert.equal(it.done, true)
           assert.equal(it.truncated, false)
 
+          // EG-08..EG-13: deletion, restoration, re-verification and history.
+          const ver = (id, inputs = []) => ({
+            scope: 'demo',
+            id,
+            version: '1',
+            inputs: inputs.map((i) => ({ id: i, consumedVersion: '1' })),
+          })
+          const vgraph = { scope: 'demo', complete: true, nodes: [ver('data'), ver('plot', ['data']), ver('report', ['plot'])] }
+          const deletion = [{ scope: 'demo', id: 'data', kind: 'delete', from: '1' }]
+          const l1 = impact(graph, deletion)
+          assert.deepEqual(l1.affected.map((a) => a.cause), ['deletedNode', 'deletedInput', 'deletedUpstream'])
+          const l2 = validateSnapshot(applyDeletion(vgraph, deletion))
+          assert.equal(l2.deletedInputEdges.length, 1)
+          assert.ok(l2.affected.every((a) => a.provenInvalid))
+          const restored = applyChanges(applyDeletion(vgraph, deletion), [{ scope: 'demo', id: 'data', kind: 'restore', to: '1' }])
+          const l3 = validateSnapshot(restored)
+          assert.equal(l3.restoredInputEdges[0].versionMatches, true)
+          assert.equal(l3.affected[0].approvalInvalidated, true)
+          assert.deepEqual(validateSnapshot(reverifyInputs(restored, { id: 'plot' })).affected, [])
+          const alt = (id, groups = []) => ({ scope: 'demo', id, version: '1', groups })
+          const anyOf = (...ids) => ({ mode: 'any-of', inputs: ids.map((i) => ({ id: i, consumedVersion: '1' })) })
+          const agraph = { scope: 'demo', complete: true, nodes: [alt('p'), alt('m'), alt('dash', [anyOf('p', 'm')])] }
+          const l4 = evaluateAlternatives(applyDeletion(agraph, [{ scope: 'demo', id: 'p', kind: 'delete', from: '1' }]))
+          assert.deepEqual(l4.fresh, ['m', 'dash'])
+          assert.deepEqual(l4.grounding.map((s) => s.depth), [0, 1])
+          const l5 = explainImpact(graph, deletion, { targets: ['report'] })
+          assert.deepEqual(l5.deletedRoots, ['data'])
+          assert.equal(migrateToTombstoneSnapshot(vgraph, { deleted: [{ id: 'data' }] }).tombstones.length, 1)
+          let ledger = createHistoryLedger(agraph)
+          ledger = appendHistory(ledger, [
+            { type: 'change', changes: [{ scope: 'demo', id: 'p', kind: 'delete', from: '1' }] },
+            { type: 'change', changes: [{ scope: 'demo', id: 'p', kind: 'restore', to: '1' }] },
+          ])
+          const point = reconstructAsOf(ledger, 1)
+          assert.deepEqual(point.impact.tombstones, ['p'])
+          const comparison = compareHistoryPoints(ledger, 0, 2)
+          assert.deepEqual(comparison.nodes.restored, ['p'])
+          const replay = replayCorrections(ledger, [
+            { corrects: 2, replacement: null },
+            { corrects: 1, replacement: null },
+          ])
+          assert.equal(replay.ledger.events.length, 4)
+          assert.deepEqual(reconstructAsOf(replay.ledger, 1).impact.tombstones, ['p'])
+          assert.deepEqual(reconstructAsOf(replay.ledger, 1, { knownAt: 4 }).impact.tombstones, [])
+          const verification = verifyHistoryLedger(replay.ledger)
+          assert.equal(verification.ok, true)
+
           // Emit actual runtime JSON outputs as TypeScript object literals so tsc
           // performs non-tautological excess-property and missing-property checks.
           writeFileSync(
@@ -178,14 +236,35 @@ jobs:
             [
               "import type {",
               "  AlternativeEvaluationResult,",
+              "  CorrectionReplay,",
               "  ExplainImpactResult,",
+              "  HistoryComparison,",
+              "  HistoryLedger,",
+              "  HistoryPoint,",
+              "  HistoryVerification,",
               "  ImpactResult,",
+              "  LifecycleAlternativeEvaluationResult,",
+              "  LifecycleExplainImpactResult,",
+              "  LifecycleImpactResult,",
+              "  LifecycleSnapshotValidationResult,",
+              "  LifecycleVersionedGraph,",
               "  SnapshotValidationResult,",
               "} from 'open-evidence-graph'",
               `export const rt1: ImpactResult = ${JSON.stringify(r1)}`,
               `export const rt2: SnapshotValidationResult = ${JSON.stringify(r2)}`,
               `export const rt3: AlternativeEvaluationResult = ${JSON.stringify(r3)}`,
               `export const rt4: ExplainImpactResult = ${JSON.stringify(r4)}`,
+              `export const lt1: LifecycleImpactResult = ${JSON.stringify(l1)}`,
+              `export const lt2: LifecycleSnapshotValidationResult = ${JSON.stringify(l2)}`,
+              `export const lt3: LifecycleSnapshotValidationResult = ${JSON.stringify(l3)}`,
+              `export const lt4: LifecycleAlternativeEvaluationResult = ${JSON.stringify(l4)}`,
+              `export const lt5: LifecycleExplainImpactResult = ${JSON.stringify(l5)}`,
+              `export const lt6: LifecycleVersionedGraph = ${JSON.stringify(restored)}`,
+              `export const ht1: HistoryLedger = ${JSON.stringify(ledger)}`,
+              `export const ht2: HistoryPoint = ${JSON.stringify(point)}`,
+              `export const ht3: HistoryComparison = ${JSON.stringify(comparison)}`,
+              `export const ht4: CorrectionReplay = ${JSON.stringify(replay)}`,
+              `export const ht5: HistoryVerification = ${JSON.stringify(verification)}`,
               '',
             ].join('\n'),
           )
@@ -212,20 +291,41 @@ jobs:
           cat > check.ts <<'EOF'
           import {
             DEFAULT_EXPLAIN_LIMITS,
+            appendHistory,
+            applyChanges,
+            applyDeletion,
+            compareHistoryPoints,
+            createHistoryLedger,
             evaluateAlternatives,
             explainImpact,
             impact,
             iterateCausalPaths,
+            migrateToTombstoneSnapshot,
+            reconstructAsOf,
+            replayCorrections,
+            reverifyInputs,
             validateSnapshot,
+            verifyHistoryLedger,
             type AlternativeEvaluationResult,
             type AlternativeGraph,
             type CausalPath,
             type Change,
+            type DeleteChange,
             type ExplainImpactResult,
             type Graph,
+            type GraphChange,
             type GraphNode,
+            type HistoryEventInput,
+            type HistoryLedger,
             type ImpactResult,
+            type LifecycleAlternativeEvaluationResult,
+            type LifecycleAlternativeGraph,
+            type LifecycleGraph,
+            type LifecycleImpactResult,
+            type LifecycleSnapshotValidationResult,
+            type LifecycleVersionedGraph,
             type SnapshotValidationResult,
+            type Tombstone,
             type VersionedGraph,
           } from 'open-evidence-graph'
 
@@ -280,11 +380,94 @@ jobs:
           })
           const iter = iterateCausalPaths(g, changes, undefined)
           const first: CausalPath[] = [...iter]
+          // A 0.1 call still resolves to the 0.1 result type.
+          const neverProven: false | undefined = r2.affected[0]?.provenInvalid
+          const legacyImpact: (graph: Graph, c: readonly Change[]) => ImpactResult = impact
+
+          // EG-08..EG-13 types
+          const tombstone: Tombstone = { scope: 'demo', id: 'gone', state: 'deleted', deletedFromVersion: '1', tombstoneAt: undefined }
+          const del: DeleteChange = { scope: 'demo', id: 'a', kind: 'delete', from: '1' }
+          // @ts-expect-error a deletion has no target version
+          const badDelete: DeleteChange = { scope: 'demo', id: 'a', kind: 'delete', from: '1', to: '2' }
+          // @ts-expect-error a tombstone is not a 0.1 node
+          const notLegacy: GraphNode = tombstone
+          const mixed: readonly GraphChange[] = [
+            del,
+            { scope: 'demo', id: 'b', from: '1', to: '2' },
+            { scope: 'demo', id: 'gone', kind: 'restore', to: '1' },
+            { scope: 'demo', id: 'gone', kind: 'reappear', to: '1' },
+            { scope: 'demo', id: 'b', kind: 'regainVisibility', to: '1' },
+            { scope: 'demo', id: 'b', kind: 'loseVisibility', from: '1' },
+          ]
+          const lg: LifecycleGraph = { scope: 'demo', complete: true, lifecycle: true, danglingReferences: 'report', nodes: [tombstone, { scope: 'demo', id: 'b', version: '1', inputs: ['gone'] }] }
+          const l1: LifecycleImpactResult = impact(lg, [del])
+          const l1b: LifecycleImpactResult = impact(g, [del])
+          const lvg: LifecycleVersionedGraph = {
+            scope: 'demo',
+            complete: true,
+            nodes: [
+              tombstone,
+              { scope: 'demo', id: 'b', version: '1', generation: 1, restoration: 'restore', inputs: [{ id: 'gone', consumedVersion: '1', consumedGeneration: undefined }] },
+            ],
+          }
+          const l2: LifecycleSnapshotValidationResult = validateSnapshot(lvg, mixed)
+          const proven: boolean | undefined = l2.affected[0]?.provenInvalid
+          // @ts-expect-error a lifecycle call is not a 0.1 result
+          const wrong: SnapshotValidationResult = validateSnapshot(lvg, [])
+          // An inferred snapshot (no annotation) that holds a tombstone must not
+          // resolve to the 0.1 overload, whose `provenInvalid` is the literal `false`.
+          const inferred = {
+            scope: 'demo',
+            complete: true,
+            nodes: [
+              { id: 'A', scope: 'demo', state: 'deleted' as const, inputs: [] as const },
+              { id: 'B', scope: 'demo', version: '1', inputs: [{ id: 'A', consumedVersion: '1' }] },
+            ],
+          }
+          const inferredProven: boolean | undefined = validateSnapshot(inferred).affected[0]?.provenInvalid
+          // @ts-expect-error the runtime value is `true` here
+          const inferredLie: false | undefined = validateSnapshot(inferred).affected[0]?.provenInvalid
+          const inferredAlt = {
+            scope: 'demo',
+            complete: true,
+            nodes: [
+              { id: 'A', scope: 'demo', state: 'deleted' as const, groups: [] as const },
+              { id: 'B', scope: 'demo', version: '1', groups: [{ mode: 'all-of' as const, inputs: [{ id: 'A', consumedVersion: '1' }] }] },
+            ],
+          }
+          // @ts-expect-error the runtime value is `true` here
+          const inferredAltLie: false | undefined = evaluateAlternatives(inferredAlt).affected[0]?.provenInvalid
+          void [inferredProven, inferredLie, inferredAltLie]
+          const lag: LifecycleAlternativeGraph = { scope: 'demo', complete: true, nodes: [tombstone, { scope: 'demo', id: 'b', version: '1', groups: [{ mode: 'any-of', inputs: [{ id: 'gone', consumedVersion: '1' }] }] }] }
+          const l3: LifecycleAlternativeEvaluationResult = evaluateAlternatives(lag, [])
+          const grounding = l3.grounding ?? []
+          const depth: number | undefined = grounding[0]?.depth
+          const l4 = explainImpact(lg, [del], { maxPaths: 10 })
+          const deletedRoots: string[] = l4.deletedRoots ?? []
+          const deletedIteratorRoots: string[] = iterateCausalPaths(lg, [del]).deletedRoots
+          const post: LifecycleVersionedGraph = applyDeletion(vg, [])
+          const next: LifecycleAlternativeGraph = applyChanges(ag, mixed)
+          const reverified: LifecycleVersionedGraph = reverifyInputs(lvg, { id: 'b', inputs: undefined })
+          const migrated: LifecycleVersionedGraph = migrateToTombstoneSnapshot(lvg, { sentinelVersions: ['__DELETED__'] }).graph
+          const events: readonly HistoryEventInput[] = [
+            { type: 'change', changes: mixed, label: undefined },
+            { type: 'reverify', id: 'b' },
+            { type: 'declare', nodes: [tombstone] },
+            { type: 'rewire', id: 'b', groups: [] },
+            { type: 'coverage', complete: false },
+            { type: 'correction', corrects: 1, replacement: null, reason: 'mistake' },
+          ]
+          const ledger: HistoryLedger = appendHistory(createHistoryLedger(lag, { checkpointInterval: 8, shape: undefined }), events)
+          const fresh: string[] | null = reconstructAsOf(ledger, 0, { knownAt: undefined }).impact.fresh
+          const restoredIds: string[] = compareHistoryPoints(ledger, 0, { revision: 1, knownAt: 1 }).nodes.restored
+          const changed: boolean | undefined = replayCorrections(ledger, [{ corrects: 1, replacement: null }]).revisions[0]?.changed
+          const ok: boolean = verifyHistoryLedger(ledger).ok
           void r1
           void r2
           void r3
           void r4
           void first
+          void [neverProven, legacyImpact, badDelete, notLegacy, l1, l1b, proven, wrong, depth, deletedRoots, deletedIteratorRoots, post, next, reverified, migrated, fresh, restoredIds, changed, ok]
           EOF
 
           npx tsc --project tsconfig.json

@@ -37,7 +37,7 @@ Offer an optional causal path iterator with root, depth and output budgets.
 Acceptance test — A diamond yields two distinct witnesses when requested. Stop deterministically on cycles and expose truncation explicitly. Never silently report a partial list as exhaustive.
 
 ### EG-08 | Deletion is a first-class change
-*(Status: implemented; verified locally on Node v22.23.2 and v24.23.0)*
+*(Status: implemented; verified locally on Linux, Node v22.23.2 and v24.23.0)*
 
 Express removal of a node as a typed change and a typed snapshot state. Never use a fake version. Keep every existing `{ scope, id, from, to }` call unchanged.
 
@@ -51,11 +51,62 @@ Acceptance tests —
 - A pre-tombstone snapshot (omitted node or sentinel version) migrates without guessing.
 - Compare every case with an independent brute-force oracle on seeded random small graphs.
 
+### EG-09 | Restoration is not regained visibility
+*(Status: implemented; verified locally on Linux, Node v22.23.2 and v24.23.0)*
+
+Model a deleted node coming back (`restore`, `reappear`) apart from a node whose version was unknown being observed again (`regainVisibility`).
+
+Acceptance tests —
+
+- Restoring a deleted source at the identical version string never reinstates an approval. The consumer stays affected with `approvalInvalidated: true` until it is explicitly re-verified against the restored lineage.
+- The same holds for a reappearance, for a second deletion and return, and for a restoration that is only proposed.
+- A surviving independent alternative keeps its consumer fresh; the restored input is not counted as one of its fresh inputs.
+- Regaining visibility at the approved version invalidates nothing. At a different version the edge is stale, not restored.
+- A restoration of a live node, a restoration with a `from`, and a visibility change on a complete manifest are rejected.
+
+### EG-10 | Complex alternatives
+*(Status: implemented; verified locally on Linux, Node v22.23.2 and v24.23.0)*
+
+Harden `evaluateAlternatives` for mixed `all-of` and `any-of` groups, consumers that approved different versions of one input, overlapping alternatives, missing and unknown inputs, diamonds, and cycles.
+
+Acceptance tests —
+
+- A cycle cannot justify itself: every fresh node has a grounding chain that ends at a node with no dependencies.
+- A surviving independent grounded path is reported in `preserved`.
+- `possibleImpact` and `provenInvalid` are disjoint. A version change never proves anything invalid; a tombstone or missing prerequisite does only when no alternative survives.
+- Every declared node is in exactly one of `fresh`, `possibleImpactNodes`, `provenInvalidNodes`, `uncertifiedNodes`.
+- Compare with an independent oracle on seeded random graphs.
+
+### EG-11 | Explorer
+*(Status: implemented; model tests run in `npm test`; rendered pages checked with headless Chrome; no screen-reader or cross-browser run)*
+
+Ship a standalone local-first explorer under `demo/`: an interactive graph and a synchronized keyboard-accessible list, a "Why affected?" panel (shortest witnesses, surviving grounded alternatives, tombstones, restoration history), an as-of revision scrubber, explicit truncation banners, and every UI state (empty, loading, failure, partial, success, recovery). Desktop first, responsive, keyboard navigable, visible focus, ARIA labels, no colour-only meaning.
+
+### EG-12 | Scale and bounds
+*(Status: implemented; verified locally on Linux, Node v22.23.2 and v24.23.0)*
+
+Acceptance tests —
+
+- Chains of 20,000 nodes and more never overflow the stack in any API.
+- A hub with 10,000 consumers and dense diamonds with about 10,000 edges are enumerated only within explicit budgets, and every cut is reported.
+- Truncated output is deterministic.
+- Two materially different designs for explanation and history were prototyped and measured; the losing one is documented.
+
+### EG-13 | History ledger
+*(Status: implemented; verified locally on Linux, Node v22.23.2 and v24.23.0)*
+
+Acceptance tests —
+
+- Reconstruct the snapshot and impact as of any revision.
+- Compare two points in history.
+- Replay corrections as appended events. An earlier as-recorded answer never changes.
+- The checkpointed reconstruction of every revision equals a full from-scratch recomputation, bit for bit.
+
 ## Requirement-to-test matrix
 
-All 36 tests live in [`index.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/index.test.js) in the source repository (not packed in the consumer tarball):
+EG-01..EG-07: 36 tests live in [`index.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/index.test.js) in the source repository (not packed in the consumer tarball):
 
-| ID | Status | Verification tests (`index.test.js`, 36 tests total) |
+| ID | Status | Verification tests (`index.test.js`, 36 tests) |
 | --- | --- | --- |
 | EG-01 | verified locally (Node v26.8.2) | `EG-01: reject stale, dangling, cross-scope and repeated changes`; `Trust boundary: error messages never leak caller IDs, scopes, or versions`; `Regression trust boundary: accessor-property inputs are read once and cannot smuggle duplicates`; `Regression trust boundary: non-array changes error messages and array-shaped record rejection` |
 | EG-02 | verified locally (Node v26.8.2) | `EG-02: diamond records one shortest witness; unrelated node untouched`; `EG-02: multiple roots retain null witnesses` |
@@ -65,16 +116,22 @@ All 36 tests live in [`index.test.js`](https://github.com/phil8-li/open-evidence
 | EG-06 | verified locally (Node v26.8.2); CI Node 22/24 configured, not yet executed | `EG-06 acceptance: fresh alternative in any-of preserves derived item when coverage is complete`; `EG-06 acceptance: missing coverage (complete:false or unknown input version) MUST NOT count as fresh alternative`; `EG-06: unresolved cycles cannot self-justify freshness; grounded escapes resolve cycles`; `EG-06: rejects invalid groups (empty inputs, duplicates, conflicting versions, bad mode)`; `EG-06: 20,000-node alternatives chain is iterative without recursion`; `EG-06 oracle: matches independent brute-force recursive oracle on 100 small acyclic graphs`; `EG-06 oracle: matches independent finite derivation-tree proof-search oracle on 80 cyclic graphs`; `Regression EG-06: via chains terminate at null within affected for pure cycles, self-loops, and random cyclic graphs` |
 | EG-07 | verified locally (Node v26.8.2); CI Node 22/24 configured, not yet executed | `EG-07 acceptance: diamond yields two distinct simple causal witnesses when requested`; `EG-07 acceptance: stops deterministically on cycles (simple paths only) without false truncation`; `EG-07 acceptance: exposes truncation explicitly for every budget and never falsely truncates exact fit`; `EG-07: handles 20,000-node chain iteratively without stack overflow`; `EG-07: rejects invalid options eagerly`; `EG-07 oracle: matches independent recursive simple-path enumerator on 60 random cyclic graphs`; `Zero-budget boundaries and no-op changes behave deterministically in EG-07`; `Regression EG-07: maxDepth pops after first witness so examinedEdges stays bounded regardless of hub out-degree`; `Regression EG-07: targets prune dead branches so exact fit does not falsely report maxDepth`; `Regression EG-07: iterator return()/throw() before first next() and truncated while !done` |
 
-EG-08 tests live in [`test/eg-08-deletion.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-08-deletion.test.js) (24 tests) and [`test/eg-08-oracle.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-08-oracle.test.js) (4 oracle sweeps, 1,200 graphs). `index.test.js` is unchanged.
+`npm test` runs 138 tests in ten files. `index.test.js` is unchanged since 0.1.
 
-| ID | Status | Verification tests |
-| --- | --- | --- |
-| EG-08 | verified locally (Node v22.23.2, v24.23.0) | `EG-08 Gate 1.1` to `Gate 1.4` (the four failures reproduced on 0.1); `EG-08 acceptance: data -> plot -> report; deleting data exposes both downstream witnesses with a deletion cause`; `EG-08 acceptance: validateSnapshot evaluates a proposed deletion against the pre-delete snapshot`; `EG-08 acceptance: a surviving any-of alternative preserves its consumer; a deleted shared prerequisite affects every dependent`; `EG-08: validateSnapshot reports deleted, dangling, stale and unknown edges in disjoint lists`; `EG-08: provenInvalid needs a confirmed absent prerequisite on every alternative`; `EG-08: a tombstone on an incomplete manifest is reported unconfirmed and never proves anything`; `EG-08 migration: a pre-tombstone snapshot upgrades without guessing`; `EG-08 compatibility: 0.1-shaped calls return exactly the 0.1 result keys`; `EG-08 oracle: ...` (four sweeps) |
+| ID | Status | Test file | Tests |
+| --- | --- | --- | --- |
+| EG-08 | verified locally (Linux, Node v22.23.2, v24.23.0) | [`test/eg-08-deletion.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-08-deletion.test.js): `EG-08 Gate 1.1` to `Gate 1.4`, three `EG-08 acceptance:` tests, edge classes, proven-invalid rules, incomplete manifests, migration, compatibility. [`test/eg-08-oracle.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-08-oracle.test.js): four oracle sweeps, 1,200 graphs | 24 + 4 |
+| EG-09 | verified locally (Linux, Node v22.23.2, v24.23.0) | [`test/eg-09-restoration.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-09-restoration.test.js): four `EG-09 acceptance:` tests (restore and reappear, versioned and alternatives), proposed restorations, repeated incarnations, regained visibility, contracts | 13 |
+| EG-10 | verified locally (Linux, Node v22.23.2, v24.23.0) | [`test/eg-10-alternatives.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-10-alternatives.test.js): eight named topologies, two oracle sweeps, 1,100 graphs | 10 |
+| EG-11 | model verified locally; pages checked with headless Chrome only | [`test/eg-11-demo.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-11-demo.test.js): scenarios, deterministic view-model, truncation banners, explanation data, server allowlist | 24 |
+| EG-12 | verified locally (Linux, Node v22.23.2, v24.23.0) | [`test/eg-12-stress.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-12-stress.test.js): 25,000-node chain, 10,000-edge fan-out, dense diamonds, truncation determinism, 20,000-node ledger | 5 |
+| EG-09, EG-13 | verified locally | [`test/eg-review-regressions.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-review-regressions.test.js): one test per finding of the independent review and the black-box audit | 9 |
+| EG-13 | verified locally (Linux, Node v22.23.2, v24.23.0) | [`test/eg-13-history.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-13-history.test.js): as-of reconstruction, append-only, corrections, comparison, all event types, tampering, 180 random ledgers compared bit for bit with a from-scratch replay | 13 |
 
 ## Non-functional requirements
 
 - Deterministic output for the same ordered JSON inputs. Reject invalid boundaries before returning results. Never change caller data.
 - Core code must work offline in an unrelated Node project. No shell, server or framework should be needed to consume the API.
 - Distinguish incomplete evidence from a verified success. No output authorizes a real-world action.
-- Keep documented public contracts compatible. Specify migration behavior and old fixtures before introducing incompatible schema changes. *(Migration notes are in [README.md](../README.md).)*
-- Publish benchmark input sizes, runtime, environment, memory observations and limitations before making performance claims. *(Published in [docs/TESTING.md](TESTING.md) via `bench.mjs`.)*
+- Keep documented public contracts compatible. Specify migration behavior and old fixtures before introducing incompatible schema changes. *(Migration notes are in [docs/MIGRATION.md](MIGRATION.md).)*
+- Publish benchmark input sizes, runtime, environment, memory observations and limitations before making performance claims. *(Published in [docs/BENCHMARKS.md](BENCHMARKS.md) via `bench.mjs` and `prototypes/experiment.mjs`.)*

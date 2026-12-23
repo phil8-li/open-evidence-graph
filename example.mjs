@@ -1,9 +1,16 @@
 import {
+  appendHistory,
+  applyChanges,
   applyDeletion,
+  compareHistoryPoints,
+  createHistoryLedger,
   evaluateAlternatives,
   explainImpact,
   impact,
   iterateCausalPaths,
+  reconstructAsOf,
+  replayCorrections,
+  reverifyInputs,
   validateSnapshot,
 } from './index.js'
 
@@ -98,3 +105,54 @@ const afterDeletion = applyDeletion(altGraph, [
   { scope: 'demo', id: 'primaryFeed', kind: 'delete', from: '1' },
 ])
 console.log('evaluateAlternatives (tombstone):', evaluateAlternatives(afterDeletion))
+
+// 6. Restoration is not regained visibility (EG-09)
+// `primaryFeed` comes back at the identical version. `strictReport` approved the
+// earlier incarnation, so its approval no longer stands until it is re-verified.
+const strictGraph = {
+  scope: 'demo',
+  complete: true,
+  nodes: [
+    { scope: 'demo', id: 'primaryFeed', version: '1', groups: [] },
+    {
+      scope: 'demo',
+      id: 'strictReport',
+      version: '1',
+      groups: [{ mode: 'all-of', inputs: [{ id: 'primaryFeed', consumedVersion: '1' }] }],
+    },
+  ],
+}
+const restored = applyChanges(
+  applyChanges(strictGraph, [{ scope: 'demo', id: 'primaryFeed', kind: 'delete', from: '1' }]),
+  [{ scope: 'demo', id: 'primaryFeed', kind: 'restore', to: '1' }],
+)
+console.log('evaluateAlternatives (restored, same version):', evaluateAlternatives(restored).affected)
+console.log(
+  'evaluateAlternatives (after reverifyInputs):',
+  evaluateAlternatives(reverifyInputs(restored, { id: 'strictReport' })).affected,
+)
+
+// 7. History ledger: as-of reconstruction, comparison, correction replay (EG-13)
+let ledger = createHistoryLedger(strictGraph)
+ledger = appendHistory(ledger, [
+  { type: 'change', changes: [{ scope: 'demo', id: 'primaryFeed', kind: 'delete', from: '1' }], label: 'feed retired' },
+  { type: 'change', changes: [{ scope: 'demo', id: 'primaryFeed', kind: 'restore', to: '1' }], label: 'feed restored' },
+  { type: 'reverify', id: 'strictReport', label: 'report re-checked' },
+])
+for (let revision = 0; revision <= 3; revision++) {
+  const { impact: summary } = reconstructAsOf(ledger, revision)
+  console.log(`as of revision ${revision}:`, {
+    affected: summary.affected,
+    provenInvalid: summary.provenInvalid,
+    approvalInvalidated: summary.approvalInvalidated,
+  })
+}
+console.log('compareHistoryPoints(1, 2):', compareHistoryPoints(ledger, 1, 2))
+// The restoration was recorded by mistake. The correction is appended; revision 2
+// as it was recorded still reads the same.
+const replay = replayCorrections(ledger, [
+  { corrects: 3, replacement: null, reason: 'nothing to re-check' },
+  { corrects: 2, replacement: null, reason: 'the feed was never restored' },
+])
+console.log('revision 2 as recorded:', reconstructAsOf(replay.ledger, 2).impact.provenInvalid)
+console.log('revision 2 as corrected:', reconstructAsOf(replay.ledger, 2, { knownAt: 5 }).impact.provenInvalid)

@@ -1,6 +1,6 @@
 {
   "name": "open-evidence-graph",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "exports": {
@@ -15,9 +15,10 @@
   "scripts": {
     "test": "node --test index.test.js \"test/*.test.js\"",
     "example": "node example.mjs",
-    "bench": "node bench.mjs"
+    "bench": "node bench.mjs",
+    "demo": "node demo/serve.mjs"
   },
-  "description": "Trace which derived artifacts require review when versioned inputs change.",
+  "description": "Trace which derived artifacts require review when versioned inputs change, are deleted, or come back.",
   "license": "MIT",
   "repository": "github:phil8-li/open-evidence-graph",
   "types": "./index.d.ts",
@@ -26,6 +27,8 @@
     "index.d.ts",
     "src",
     "docs",
-    "example.mjs"
+    "demo",
+    "example.mjs",
+    "CHANGELOG.md"
   ]
 }
