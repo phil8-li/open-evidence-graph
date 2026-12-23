@@ -61,7 +61,7 @@ jobs:
           npm install --no-audit --no-fund "$TARBALL"
 
           # Main entry and src/ must not import node:* built-ins.
-          if grep -rn "node:" node_modules/open-evidence-graph/index.js node_modules/open-evidence-graph/src; then exit 1; fi
+          if grep -rnE "['\"]node:" node_modules/open-evidence-graph/index.js node_modules/open-evidence-graph/src; then exit 1; fi
 
           cat > smoke.mjs <<'EOF'
           import assert from 'node:assert/strict'
