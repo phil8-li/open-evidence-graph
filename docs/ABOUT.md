@@ -28,7 +28,7 @@ You describe artifacts and what each was built from, as plain JSON. The library 
 | What changed between two revisions? | `compareHistoryPoints` |
 | A past entry was wrong | `replayCorrections` |
 
-An explorer under `demo/` shows all of it in a browser, locally.
+An explorer under `demo/` shows all of it in a browser, locally. It can also edit a copy of a snapshot, to see what a change would do. The copy is not a record of anything.
 
 ## What it deliberately does not do
 
@@ -48,4 +48,4 @@ An explorer under `demo/` shows all of it in a browser, locally.
 
 ## Status
 
-Version `0.3.0`, tickets EG-01 to EG-14b. MIT licensed. The package is marked `private` so it cannot be published by accident; nothing is on a registry. See the [handoff](HANDOFF.md) for the current state and limits, and the [roadmap](ROADMAP.md) for open tickets.
+Version `0.3.0`, tickets EG-01 to EG-16. MIT licensed. The package is marked `private` so it cannot be published by accident; nothing is on a registry. See the [handoff](HANDOFF.md) for the current state and limits, and the [roadmap](ROADMAP.md) for open tickets.

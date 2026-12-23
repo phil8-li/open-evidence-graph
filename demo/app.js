@@ -3,13 +3,13 @@
 // Text is always written with textContent, never as markup.
 
 import {
+  ALL_SCENARIOS,
   APP_STATES,
   DEFAULT_SCENARIO,
   GRAPH_METRICS,
   HARD_CAPS,
   LIMITS,
   PASTE_EXAMPLES,
-  SCENARIOS,
   buildView,
   createSession,
   createSessionFromText,
@@ -19,53 +19,11 @@ import {
   tryProposal,
   verifyLedger,
 } from './model.js'
+import { $, ICON, el, icon, isAvailable, number, replace, setAvailable, statusChip, svg } from './dom.js'
+import { createEditPanel } from './edit-panel.js'
+import { applyEdit, createPreview, editorView, exportCopy, hasEdits, previewSession, redoEdit, resetEdits, sealStep, undoEdit } from './preview.js'
 
-// Icons are symbols inlined in index.html (a copy of icons/sprite.svg).
-const ICON = '#icon-'
-const SVG_NS = 'http://www.w3.org/2000/svg'
 const NARROW = '(max-width: 760px)'
-
-const $ = (id) => document.getElementById(id)
-const number = (value) => value.toLocaleString('en-US')
-
-// ── Element helpers ──────────────────────────────────────────────────────────
-
-function setAttributes(node, attributes) {
-  for (const [name, value] of Object.entries(attributes)) {
-    if (value === undefined || value === null || value === false) continue
-    if (name === 'text') node.textContent = value
-    else node.setAttribute(name, value === true ? '' : String(value))
-  }
-}
-
-function el(tag, attributes = {}, ...children) {
-  const node = document.createElement(tag)
-  setAttributes(node, attributes)
-  for (const child of children) {
-    if (child === null || child === undefined || child === false) continue
-    node.append(child)
-  }
-  return node
-}
-
-function svg(tag, attributes = {}, ...children) {
-  const node = document.createElementNS(SVG_NS, tag)
-  setAttributes(node, attributes)
-  for (const child of children) if (child) node.append(child)
-  return node
-}
-
-function icon(name, className = 'icon') {
-  return svg('svg', { class: className, 'aria-hidden': 'true', focusable: 'false' }, svg('use', { href: `${ICON}${name}` }))
-}
-
-function statusChip(key, label, iconName) {
-  return el('span', { class: `status status--${key}` }, icon(iconName), el('span', { text: label }))
-}
-
-function replace(node, ...children) {
-  node.replaceChildren(...children.filter((child) => child !== null && child !== undefined && child !== false))
-}
 
 // ── Application state ────────────────────────────────────────────────────────
 
@@ -87,19 +45,28 @@ const app = {
   pendingFocus: null,
   lastGraphFocus: null,
   initialState: {},
+  /** The edited copy (see preview.js), or `null` in the recorded view. */
+  copy: null,
+  /** What the page showed before the copy was made. It is never changed. */
+  recorded: null,
+  /** The last copy that was closed with edits in it, so that it can come back. */
+  parked: null,
+  copyError: null,
 }
 
 const live = $('live')
+let liveTimer = 0
 function announce(text) {
   // Clearing first makes a repeated message audible again.
+  window.clearTimeout(liveTimer)
   live.textContent = ''
-  window.setTimeout(() => {
+  liveTimer = window.setTimeout(() => {
     live.textContent = text
   }, 30)
 }
 
 const sourceTitle = (source) => {
-  if (source.kind === 'scenario') return SCENARIOS.find((entry) => entry.id === source.id)?.title ?? 'Scenario'
+  if (source.kind === 'scenario') return ALL_SCENARIOS.find((entry) => entry.id === source.id)?.title ?? 'Scenario'
   if (source.kind === 'example') return `Pasted example: ${PASTE_EXAMPLES[source.id].label}`
   return 'Pasted snapshot'
 }
@@ -115,6 +82,7 @@ function measureColumns() {
 // ── Loading ──────────────────────────────────────────────────────────────────
 
 function load(source, initialState = {}, options = {}) {
+  parkCopy()
   app.loadToken += 1
   const token = app.loadToken
   app.source = source
@@ -132,7 +100,7 @@ function load(source, initialState = {}, options = {}) {
   // The first load of a page runs straight away: index.html already shows the
   // loading state, and the page is complete by the time its load event fires.
   if (options.immediate && source.kind !== 'none' && app.preview !== 'loading') {
-    finishLoad(token, source, initialState)
+    finishLoad(token, source, initialState, options)
     return
   }
   render()
@@ -148,7 +116,7 @@ function load(source, initialState = {}, options = {}) {
   window.setTimeout(() => finishLoad(token, source, initialState), 40)
 }
 
-function finishLoad(token, source, initialState) {
+function finishLoad(token, source, initialState, options = {}) {
   if (token !== app.loadToken) return
   try {
     app.session = source.kind === 'scenario' ? createSession(source.id) : createSessionFromText(app.pasteText)
@@ -172,6 +140,8 @@ function finishLoad(token, source, initialState) {
     const columns = measureColumns()
     if (columns !== app.view.state.columns) rebuild({ columns })
     announce(`${app.recovered ? 'Recovered. ' : ''}${app.view.scenario.title} loaded. ${app.view.statusText}`)
+    // The button that started this load can be gone with the loading screen.
+    if (document.activeElement === document.body && !options.immediate) $('overview-title').focus({ preventScroll: true })
   } else {
     announce(`Failed. ${app.failure.title}: ${app.failure.message}.`)
     $('stage-title')?.focus()
@@ -195,7 +165,8 @@ function rebuild(patch) {
 }
 
 function syncLocation() {
-  if (app.source.kind === 'paste') return
+  // A link never carries edits: it stays the link of the recorded view.
+  if (app.source.kind === 'paste' || app.copy !== null) return
   const search = formatParams(app.source, app.phase === 'ready' ? app.view.state : null)
   try {
     window.history.replaceState(null, '', `${window.location.pathname}${search}`)
@@ -204,21 +175,142 @@ function syncLocation() {
   }
 }
 
+// ── Edited copy ──────────────────────────────────────────────────────────────
+
+/** Keep a copy that is being closed, when it has edits in it. */
+function parkCopy() {
+  if (app.copy === null) return
+  if (hasEdits(app.copy)) app.parked = { copy: sealStep(app.copy), recorded: app.recorded }
+  app.copy = null
+  app.recorded = null
+  editPanel.close()
+}
+
+/** Show the current copy. The recorded session is not touched. */
+function showCopy(patch = {}) {
+  app.session = previewSession(app.copy)
+  rebuild({ ...patch, revision: 0, mode: 'recorded', proposed: [], compare: false })
+}
+
+function startCopy(focus = 'edit-title') {
+  if (app.phase !== 'ready' || app.copy !== null) return
+  try {
+    app.copy = createPreview(app.session, app.state)
+  } catch (error) {
+    app.copyError = describeFailure(error).message
+    render()
+    announce(`The copy could not be made: ${app.copyError}.`)
+    return
+  }
+  app.copyError = null
+  app.recovered = null
+  app.whatIfError = null
+  app.recorded = { source: app.source, pasteText: app.pasteText, session: app.session, state: { ...app.state } }
+  app.pendingFocus = focus
+  showCopy()
+  announce('Edited copy open. Edits change this copy only and are not recorded.')
+}
+
+function closeCopy() {
+  const { session, state } = app.recorded
+  const { select, limits, columns } = app.view.state
+  const kept = hasEdits(app.copy)
+  parkCopy()
+  app.session = session
+  app.pendingFocus = 'edit-open'
+  rebuild({ ...state, select, limits, columns, page: null })
+  announce(`Back to the recorded view. ${kept ? 'The edited copy was discarded. You can bring it back until you reload the page.' : 'The copy had no edits.'}`)
+}
+
+function bringCopyBack() {
+  const { copy, recorded } = app.parked
+  app.parked = null
+  parkCopy()
+  app.loadToken += 1
+  Object.assign(app, { copy, recorded, source: recorded.source, pasteText: recorded.pasteText, phase: 'ready', failure: null, lastFailureText: null, recovered: null, whatIfError: null, verify: null, state: { ...recorded.state }, pendingFocus: 'edit-title' })
+  showCopy({ select: copy.present.nodeId ?? recorded.state.select })
+  const columns = measureColumns()
+  if (columns !== app.view.state.columns) rebuild({ columns })
+  announce('The edited copy is back.')
+}
+
+function runEdit(command, { done = true, focus = null, force = false } = {}) {
+  const before = app.copy
+  const { preview, problem } = applyEdit(before, command)
+  app.copy = done ? sealStep(preview) : preview
+  if (preview === before) {
+    if (problem === null) renderEdit(app.view, force)
+    else announce(`Not applied. ${problem.message}`)
+    return problem
+  }
+  if (problem === null && focus !== null) app.pendingFocus = focus
+  app.forceFields = force
+  showCopy(command.type === 'addNode' && problem === null ? { select: app.copy.present.nodeId, page: null, filter: null, query: '' } : {})
+  if (problem !== null) announce(`Not applied. ${problem.message} The result shows the last valid copy.`)
+  else announce(`Copy updated: ${preview.present.label}. ${reviewText()} ${preview.present.note}`)
+  return problem
+}
+
+const reviewText = () => `${number(app.view.counts.affected)} ${app.view.counts.affected === 1 ? 'node needs' : 'nodes need'} review.`
+
+/** Undo, redo and reset. Shows the node that the step was about. */
+function moveInEdits(move, words) {
+  const from = app.copy
+  app.copy = move(from)
+  if (app.copy === from) return
+  const step = move === undoEdit ? from.present : app.copy.present
+  const { nodeId } = step
+  const known = nodeId !== null && app.copy.present.snapshot.nodes.some((node) => node.id === nodeId)
+  app.forceFields = true
+  showCopy(known ? { select: nodeId, page: null } : {})
+  announce(`${words}${move === resetEdits ? '' : `: ${step.label}`}. ${reviewText()}`)
+}
+
+/** The only way out of the page. It runs when a person asks for the file. */
+function saveCopy() {
+  const { name, text, leftOut, loadable } = exportCopy(app.copy)
+  const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }))
+  const link = el('a', { href: url, download: name })
+  link.click()
+  window.setTimeout(() => URL.revokeObjectURL(url), 10_000)
+  announce(
+    `Exported ${name}. It is marked as an edited preview copy.${leftOut === 0 ? '' : ' Values with a problem are not in it.'}${loadable ? '' : ' It is too large to paste into this page again.'}`,
+  )
+}
+
+const editPanel = createEditPanel({
+  run: runEdit,
+  undo: () => moveInEdits(undoEdit, 'Undone'),
+  redo: () => moveInEdits(redoEdit, 'Done again'),
+  reset: () => moveInEdits(resetEdits, 'All edits reset. Undo brings them back'),
+  exportCopy: saveCopy,
+  discard: closeCopy,
+  selectNode: (id) => select(id, 'edit'),
+})
+
+function renderEdit(view, force = false) {
+  editPanel.render(editorView(app.copy, view.state.select), force)
+}
+
 // ── User actions ─────────────────────────────────────────────────────────────
 
 function select(id, origin) {
   if (app.phase !== 'ready') return
   const patch = { select: id }
   if (origin !== 'list') patch.page = null
-  app.origin = origin === 'list' ? `row:${id}` : origin === 'graph' ? `gnode:${id}` : app.origin
+  if (origin === 'list' || origin === 'graph') {
+    app.origin = `${origin === 'list' ? 'row' : 'gnode'}:${id}`
+    app.pendingFocus = app.origin
+  }
   if (origin === 'why') app.pendingFocus = 'why-title'
+  if (origin === 'edit') app.pendingFocus = 'edit-node-title'
   app.whatIfError = null
   rebuild(patch)
   const explanation = app.view?.explanation
   if (!explanation) return
   announce(`Selected ${explanation.id}: ${explanation.statusLabel}. ${explanation.headline}`)
   if (window.matchMedia(NARROW).matches && origin !== 'why') {
-    const title = $('why-title')
+    const title = $(app.copy === null ? 'why-title' : 'edit-node-title')
     title.focus({ preventScroll: true })
     title.scrollIntoView({ block: 'start' })
   }
@@ -230,7 +322,7 @@ function closeWhy() {
   app.pendingFocus = back
   app.whatIfError = null
   rebuild({ select: null, page: app.view.list.page })
-  if (back === null || !document.querySelector(`[data-fk="${CSS.escape(back)}"]`)) focusListCursor()
+  if (back === null || !findFocus(back)) focusListCursor()
   announce('Explanation closed.')
 }
 
@@ -243,7 +335,7 @@ function setRevision(revision) {
   rebuild({ revision: next, proposed: [], compareTo: next, compareFrom: Math.max(0, next - 1), compare: undefined, page: null })
   if (app.phase !== 'ready') return
   const row = app.view.history.revisions[next]
-  announce(`Revision ${next} of ${head}${row.label ? `: ${row.label}` : ''}. ${app.view.history.modeText} ${number(app.view.counts.affected)} nodes need review.`)
+  announce(`Revision ${next} of ${head}${row.label ? `: ${row.label}` : ''}. ${app.view.history.modeText} ${reviewText()}`)
 }
 
 function setLimit(key, value) {
@@ -263,7 +355,7 @@ function propose(change) {
   app.whatIfError = null
   app.pendingFocus = 'why-title'
   rebuild({ proposed: attempt.proposed })
-  announce(`What-if applied. ${number(app.view.counts.affected)} nodes need review.`)
+  announce(`What-if applied. ${reviewText()}`)
 }
 
 function focusListCursor() {
@@ -303,8 +395,20 @@ function renderChrome() {
   }
   $('stage').hidden = app.phase === 'ready'
   $('workspace').hidden = app.phase !== 'ready'
-  $('clear').disabled = app.phase === 'empty'
+  setAvailable($('clear'), app.phase !== 'empty')
+  const copying = app.phase === 'ready' && app.copy !== null
+  document.title = `${copying ? 'Edited copy · ' : ''}Evidence Graph Explorer · open-evidence-graph`
+  for (const tag of document.querySelectorAll('.copy-tag')) tag.hidden = !copying
+  for (const id of ['history', 'compare']) $(id).hidden = copying
+  $('edit').hidden = !copying
+  $('edit-open').hidden = copying
+  // The skip link has to lead to something that is on the page.
+  const skip = $('skip')
+  skip.setAttribute('href', app.phase === 'ready' ? '#node-list' : '#stage-title')
+  skip.textContent = app.phase === 'ready' ? 'Skip to the node list' : 'Skip to the message'
 }
+
+const parkedButton = () => app.parked !== null && el('button', { type: 'button', class: 'button', 'data-action': 'copy-back', text: 'Bring the edited copy back' })
 
 function renderStage() {
   const card = $('stage-card')
@@ -320,6 +424,7 @@ function renderStage() {
         { class: 'stage-actions' },
         el('button', { type: 'button', class: 'button button--primary', 'data-action': 'reset', text: 'Load the default scenario' }),
         el('button', { type: 'button', class: 'button', 'data-action': 'paste', text: 'Paste snapshot JSON' }),
+        parkedButton(),
       ),
     )
   } else if (app.phase === 'loading') {
@@ -354,6 +459,7 @@ function renderStage() {
           ? el('button', { type: 'button', class: 'button button--primary', 'data-action': 'paste' }, icon('refresh-cw'), el('span', { text: 'Edit and retry' }))
           : el('button', { type: 'button', class: 'button button--primary', 'data-action': 'retry' }, icon('refresh-cw'), el('span', { text: 'Retry' })),
         el('button', { type: 'button', class: 'button', 'data-action': 'reset' }, icon('rotate-ccw'), el('span', { text: 'Reset to the default scenario' })),
+        parkedButton(),
       ),
     )
   }
@@ -361,11 +467,11 @@ function renderStage() {
 
 // ── Rendering: overview, notices, legend, list ───────────────────────────────
 
-function raiseButton(key) {
+function raiseButton(key, place) {
   const spec = LIMITS[key]
   return el(
     'button',
-    { type: 'button', class: 'button button--small', 'data-raise': key, 'data-fk': `raise:${key}` },
+    { type: 'button', class: 'button button--small', 'data-raise': key, 'data-fk': `raise:${place}:${key}` },
     icon('plus'),
     el('span', { text: `Raise ${key} to ${number(spec.hard)}` }),
   )
@@ -379,7 +485,7 @@ function renderOverview(view) {
     items.push(
       el(
         'div',
-        { class: 'notice', 'data-tone': 'recovered', role: 'status' },
+        { class: 'notice', 'data-tone': 'recovered' },
         icon('refresh-cw'),
         el(
           'div',
@@ -387,13 +493,49 @@ function renderOverview(view) {
           el('p', { class: 'notice__title', text: 'Recovered' }),
           el('p', { class: 'notice__text', text: `The earlier input failed with “${app.recovered.failure}”. “${app.recovered.title}” is now loaded.` }),
         ),
-        el('div', { class: 'notice__actions' }, el('button', { type: 'button', class: 'button button--small', 'data-dismiss': 'recovered', text: 'Dismiss' })),
+        el('div', { class: 'notice__actions' }, el('button', { type: 'button', class: 'button button--small', 'data-dismiss': 'recovered', 'data-fk': 'recovered-dismiss', text: 'Dismiss' })),
       ),
     )
   }
+  if (app.copy !== null) {
+    items.push(
+      el(
+        'div',
+        { class: 'notice', 'data-tone': 'copy' },
+        icon('flag'),
+        el('div', {}, el('p', { class: 'notice__title', text: 'Preview of an edited copy' }), el('p', { class: 'notice__text', text: 'Every result on this page is about the copy. Nothing here is recorded, and it is not evidence about the real files.' })),
+      ),
+    )
+  } else if (app.parked !== null) {
+    items.push(
+      el(
+        'div',
+        { class: 'notice', 'data-tone': 'whatif' },
+        icon('rotate-ccw'),
+        el(
+          'div',
+          {},
+          el('p', { class: 'notice__title', text: 'Edited copy discarded' }),
+          el('p', { class: 'notice__text', text: `${app.parked.copy.title}. It stays in this page until you reload or discard another copy.` }),
+        ),
+        el(
+          'div',
+          { class: 'notice__actions' },
+          el('button', { type: 'button', class: 'button button--small', 'data-copy-back': 'true', 'data-fk': 'copy-back', text: 'Bring it back' }),
+          el('button', { type: 'button', class: 'button button--small button--quiet', 'data-dismiss': 'copy', 'data-fk': 'copy-dismiss' }, 'Dismiss', el('span', { class: 'visually-hidden', text: ' the discarded copy' })),
+        ),
+      ),
+    )
+  }
+  if (app.copyError !== null) {
+    items.push(el('div', { class: 'notice', 'data-tone': 'error' }, icon('circle-x'), el('div', {}, el('p', { class: 'notice__title', text: 'The copy could not be made' }), el('p', { class: 'notice__text mono', text: app.copyError }))))
+  }
   for (const notice of view.notices) {
     const actions = []
-    if (notice.raise) actions.push(raiseButton(notice.raise))
+    if (notice.raise) actions.push(raiseButton(notice.raise, 'notice'))
+    if (notice.select && view.state.select !== notice.select) {
+      actions.push(el('button', { type: 'button', class: 'button button--small', 'data-show': notice.select, 'data-fk': `show:${notice.id}` }, 'Show ', el('span', { class: 'mono', text: notice.select })))
+    }
     if (notice.id === 'what-if') {
       actions.push(el('button', { type: 'button', class: 'button button--small', 'data-clear-whatif': 'true', 'data-fk': 'clear-whatif', text: 'Clear what-if' }))
     }
@@ -435,7 +577,7 @@ function renderLegend(view) {
 
 function renderList(view) {
   const list = view.list
-  $('list-count').textContent = `${number(list.total)} in this revision`
+  $('list-count').textContent = `${number(list.total)} in this ${app.copy === null ? 'revision' : 'copy'}`
   const cursor = list.rows.find((row) => row.selected)?.id ?? list.rows[0]?.id ?? null
   const rows = list.rows.map((row) =>
     el(
@@ -459,15 +601,23 @@ function renderList(view) {
         row.note && el('span', { text: ` · ${row.note}` }),
         row.selected && el('span', { class: 'node-row__selected', text: ' · selected' }),
       ),
+      row.evidence && el('span', { class: 'node-row__evidence' }, row.evidence.icon && icon(row.evidence.icon), el('span', { text: row.evidence.label })),
     ),
   )
   const box = $('node-list')
+  const shown = box.querySelector('[aria-selected=true]')?.dataset.id ?? null
   if (rows.length === 0) replace(box, el('li', { class: 'node-list__empty', role: 'presentation', text: list.rangeText }))
   else replace(box, ...rows)
+  // A new selection has to be on screen inside the scrolling list.
+  const chosen = box.querySelector('[aria-selected=true]')
+  if (chosen && chosen.dataset.id !== shown) {
+    const top = chosen.offsetTop - box.offsetTop
+    if (top < box.scrollTop || top + chosen.offsetHeight > box.scrollTop + box.clientHeight) box.scrollTop = top - box.clientHeight / 2
+  }
   $('list-range').textContent = list.rangeText
   $('page-label').textContent = `Page ${number(list.page + 1)} of ${number(list.pages)}`
-  $('page-prev').disabled = list.page === 0
-  $('page-next').disabled = list.page + 1 >= list.pages
+  setAvailable($('page-prev'), list.page > 0)
+  setAvailable($('page-next'), list.page + 1 < list.pages)
   const search = $('list-search')
   if (document.activeElement !== search) search.value = view.state.query
 }
@@ -518,8 +668,8 @@ function renderHistory(view) {
   range.value = String(history.revision)
   range.disabled = history.head === 0
   range.setAttribute('aria-valuetext', `Revision ${history.revision} of ${history.head}${current.label ? `: ${current.label}` : ''}`)
-  $('rev-prev').disabled = history.revision === 0
-  $('rev-next').disabled = history.revision === history.head
+  setAvailable($('rev-prev'), history.revision > 0)
+  setAvailable($('rev-next'), history.revision < history.head)
   replace(
     $('rev-current'),
     el('span', { class: 'mono', text: `r${current.revision} ` }),
@@ -621,15 +771,28 @@ const EDGE_TEXT = {
   restoredInput: 'input came back; approval invalidated',
 }
 
+/** Explain the small marks on nodes, but only those that are drawn. */
+function renderMarks(graph) {
+  const marks = new Map()
+  for (const node of graph.nodes) {
+    if (node.evidence?.icon) marks.set(node.evidence.label, icon(node.evidence.icon))
+    if (node.unresolvedLineage) marks.set('Dependencies not known', el('span', { class: 'mono', 'aria-hidden': 'true', text: '?' }))
+  }
+  const list = $('graph-marks')
+  list.hidden = marks.size === 0
+  replace(list, ...[...marks].map(([label, mark]) => el('li', {}, mark, el('span', { text: label.toLowerCase() }))))
+}
+
 function renderGraph(view) {
   const graph = view.graph
   $('graph-count').textContent = graph.empty ? '' : `${number(graph.drawn)} of ${number(graph.total)} nodes drawn`
   const note = $('graph-truncation')
   note.hidden = !graph.truncated
-  if (graph.truncated) replace(note, el('span', { text: `${graph.truncationText} ` }), graph.canRaise && raiseButton('drawNodes'))
+  if (graph.truncated) replace(note, el('span', { text: `${graph.truncationText} ` }), graph.canRaise && raiseButton('drawNodes', 'graph'))
 
   const scroll = $('graph-scroll')
   if (graph.empty) {
+    renderMarks(graph)
     replace(scroll, el('p', { class: 'node-list__empty', text: graph.summary }))
     return
   }
@@ -647,6 +810,11 @@ function renderGraph(view) {
   const nodes = svg('g', {})
   for (const node of graph.nodes) {
     const hidden = node.hiddenInputs + node.hiddenConsumers
+    const facts = [
+      node.statusLabel,
+      node.unresolvedLineage && 'dependencies not known',
+      node.evidence && `evidence: ${node.evidence.label.toLowerCase()}`,
+    ].filter(Boolean).join(', ')
     const hiddenText = hidden === 0 ? '' : `, ${number(node.hiddenInputs)} inputs and ${number(node.hiddenConsumers)} consumers not drawn`
     nodes.append(
       svg(
@@ -656,15 +824,19 @@ function renderGraph(view) {
           role: 'button',
           tabindex: node.id === tabStop ? '0' : '-1',
           'aria-pressed': node.selected ? 'true' : 'false',
-          'aria-label': `${node.id}: ${node.statusLabel}${hiddenText}`,
+          'aria-label': `${node.id}: ${facts}${hiddenText}`,
           'data-id': node.id,
           'data-fk': `gnode:${node.id}`,
           transform: `translate(${node.x} ${node.y})`,
         },
-        svg('title', { text: `${node.id}: ${node.statusLabel}${hiddenText}` }),
+        svg('title', { text: `${node.id}: ${facts}${hiddenText}` }),
         svg('rect', { class: 'gnode__ring', x: -5, y: -5, width: node.width + 10, height: node.height + 10, rx: 13 }),
         svg('rect', { class: 'gnode__box', width: node.width, height: node.height, rx: 9 }),
         svg('use', { class: 'gnode__icon', href: `${ICON}${node.icon}`, x: 8, y: 6, width: 16, height: 16 }),
+        node.evidence?.icon && svg('use', { class: 'gnode__evidence', href: `${ICON}${node.evidence.icon}`, x: 10, y: 27, width: 12, height: 12 }),
+        // Unknown dependencies are drawn as an open end, not as a node without inputs.
+        node.unresolvedLineage && svg('path', { class: 'edge edge--unknownVersion', d: 'M-7 22H-1' }),
+        node.unresolvedLineage && svg('text', { class: 'gnode__open', x: -13, y: 26, text: '?' }),
         svg('text', { class: 'gnode__label', x: 30, y: 18, text: node.label }),
         svg('text', { class: 'gnode__status', x: 30, y: 34, text: node.statusShort }),
         // Selection is a shape, not a colour: an outer ring plus a check badge on the corner.
@@ -693,6 +865,7 @@ function renderGraph(view) {
       nodes,
     ),
   )
+  renderMarks(graph)
   // Bring the centred node into view when the centre moves.
   if (app.lastGraphFocus !== `${graph.focus}|${graph.width}|${graph.height}`) {
     app.lastGraphFocus = `${graph.focus}|${graph.width}|${graph.height}`
@@ -732,6 +905,36 @@ function section(title, ...children) {
   return el('section', { class: 'why-section' }, el('h3', { text: title }), ...children)
 }
 
+/** What is known about the node, and what a person can do next. */
+function nextStep(explanation) {
+  const { evidence, next, unresolvedLineage } = explanation
+  const stated = evidence && el('p', { class: 'evidence-line' }, evidence.icon && icon(evidence.icon), el('span', {}, el('strong', { text: `${evidence.label}. ` }), evidence.text))
+  const lineage =
+    unresolvedLineage &&
+    el('p', { class: 'evidence-line' }, icon('status-unknown'), el('span', {}, el('strong', { text: 'Dependencies not known. ' }), 'The node came back without a usable record, so nothing says what it was built from.'))
+  return section(
+    stated || lineage ? 'Evidence and next step' : 'Next step',
+    stated,
+    lineage,
+    next.steps.length === 0
+      ? el('p', { text: 'No review step is open for this node.' })
+      : el(
+          'ol',
+          { class: 'next-steps' },
+          ...next.steps.map((step, at) =>
+            el(
+              'li',
+              {},
+              el('span', { text: step.text }),
+              step.target !== null && el('button', { type: 'button', class: 'path__node', 'data-select': step.target, 'data-fk': `step:${at}` }, 'Show', el('span', { class: 'visually-hidden', text: ` ${step.target}` })),
+            ),
+          ),
+        ),
+    next.more > 0 && el('p', { class: 'muted', text: `and ${next.more} more like these. The dependency groups below list every input.` }),
+    next.steps.length > 0 && app.copy === null && el('div', { class: 'actions' }, el('button', { type: 'button', class: 'button button--small', 'data-edit-node': 'true', 'data-fk': 'edit-node', text: 'Try it in an edited copy' })),
+  )
+}
+
 function renderWhy(view) {
   const body = $('why-body')
   const explanation = view.explanation
@@ -745,7 +948,7 @@ function renderWhy(view) {
         { class: 'why-empty' },
         icon('search', 'icon icon--feature'),
         el('p', { text: 'Select a node in the list or the graph to see why it does or does not need review.' }),
-        el('p', { text: `${number(view.counts.affected)} of ${number(view.counts.total)} nodes need review at revision ${view.state.revision}.` }),
+        el('p', { text: `${number(view.counts.affected)} of ${number(view.counts.total)} nodes need review ${app.copy === null ? `at revision ${view.state.revision}` : 'in the edited copy'}.` }),
       ),
     )
     return
@@ -776,11 +979,13 @@ function renderWhy(view) {
   )
   parts.push(el('dl', { class: 'facts' }, ...explanation.facts.flatMap((fact) => [el('dt', { text: fact.label }), el('dd', { text: fact.value })])))
 
+  parts.push(nextStep(explanation))
+
   if (app.whatIfError) {
     parts.push(
       el(
         'div',
-        { class: 'notice', 'data-tone': 'error', role: 'alert' },
+        { class: 'notice', 'data-tone': 'error' },
         icon('circle-x'),
         el('div', {}, el('p', { class: 'notice__title', text: 'The library rejected this what-if change' }), el('p', { class: 'notice__text mono', text: app.whatIfError })),
       ),
@@ -805,7 +1010,7 @@ function renderWhy(view) {
         el('p', { class: 'muted', text: `How the review requirement reaches this node: ${number(chain.length)} ${chain.length === 1 ? 'node' : 'nodes'}, following the library's via links.` }),
         pathView(chain.steps, explanation.id, 'Review chain'),
         chain.originText && el('p', { text: chain.originText }),
-        chain.truncationText && el('p', { class: 'inline-notice' }, el('span', { text: `${chain.truncationText} ` }), chain.raise && raiseButton(chain.raise)),
+        chain.truncationText && el('p', { class: 'inline-notice' }, el('span', { text: `${chain.truncationText} ` }), chain.raise && raiseButton(chain.raise, 'chain')),
       ),
     )
   }
@@ -891,7 +1096,7 @@ function renderWhy(view) {
             ),
           ),
         ),
-      witnesses.truncated && el('p', { class: 'inline-notice' }, el('span', { text: `${witnesses.truncationText} ` }), witnesses.raise && raiseButton(witnesses.raise)),
+      witnesses.truncated && el('p', { class: 'inline-notice' }, el('span', { text: `${witnesses.truncationText} ` }), witnesses.raise && raiseButton(witnesses.raise, 'paths')),
       witnesses.available &&
         el('p', {
           class: 'library-fields mono',
@@ -959,10 +1164,17 @@ function renderWhy(view) {
 
 // ── Render ───────────────────────────────────────────────────────────────────
 
+const findFocus = (key) => document.querySelector(`[data-fk="${CSS.escape(key)}"]`)
+
 function render() {
   const active = document.activeElement
-  const focusKey = app.pendingFocus ?? active?.getAttribute?.('data-fk') ?? null
+  const wanted = app.pendingFocus ?? active?.getAttribute?.('data-fk') ?? null
+  const focusKeys = wanted === null || Array.isArray(wanted) ? wanted : [wanted]
+  // The heading of the part that holds the focus now, in case the control goes away.
+  const heading = active?.closest?.('section, aside')?.querySelector('h2[tabindex]') ?? null
+  const forceFields = app.forceFields === true
   app.pendingFocus = null
+  app.forceFields = false
 
   renderChrome()
   if (app.phase !== 'ready') {
@@ -977,15 +1189,14 @@ function render() {
   renderHistory(view)
   renderGraph(view)
   renderWhy(view)
+  if (app.copy !== null) renderEdit(view, forceFields)
 
-  if (focusKey === 'why-title') {
-    $('why-title').focus({ preventScroll: true })
-  } else if (focusKey !== null) {
-    const target = document.querySelector(`[data-fk="${CSS.escape(focusKey)}"]`)
-    if (target) target.focus({ preventScroll: focusKey.startsWith('gnode:') })
-    else if (focusKey.startsWith('row:')) focusListCursor()
-    else if (focusKey.startsWith('raise:') || focusKey === 'clear-whatif' || focusKey.startsWith('proposal:')) $('why-title').focus({ preventScroll: true })
-  }
+  if (focusKeys === null) return
+  const target = focusKeys.map(findFocus).find(Boolean)
+  if (target) {
+    if (target !== document.activeElement) target.focus({ preventScroll: !focusKeys[0].startsWith('edit') })
+  } else if (focusKeys[0].startsWith('row:')) focusListCursor()
+  else (heading ?? $('overview-title')).focus({ preventScroll: true })
 }
 
 // ── Events ───────────────────────────────────────────────────────────────────
@@ -993,7 +1204,7 @@ function render() {
 function setupStaticControls() {
   const picker = $('scenario')
   const groups = new Map()
-  for (const scenario of SCENARIOS) {
+  for (const scenario of ALL_SCENARIOS) {
     if (!groups.has(scenario.group)) groups.set(scenario.group, el('optgroup', { label: scenario.group }))
     groups.get(scenario.group).append(el('option', { value: scenario.id, text: scenario.title }))
   }
@@ -1002,7 +1213,9 @@ function setupStaticControls() {
     if (picker.value !== '__custom') load({ kind: 'scenario', id: picker.value })
   })
 
-  $('clear').addEventListener('click', () => load({ kind: 'none' }))
+  $('clear').addEventListener('click', () => {
+    if (isAvailable($('clear'))) load({ kind: 'none' })
+  })
 
   const theme = $('theme-toggle')
   const setTheme = (dark) => {
@@ -1053,6 +1266,7 @@ function setupStaticControls() {
     else if (action === 'paste') openPaste()
     else if (action === 'retry') load(app.source)
     else if (action === 'continue') load(app.source, app.initialState)
+    else if (action === 'copy-back') bringCopyBack()
   })
 }
 
@@ -1067,10 +1281,17 @@ function setupWorkspaceControls() {
       rebuild({ proposed: [] })
       return announce('What-if cleared.')
     }
-    if (event.target.closest('[data-dismiss]')) {
-      app.recovered = null
+    const show = event.target.closest('[data-show]')
+    if (show) return select(show.dataset.show, 'why')
+    if (event.target.closest('[data-copy-back]')) return bringCopyBack()
+    if (event.target.closest('#edit-open')) return startCopy()
+    if (event.target.closest('[data-edit-node]')) return startCopy('edit-node-title')
+    const dismiss = event.target.closest('[data-dismiss]')
+    if (dismiss) {
+      if (dismiss.dataset.dismiss === 'copy') app.parked = null
+      else app.recovered = null
+      app.pendingFocus = 'overview-title'
       render()
-      $('overview-title').focus?.()
     }
   })
 
@@ -1179,15 +1400,20 @@ function setupWorkspaceControls() {
     if (event.target.name !== 'mode') return
     app.whatIfError = null
     rebuild({ mode: event.target.value, proposed: [], compare: undefined })
-    announce(`${app.view.history.modeText} ${number(app.view.counts.affected)} nodes need review.`)
+    announce(`${app.view.history.modeText} ${reviewText()}`)
   })
   const compare = () => {
     rebuild({ compareFrom: Number($('compare-from').value), compareTo: Number($('compare-to').value), compare: true })
-    announce(app.view.history.compare.text)
+    const { text, sections } = app.view.history.compare
+    announce(`${text} ${sections.map((part) => `${part.label}: ${number(part.count)}`).join(', ')}`)
   }
   $('compare-from').addEventListener('change', compare)
   $('compare-to').addEventListener('change', compare)
-  $('compare-run').addEventListener('click', compare)
+  $('compare-run').addEventListener('click', () => {
+    compare()
+    // The button is gone once there is a result.
+    $('compare-result').focus({ preventScroll: true })
+  })
   $('verify-run').addEventListener('click', () => {
     const result = $('verify-result')
     result.textContent = 'Replaying every revision from the baseline…'
@@ -1244,9 +1470,26 @@ function setupWorkspaceControls() {
   // Escape closes the explanation (a modal dialog handles its own Escape).
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape' || event.defaultPrevented) return
+    // Closing the explanation would also close the form that the person is in.
+    if (editPanel.contains(event.target)) return
     if ($('paste-dialog').open || app.phase !== 'ready' || app.view.state.select === null) return
     event.preventDefault()
     closeWhy()
+  })
+
+  // Undo and redo by keyboard. Inside a text field the browser's own undo stays.
+  document.addEventListener('keydown', (event) => {
+    if (app.copy === null || app.phase !== 'ready' || !(event.metaKey || event.ctrlKey) || event.altKey) return
+    if ($('paste-dialog').open || event.target.matches('textarea, input:not([type=checkbox], [type=radio], [type=range])')) return
+    const key = event.key.toLowerCase()
+    if (key === 'z') moveInEdits(event.shiftKey ? redoEdit : undoEdit, event.shiftKey ? 'Done again' : 'Undone')
+    else if (key === 'y' && !event.shiftKey) moveInEdits(redoEdit, 'Done again')
+    else return
+    event.preventDefault()
+  })
+  // Edits live in this page only, so ask before the page goes away with them.
+  window.addEventListener('beforeunload', (event) => {
+    if (app.copy !== null && hasEdits(app.copy)) event.preventDefault()
   })
 
   // Re-flow the graph when its container changes width.

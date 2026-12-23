@@ -140,6 +140,47 @@ const EVIDENCE_TEXT = Object.freeze({
   confirmedAbsent: 'removal confirmed independently',
 })
 
+// What a node states about itself (EG-14), in words and with its own icon.
+export const EVIDENCE = Object.freeze({
+  observed: Object.freeze({
+    key: 'observed',
+    label: 'Observed',
+    icon: 'eye',
+    text: 'The version and the full dependency list of this node were seen.',
+  }),
+  unobserved: Object.freeze({
+    key: 'unobserved',
+    label: 'Not observed',
+    icon: 'eye-off',
+    text: 'Nothing about this node was seen, not even whether it still exists. That is not a deletion.',
+  }),
+  confirmedAbsent: Object.freeze({
+    key: 'confirmedAbsent',
+    label: 'Removal confirmed',
+    icon: 'check',
+    text: 'The removal was confirmed by a source other than this manifest.',
+  }),
+  unstated: Object.freeze({
+    key: 'unstated',
+    label: 'No evidence stated',
+    icon: null,
+    text: 'The manifest is incomplete and says nothing about how this node is known.',
+  }),
+  unconfirmed: Object.freeze({
+    key: 'unconfirmed',
+    label: 'Removal not confirmed',
+    icon: null,
+    text: 'The manifest is incomplete, and nothing else confirms this removal.',
+  }),
+})
+
+/** The evidence record of a node, or `null` when a complete manifest speaks for it. */
+function evidenceOf(node, complete) {
+  if (node.evidence !== undefined && node.evidence !== null) return EVIDENCE[node.evidence] ?? null
+  if (complete) return null
+  return node.state === 'deleted' ? EVIDENCE.unconfirmed : EVIDENCE.unstated
+}
+
 const TRUNCATION_TEXT = Object.freeze({
   maxRoots: 'more roots than maxRoots',
   maxDepth: 'a path is longer than maxDepth',
@@ -375,6 +416,48 @@ function correctionScenario() {
   }
 }
 
+function evidenceScenario() {
+  const seen = (node) => ({ ...node, evidence: 'observed' })
+  return {
+    baseline: snapshot(
+      [
+        live('old-ledger', '4'),
+        { ...live('partner-feed', null), evidence: 'unobserved' },
+        seen(live('mirror-feed', '1')),
+        seen(live('tax-report', '1', [allOf(['old-ledger', '4'])])),
+        seen(live('daily-dash', '1', [anyOf(['old-ledger', '4'], ['mirror-feed', '1'])])),
+        seen(live('partner-view', '1', [allOf(['partner-feed', '1'])])),
+        live('draft-note', '1', [allOf(['mirror-feed', '1'])]),
+      ],
+      { complete: false },
+    ),
+    events: [
+      {
+        type: 'change',
+        label: 'The owner confirms that the old ledger was removed',
+        changes: [{ ...remove('old-ledger', '4', '2026-05-04'), evidence: 'confirmedAbsent' }],
+      },
+      { type: 'coverage', label: 'The draft note was read in full', complete: false, evidence: [{ id: 'draft-note', evidence: 'observed' }] },
+    ],
+    defaults: { revision: 1, select: 'partner-view' },
+  }
+}
+
+function lineageScenario() {
+  const change = (label, ...changes) => ({ type: 'change', label, changes })
+  return {
+    baseline: snapshot([live('data', '1'), live('plot', '1', [allOf(['data', '1'])]), live('report', '1', [allOf(['plot', '1'])])]),
+    events: [
+      change('Plot deleted', remove('plot', '1')),
+      change('Plot restored at the deleted version', { scope: SCOPE, id: 'plot', kind: 'restore', to: '1' }),
+      change('Plot deleted again', remove('plot', '1')),
+      change('Something appears again under the id of the plot', { scope: SCOPE, id: 'plot', kind: 'reappear', to: '1' }),
+      { type: 'rewire', label: 'The dependencies of the plot declared', id: 'plot', groups: [allOf(['data', '1'])] },
+    ],
+    defaults: { revision: 4, select: 'plot' },
+  }
+}
+
 const CHAIN_LENGTH = 20_000
 
 function stressChainScenario() {
@@ -473,6 +556,29 @@ export const SCENARIOS = Object.freeze([
   }),
 ])
 
+/** Scenarios for evidence about single nodes (EG-14) and unresolved lineage (EG-14b). */
+export const EVIDENCE_SCENARIOS = Object.freeze([
+  Object.freeze({
+    id: 'evidence',
+    group: 'Evidence and lineage',
+    title: 'Partial manifest with evidence per node',
+    summary:
+      'One part could not be read. A confirmed removal still proves one report invalid, and an observed alternative still certifies another.',
+    build: evidenceScenario,
+  }),
+  Object.freeze({
+    id: 'lineage',
+    group: 'Evidence and lineage',
+    title: 'A derived node that comes back',
+    summary:
+      'A plot is deleted and restored with its dependencies. When it reappears instead, its dependencies are not known until somebody declares them.',
+    build: lineageScenario,
+  }),
+])
+
+/** Everything the scenario picker and the `scenario` URL parameter accept. */
+export const ALL_SCENARIOS = Object.freeze([...SCENARIOS, ...EVIDENCE_SCENARIOS])
+
 export const DEFAULT_SCENARIO = 'pipeline'
 
 export const PASTE_EXAMPLES = Object.freeze({
@@ -508,6 +614,9 @@ export const PASTE_EXAMPLES = Object.freeze({
 // ── Sessions ─────────────────────────────────────────────────────────────────
 
 const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
+const PREVIEW_SUMMARY = 'An edited copy. The recorded history, the ledger and your files are not changed.'
+/** Marks an exported copy, so that it never passes for recorded evidence when it is loaded again. */
+export const PREVIEW_EXPORT_NOTE = 'Edited preview copy. Not a recorded snapshot.'
 const HISTORY_FORMAT = 'open-evidence-graph/history@2'
 const HISTORY_FORMAT_V1 = 'open-evidence-graph/history@1'
 
@@ -553,11 +662,33 @@ function buildLedger(baseline, events, corrections) {
 
 /** Build a session for a built-in scenario. Throws `DemoFailure` for an unknown id. */
 export function createSession(scenarioId) {
-  const scenario = SCENARIOS.find((entry) => entry.id === scenarioId)
+  const scenario = ALL_SCENARIOS.find((entry) => entry.id === scenarioId)
   if (scenario === undefined) throw new DemoFailure('demo', 'unknown scenario')
   const built = scenario.build()
   const { ledger, replay } = buildLedger(built.baseline, built.events, built.corrections)
   return sessionFrom({ id: scenario.id, kind: 'scenario', title: scenario.title, summary: scenario.summary }, ledger, replay, built.defaults)
+}
+
+/**
+ * Build a session for one snapshot that is not in any history: the edited copy
+ * of the preview. Throws `DemoFailure` when the library refuses the snapshot.
+ */
+export function createPreviewSession(copy, title) {
+  const { ledger } = buildLedger(copy, [], undefined)
+  return sessionFrom({ id: 'preview', kind: 'preview', title, summary: PREVIEW_SUMMARY }, ledger, null, {})
+}
+
+/** The snapshot a view shows, in the alternatives shape, with its what-if changes applied. */
+export function shownSnapshot(session, rawState) {
+  const state = normalizeState(session, rawState)
+  const { alt } = analyze(session, state.revision, state.mode, [])
+  return state.proposed.length === 0 ? alt : callLibrary(() => lib.applyChanges(alt, state.proposed))
+}
+
+/** `[id, status key]` for every node of the first (only) revision of a preview session. */
+export function previewStatuses(session) {
+  const an = analyze(session, 0, 'recorded', [])
+  return an.nodes.map((node, i) => [node.id, an.status[i]])
 }
 
 /**
@@ -600,6 +731,10 @@ export function createSessionFromText(text) {
   }
 
   const wrapped = isRecord(value) && Object.hasOwn(value, 'snapshot')
+  if (wrapped && value.note === PREVIEW_EXPORT_NOTE) {
+    meta.title = 'Pasted copy from an edited preview'
+    meta.summary = 'Somebody edited this copy by hand in the preview. It was never recorded as evidence.'
+  }
   const baseline = wrapped ? value.snapshot : value
   const events = wrapped && value.events !== undefined ? value.events : []
   const proposed = wrapped && value.changes !== undefined ? value.changes : []
@@ -774,6 +909,7 @@ function analyze(session, revision, mode, proposed) {
       revision,
       knownAt,
       mode,
+      preview: session.kind === 'preview',
       proposed,
       point,
       alt,
@@ -853,6 +989,7 @@ export function normalizeState(session, raw = {}) {
 const clip = (text, max) => (text.length <= max ? text : `${text.slice(0, max - 1)}…`)
 const count = (number, singular, plural = `${singular}s`) =>
   `${number.toLocaleString('en-US')} ${number === 1 ? singular : plural}`
+const whereText = (an) => (an.preview ? 'in the edited copy' : `at revision ${an.revision}`)
 const versionText = (version) => (typeof version === 'string' ? `v${version}` : 'unknown version')
 
 export function describeChange(change) {
@@ -946,6 +1083,7 @@ function rowOf(an, index, selectedIndex) {
     icon: status.icon,
     version: node.state === 'deleted' ? 'deleted' : versionText(node.version),
     note: rowNote(an, index),
+    evidence: evidenceOf(node, an.evaluation.complete),
     selected: index === selectedIndex,
   }
 }
@@ -1230,6 +1368,8 @@ function buildGraph(an, state, selectedIndex, chainIds) {
       focus: index === focus,
       hiddenInputs,
       hiddenConsumers,
+      evidence: evidenceOf(node, an.evaluation.complete),
+      unresolvedLineage: node.lineage === 'unresolved',
       nav: {
         up: at > 0 ? an.nodes[drawn[list[at - 1]]].id : null,
         down: at + 1 < list.length ? an.nodes[drawn[list[at + 1]]].id : null,
@@ -1337,7 +1477,7 @@ function witnessBasis(session, an) {
     key: `at|${an.revision}|${an.knownAt}`,
     alt: an.alt,
     changes: [],
-    text: `the tombstones present at revision ${an.revision}`,
+    text: an.preview ? 'the tombstones present in the edited copy' : `the tombstones present at revision ${an.revision}`,
   }
 }
 
@@ -1765,7 +1905,8 @@ function buildRestoration(session, an, node, entry) {
 }
 
 function buildActions(an, node) {
-  if (an.proposed.length >= HARD_CAPS.proposedChanges) return []
+  // The preview edits its copy directly, so it offers no second way to change it.
+  if (an.preview || an.proposed.length >= HARD_CAPS.proposedChanges) return []
   if (an.proposed.some((change) => change.id === node.id)) return []
   const scope = an.alt.scope
   if (node.state === 'deleted') {
@@ -1781,6 +1922,80 @@ function buildActions(an, node) {
     { key: 'delete', label: 'What if it is deleted?', change: { scope, id: node.id, kind: 'delete', from: node.version } },
   ]
 }
+
+/**
+ * What a person can do about this node, most useful first. Every step names a
+ * finding of the library and never claims that the finding is resolved.
+ */
+function buildNextSteps(an, node, entry, chain) {
+  const steps = []
+  const add = (code, text, target = null) => {
+    if (steps.every((step) => step.code !== code || step.target !== target)) steps.push({ code, text, target })
+  }
+  const index = an.indexOf.get(node.id)
+  const complete = an.evaluation.complete
+  if (node.state === 'deleted') {
+    if (!complete && node.evidence !== 'confirmedAbsent') {
+      add('confirmRemoval', 'Ask the owner to confirm this removal. Until then it proves nothing about the nodes that depend on it.')
+    } else if (an.consumers[index].length > 0) {
+      add('replaceInput', 'The removal is confirmed. Give each node that depends on this one another input, or retire that node.')
+    }
+    return steps
+  }
+  if (node.lineage === 'unresolved') {
+    add('declareDependencies', 'Find out what this node was built from and declare those dependencies. If it was built from nothing, declare that it has none.')
+  }
+  if (node.evidence === 'unobserved') {
+    add('observe', 'Read this node again, then record its version and its full dependency list. Record a removal only if the owner confirms it.')
+  }
+  for (const edge of an.edgeNotes.get(node.id)?.values() ?? []) {
+    const from = clip(edge.from, 48)
+    const target = an.indexOf.has(edge.from) ? edge.from : null
+    if (edge.status === 'stale') {
+      add('reverify', `Check this node against ${from} at ${versionText(edge.currentVersion)}, then record the re-verification.`, target)
+    } else if (edge.status === 'restoredInput') {
+      add('reverify', `${from} came back as a new incarnation. Check this node against it, then record the re-verification.`, target)
+    } else if (edge.status === 'unknownVersion') {
+      add(
+        'findVersion',
+        edge.reason === 'missingConsumedVersion'
+          ? `Find out which version of ${from} this node was approved with.`
+          : `Find out the current version of ${from}.`,
+        target,
+      )
+    } else if (edge.status === 'deletedInput') {
+      add(
+        'replaceInput',
+        edge.confirmed || edge.proposed
+          ? `Replace ${from} with another input, or retire this node.`
+          : `Ask the owner whether ${from} was really removed.`,
+        target,
+      )
+    } else if (edge.status === 'dangling') {
+      add('declareInput', edge.resolution === 'missingNode' ? `Declare ${from}, or replace it with another input.` : `Read ${from}, which this node names and the manifest does not declare.`)
+    }
+  }
+  // An alternative already carries a preserved node; its lost input can wait.
+  if (entry === undefined && an.preserved.has(node.id)) return []
+  if (an.evaluation.unresolvedCycleNodes.includes(node.id)) {
+    add('groundCycle', 'Give one node of the cycle an input from outside the cycle.')
+  }
+  if (entry !== undefined && steps.length === 0 && chain !== null && chain.ids.length > 1 && chain.reachedRoot) {
+    add('startUpstream', `Start with ${clip(chain.root, 48)}. This node needs review because of it.`, chain.root)
+  }
+  if (!complete && !an.fresh.has(node.id) && node.evidence !== 'unobserved' && node.lineage !== 'unresolved' && !an.proven.has(node.id)) {
+    if (node.evidence !== 'observed') {
+      add('stateEvidence', 'Check the version and the full dependency list of this node. If you saw both, state that it was observed.')
+    } else if (steps.length === 0) {
+      const open = an.inputs[index].find((input) => !an.fresh.has(an.nodes[input].id))
+      if (open !== undefined) add('observeInput', `This node was observed. Its input ${clip(an.nodes[open].id, 48)} is not certified, so start there.`, an.nodes[open].id)
+    }
+  }
+  if (entry !== undefined && steps.length === 0) add('review', 'Check this node against its current inputs, then record the result.')
+  return steps
+}
+
+const SHOWN_STEPS = 3
 
 function buildExplanation(session, an, state, index) {
   const node = an.nodes[index]
@@ -1801,6 +2016,7 @@ function buildExplanation(session, an, state, index) {
       value: node.lineage === 'unresolved' ? 'not known' : count(an.inputs[index].length, 'node'),
     })
   }
+  const steps = buildNextSteps(an, node, entry, chain)
   const evidence = EVIDENCE_TEXT[node.evidence]
   if (evidence !== undefined) facts.push({ label: 'Evidence', value: evidence })
   facts.push({ label: 'Consumed by', value: count(an.consumers[index].length, 'node') })
@@ -1817,14 +2033,17 @@ function buildExplanation(session, an, state, index) {
     icon: status.icon,
     headline:
       entry === undefined
-        ? `${clip(id, 48)} is not in the review set at revision ${an.revision}.`
-        : `${clip(id, 48)} needs review at revision ${an.revision}.`,
+        ? `${clip(id, 48)} is not in the review set ${whereText(an)}.`
+        : `${clip(id, 48)} needs review ${whereText(an)}.`,
     assessment: {
       /** The library's own field, or `null` when the node is not affected. */
       library: assessment,
       provenInvalid: entry?.provenInvalid === true || an.proven.has(id),
       text: ASSESSMENT_TEXT[status.key],
     },
+    evidence: evidenceOf(node, an.evaluation.complete),
+    unresolvedLineage: node.lineage === 'unresolved',
+    next: { steps: steps.slice(0, SHOWN_STEPS), more: Math.max(0, steps.length - SHOWN_STEPS) },
     reasons: (entry?.reasons ?? []).map((code) => ({ code, text: REASON_TEXT[code] ?? `Reported by the library as “${code}”.` })),
     facts,
     groups: buildGroups(an, node, entry),
@@ -1987,6 +2206,19 @@ export function verifyLedger(session) {
   }
 }
 
+const idList = (nodes) =>
+  `${nodes.slice(0, 3).map((node) => clip(node.id, 32)).join(', ')}${nodes.length > 3 ? ` and ${nodes.length - 3} more` : ''}`
+
+function evidenceSummary(an) {
+  const totals = new Map()
+  for (const node of an.nodes) {
+    const { label } = evidenceOf(node, false)
+    totals.set(label, (totals.get(label) ?? 0) + 1)
+  }
+  const parts = Object.values(EVIDENCE).filter(({ label }) => totals.has(label)).map(({ label }) => `${label.toLowerCase()} ${totals.get(label).toLocaleString('en-US')}`)
+  return `Evidence: ${parts.join(', ')}.`
+}
+
 // ── View ─────────────────────────────────────────────────────────────────────
 
 /**
@@ -2015,9 +2247,21 @@ export function buildView(session, rawState) {
       text: `This snapshot declares complete: false. ${
         an.nodes.some((node) => node.evidence === 'observed' || node.evidence === 'confirmedAbsent')
           ? 'Only nodes that carry their own evidence can be certified fresh or proven invalid.'
-          : 'The library certifies nothing as fresh, and a deletion cannot be confirmed.'
-      } ${count(an.counts.unknown, 'node is', 'nodes are')} reported as unknown.`,
+          : 'The library certifies nothing as fresh, and a deletion needs its own confirmation.'
+      } ${count(an.counts.unknown, 'node is', 'nodes are')} reported as unknown. ${evidenceSummary(an)}`,
       raise: null,
+    })
+  }
+  const unresolved = an.nodes.filter((node) => node.lineage === 'unresolved')
+  if (unresolved.length > 0) {
+    notices.push({
+      id: 'lineage',
+      tone: 'review',
+      icon: 'status-unknown',
+      title: 'Dependencies not known',
+      text: `${count(unresolved.length, 'node')} came back without a usable record of what ${unresolved.length === 1 ? 'it was' : 'they were'} built from: ${idList(unresolved)}. ${unresolved.length === 1 ? 'It counts' : 'They count'} as unknown, not as a source, until the dependencies are declared.`,
+      raise: null,
+      select: unresolved[0].id,
     })
   }
   if (session.shape === 'standard') {
@@ -2114,7 +2358,7 @@ export function parseParams(search) {
   let source
   if (example !== null && Object.hasOwn(PASTE_EXAMPLES, example)) source = { kind: 'example', id: example }
   else if (scenario === 'none') source = { kind: 'none' }
-  else if (scenario !== null && SCENARIOS.some((entry) => entry.id === scenario)) source = { kind: 'scenario', id: scenario }
+  else if (scenario !== null && ALL_SCENARIOS.some((entry) => entry.id === scenario)) source = { kind: 'scenario', id: scenario }
   else source = { kind: 'scenario', id: DEFAULT_SCENARIO }
   const preview = params.get('preview')
   return { source, state, preview: preview === 'loading' ? 'loading' : null }

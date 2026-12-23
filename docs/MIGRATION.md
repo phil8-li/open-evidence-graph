@@ -187,6 +187,16 @@ From `'open-evidence-graph/ledger-file'`: `LEDGER_FILE_FORMAT`, `createLedgerFil
 
 [`test/eg-15-ledger-file.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-15-ledger-file.test.js). No earlier release test changed for EG-15. Within the unreleased EG-15 test file, round-2 review fixes replaced the round-1 assertion in `EG-15 R1-5 regression` sub-check `4b` (which previously asserted automatic recovery-lock reclamation by default `clearStaleLedgerLock`) with assertions verifying that default `clearStaleLedgerLock` refuses a dead recovery lock (`ledger locked`) while `clearStaleLedgerLock(..., { clearRecoveryLock: true })` clears it, and replaced the timing-sensitive R1-4 cleaner-race test with a barrier-ordered version asserting one exact outcome.
 
+## 0.2 to 0.3: explorer (EG-16)
+
+Nothing to do. The library is unchanged. In the explorer:
+
+- `demo/model.js` still exports `SCENARIOS` with the same seven entries. The picker and the `scenario` parameter use the new `ALL_SCENARIOS`, which adds `evidence` and `lineage`.
+- A view-model has new fields: `evidence` on list rows, graph nodes and the explanation; `unresolvedLineage` on graph nodes and the explanation; `next` on the explanation; and a `lineage` notice. No field was removed.
+- `demo/app.js` imports two new files, `dom.js` and `edit-panel.js`, and `preview.js`. If you copy the page elsewhere, copy the whole folder.
+
+No earlier assertion changed for EG-16.
+
 ## 0.1 to 0.2: deletion and tombstones (EG-08)
 
 ### What does not change

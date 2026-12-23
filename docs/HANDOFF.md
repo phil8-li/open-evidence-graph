@@ -1,12 +1,12 @@
 # Open Evidence Graph — engineering handoff
 
-**State.** EG-01 through EG-15 are implemented. Package version `0.3.0`. Zero runtime dependencies; modular ESM under `src/`, re-exported by [index.js](../index.js), with strict NodeNext declarations in [index.d.ts](../index.d.ts), plus the optional Node-only subpath export `open-evidence-graph/ledger-file` in [ledger-file.js](../ledger-file.js) and [ledger-file.d.ts](../ledger-file.d.ts). `main` is at `3ec04fd` (0.2.0) and its CI passed on 2026-12-23. Version 0.3.0 is on a review branch. No tag was made after `v0.1.0`, and nothing is published.
+**State.** EG-01 through EG-16 are implemented. Package version `0.3.0`. Zero runtime dependencies; modular ESM under `src/`, re-exported by [index.js](../index.js), with strict NodeNext declarations in [index.d.ts](../index.d.ts), plus the optional Node-only subpath export `open-evidence-graph/ledger-file` in [ledger-file.js](../ledger-file.js) and [ledger-file.d.ts](../ledger-file.d.ts). `main` is at `3ec04fd` (0.2.0) and its CI passed on 2026-12-23. Version 0.3.0 is on two review branches; CI passed for the first one at `5f0d468`. No tag was made after `v0.1.0`, and nothing is published.
 
 | Branch | Base | Contents |
 | --- | --- | --- |
 | `main` | | EG-01..EG-13, version `0.2.0` (`3ec04fd`) |
 | `feat/eg-14-per-node-evidence-and-lineage` | `main` | EG-14b, then EG-14, version `0.3.0` |
-| `feat/eg-15-16-ledger-adapter-and-explorer` | `feat/eg-14-per-node-evidence-and-lineage` | EG-15 (optional append-only ledger file adapter), version `0.3.0` |
+| `feat/eg-15-16-ledger-adapter-and-explorer` | `feat/eg-14-per-node-evidence-and-lineage` | EG-15 (optional append-only ledger file adapter), then EG-16 (explorer review pass and editable preview), version `0.3.0` |
 
 **Reproduce and verify.**
 
@@ -33,7 +33,8 @@ node demo/serve.mjs
 | `src/lifecycle.js` | Working snapshots; `applyDeletion`, `applyChanges`, `reverifyInputs`, `rewireInputs`, `migrateToTombstoneSnapshot`; the lineage rules (EG-14b) |
 | `src/history.js` | Ledger, as-of reconstruction, comparison, correction replay, verification (EG-13); migration of 0.2 ledgers (EG-14b) |
 | `ledger-file.js`, `ledger-file.d.ts` | Optional Node-only subpath (`open-evidence-graph/ledger-file`): append-only file adapter, hash chain, recovery, locking, idempotency, prefix replay (EG-15) |
-| `demo/` | Explorer (EG-11). `demo/model.js` is DOM-free and tested in Node |
+| `demo/` | Explorer (EG-11, EG-16). `demo/model.js` (views) and `demo/preview.js` (the editable copy) are DOM-free and tested in Node. `demo/app.js` and `demo/edit-panel.js` draw them |
+| `scripts/browser-check.mjs` | Drives the explorer in real browsers (EG-16). Not packed |
 | `prototypes/` | The rejected design and the experiment script (EG-12). Not packed, not imported by `src/` |
 | `test/` | One file per ticket from EG-08 on. `index.test.js` holds EG-01..07 and is unchanged since 0.1 |
 
@@ -46,6 +47,7 @@ node demo/serve.mjs
 5. **Lineage (EG-14b).** A tombstone records what the node depended on. Only a `restore` to exactly that version puts it back. Any other return is `lineage: 'unresolved'`, which every evaluator treats as "never a source" and only `rewireInputs` resolves.
 6. **Evidence (EG-14).** On an incomplete manifest, `evaluateAlternatives` runs the grounding a second time over observed nodes only, and the proven-invalid fixed point starts at confirmed removals and passes through observed nodes only. With no evidence both are empty, which is the 0.2 answer.
 7. **History (EG-13).** The ledger folds events over working snapshots from `src/lifecycle.js` and summarizes each point with the evaluators. Corrections are events; `knownAt` selects which ones a view sees.
+8. **Explorer preview (EG-16).** A copy of the snapshot on screen gets a session of its own. Every edit is a call of the public library, so its rules about evidence, lineage and approvals hold in the copy. `problemOf` in `demo/preview.js` only puts a refusal into words; when a rule of the library changes, the oracle test in `test/eg-16-preview.test.js` fails until the words change too.
 
 Design reasoning and rejected alternatives are in [architecture](ARCHITECTURE.md). Upgrade steps are in [migration](MIGRATION.md).
 
@@ -112,12 +114,29 @@ A second independent review reported three medium findings (plus two round-1 low
 
 The round-2 fixes have not had a third review yet.
 
+### Self-review of EG-16
+
+No independent reviewer has looked at EG-16 yet. A probe of the unchanged explorer and the browser check found these, all fixed and all kept as checks:
+
+| Finding in the explorer before EG-16 | Severity |
+| --- | --- |
+| The focus fell back to the page after six actions: loading from the empty or the failed screen, the first and last revision, Clear, Compare on a large snapshot | medium |
+| Text on a selected row, revision or filter was under 4.5:1; the edges of fields were under 3:1 | medium |
+| The evidence of a node was only in the explanation, and unresolved lineage had no next step | medium |
+| The reason in a list row and long ids were cut off | medium |
+| WebKit scrolled the page sideways at 760 px and below, because of long names in the compare fields | medium |
+| A comparison, a rejected what-if and a recovery were announced twice; the skip link led nowhere on the empty and failed screens | low |
+
+While the preview was built, the browser check also caught a lost click (leaving a field redrew the list under the pointer) and a checkbox that switched itself back. Both are checks now.
+
 ## Residual risks and known limitations
 
 - **The largest generation.** An edge or a tombstone may claim `Number.MAX_SAFE_INTEGER - 1`. A node that comes back then gets the largest safe integer, and the next call refuses that snapshot with `invalid node`. 0.2 did the same, and a test pins it. It needs a hand-written claim.
 
-- **CI ran on `main` only.** The push workflow passed on `ubuntu-latest` with Node `22.12.0`, `22` and `24` at `3ec04fd` on 2026-12-23. The 0.3.0 branch has local runs only.
-- **The explorer was checked by its model tests and by text checks and screenshots in headless Chromium and WebKit.** No screen reader, no Firefox, no native Safari, no real touch input (EG-16).
+- **CI has not run on this branch.** The workflow passed on `ubuntu-latest` with Node `22.12.0`, `22` and `24` at `3ec04fd` (`main`) and at `5f0d468` (EG-14b, EG-14) on 2026-12-23. EG-15 and EG-16 have local runs only.
+- **No person with assistive technology has used the explorer.** The browser check reads names, roles, focus and live regions in Chromium and WebKit. It cannot tell how a screen reader says them. Native Safari, Firefox, a phone and forced colors were not tested.
+- **An edited copy can look convincing.** It is marked in the heading, a banner, every panel, the page title and the export. A screenshot of one panel still carries only its small tag.
+- **Large copies are slow to edit.** Each edit evaluates the whole copy on the main thread: one to a few seconds at 20,000 nodes.
 - **Evidence is the host's word.** The library checks that a statement does not contradict the node or the manifest. It cannot check that a dependency list marked `'observed'` is really the full one, or that a removal was really confirmed. A wrong statement gives a wrong certificate.
 - **A change drops `'observed'`.** After an update on an incomplete manifest, the updated node and everything on it stay uncertified until the host states the evidence again. That is on purpose, and it is extra work for a host that reads in small steps.
 - **The generation is the only proof that a node came back.** `applyChanges` and the ledger maintain it. A hand-written live node with the old generation erases it, and one snapshot cannot reveal that.
@@ -134,4 +153,4 @@ The round-2 fixes have not had a third review yet.
 
 ## Next unresolved ticket
 
-- **EG-16 | Explorer review pass.** See [roadmap](ROADMAP.md#open-tickets).
+No ticket is open. The checks that EG-16 left to people and other machines are in the [roadmap](ROADMAP.md#open-tickets).

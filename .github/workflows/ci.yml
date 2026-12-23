@@ -432,6 +432,40 @@ jobs:
 
           node smoke.mjs
 
+          # EG-16: the packed explorer carries its preview and runs from the installed package.
+          cat > explorer.mjs <<'EOF'
+          import assert from 'node:assert/strict'
+          import { spawn } from 'node:child_process'
+          import { evaluateAlternatives } from 'open-evidence-graph'
+          import { createSession } from './node_modules/open-evidence-graph/demo/model.js'
+          import { applyEdit, createPreview, exportCopy, undoEdit } from './node_modules/open-evidence-graph/demo/preview.js'
+
+          const session = createSession('evidence')
+          const recorded = JSON.stringify(session.ledger)
+          const start = createPreview(session, {})
+          const { preview, problem } = applyEdit(start, { type: 'version', id: 'partner-feed', value: '1' })
+          assert.equal(problem, null)
+          const { note, snapshot } = JSON.parse(exportCopy(preview).text)
+          assert.match(note, /^Edited preview copy/)
+          assert.equal(snapshot.nodes[1].version, '1')
+          assert.deepEqual(evaluateAlternatives(snapshot).unknownVersionEdges, [])
+          assert.deepEqual(undoEdit(preview).present, start.present)
+          assert.equal(JSON.stringify(session.ledger), recorded)
+
+          const server = spawn(process.execPath, ['node_modules/open-evidence-graph/demo/serve.mjs', '0'])
+          try {
+            const url = await new Promise((done, fail) => {
+              server.stdout.on('data', (data) => done(String(data).match(/http:\S+/)[0]))
+              server.on('exit', () => fail(new Error('server exited')))
+            })
+            for (const name of ['', 'app.js', 'dom.js', 'edit-panel.js', 'preview.js']) assert.equal((await fetch(url + name)).status, 200, name)
+          } finally {
+            server.kill()
+          }
+          EOF
+
+          node explorer.mjs
+
           npm install --no-audit --no-fund --save-dev typescript@~5.8.0
           cat > tsconfig.json <<'EOF'
           {

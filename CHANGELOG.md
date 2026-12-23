@@ -11,9 +11,16 @@ Not tagged, not published. Steps to upgrade are in [docs/MIGRATION.md](docs/MIGR
 - A stored ledger with an event that no caller could have appended (an unknown type or key, or a correction that holds anything but an ordinary event) is refused with `invalid ledger`. 0.2 read an unknown type as an event that does nothing.
 - Event properties, the kind of a change in `applyDeletion`, and the ledger in `replayCorrections` are read once. An accessor could store a label that was not JSON, or have a change applied that was not the one checked.
 - A hole in an array is refused as a bad element by the snapshot helpers and the ledger.
+- **EG-16, explorer:** the keyboard focus fell back to the page after six actions (loading from the empty or failed screen, reaching the first or last revision, Clear, Compare on a large snapshot); text on selected rows was under 4.5:1 and field edges under 3:1; reasons and long ids in the list were cut; the page scrolled sideways in WebKit at 760 px and below; a comparison, a rejected what-if and a recovery were announced twice; the skip link led nowhere on the empty and failed screens.
 
 ### Added
 
+- **EG-16: Explorer review pass and an editable preview.**
+  - "Edit a copy" opens a preview of the snapshot on screen. Versions, evidence, dependency groups, approved versions, deletions, returns and new nodes can be edited, and the result is recomputed by the library after each edit. Undo, redo, reset, discard, and "Bring it back" after a discard. The copy is marked as a preview in every part of the page. It is never written to the history or to storage; only "Export copy as JSON" writes a file, and the file says that it is an edited copy.
+  - An invalid value stays in its field with the reason next to it, and the last valid result stays on screen.
+  - The list, the graph and the explanation show the evidence of each node and unresolved lineage in words and with an icon, and the explanation gives the next step.
+  - Two scenarios: `evidence` and `lineage`.
+  - `scripts/browser-check.mjs` and `.github/workflows/browsers.yml`: axe, keyboard, focus, announcements, recovery and the preview in Chromium, Firefox and WebKit. Checkout tooling, not packed.
 - **EG-15: Optional append-only ledger file adapter (`open-evidence-graph/ledger-file`).**
   - New Node-only subpath export (`ledger-file.js`, `ledger-file.d.ts`). The main entry point (`index.js`, `src/`) stays browser-safe with zero `node:*` imports and remains usable alone.
   - Exports `LEDGER_FILE_FORMAT`, `createLedgerFile`, `openLedgerFile`, `inspectLedgerFile`, `recoverLedgerFile`, and `clearStaleLedgerLock`.

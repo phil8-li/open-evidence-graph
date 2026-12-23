@@ -102,7 +102,7 @@ result.uncertifiedNodes // -> ['dark']
 
 ## Explorer
 
-`node demo/serve.mjs` serves a local-first explorer on `127.0.0.1`: a graph and a synchronized keyboard-accessible list, a "Why affected?" panel, an as-of revision scrubber, and built-in scenarios including a 20,000-node chain. It has no build step and makes no network request. See [demo/README.md](demo/README.md).
+`node demo/serve.mjs` serves a local-first explorer on `127.0.0.1`: a graph and a synchronized keyboard-accessible list, a "Why affected?" panel that ends in a next step, an as-of revision scrubber, and built-in scenarios including a 20,000-node chain. It shows the evidence each node carries and names nodes whose dependencies are not known. "Edit a copy" opens a preview: change versions, evidence and dependencies of a copy in the page, see the result recomputed, undo, redo, reset or discard. The recorded history is never changed, and a file is written only when you press Export. It has no build step and makes no network request. See [demo/README.md](demo/README.md).
 
 ## Public API
 

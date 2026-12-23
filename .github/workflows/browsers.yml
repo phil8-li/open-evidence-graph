@@ -1,0 +1,43 @@
+name: browsers
+
+# Drives the explorer in real browser engines. Separate from ci.yml, so a browser download problem never hides a test result.
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  explorer:
+    name: ${{ matrix.browser }} on Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox, webkit]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Browser tools (outside the repository)
+        run: |
+          npm install --prefix "$RUNNER_TEMP/browsers" --no-audit --no-fund playwright@1.53.0 axe-core@4.10.3
+          cd "$RUNNER_TEMP/browsers" && npx playwright install --with-deps ${{ matrix.browser }}
+          mkdir -p "$RUNNER_TEMP/out"
+
+      - name: Axe, keyboard, focus, announcements, recovery and the editable preview
+        run: >
+          node scripts/browser-check.mjs --playwright "$RUNNER_TEMP/browsers" --browsers ${{ matrix.browser }}
+          --shots "$RUNNER_TEMP/out/shots" --out "$RUNNER_TEMP/out/browser-check.json"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: browser-${{ matrix.browser }}
+          path: ${{ runner.temp }}/out
+          retention-days: 30

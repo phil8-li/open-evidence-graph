@@ -224,17 +224,26 @@ legend {
 }
 
 select,
+input[type='text'],
 input[type='search'],
 input[type='number'],
 textarea {
   width: 100%;
+  min-width: 0;
   min-height: var(--row-height);
   padding: var(--space-xs) var(--space-sm);
   font: inherit;
   color: var(--foreground);
   background: var(--background);
-  border: 1px solid var(--input);
+  /* The edge is all that shows where a field is, so it has to reach 3:1. */
+  border: 1px solid var(--muted-foreground);
   border-radius: var(--radius-sm);
+}
+
+/* WebKit lets the text of a long option widen the page. */
+select {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 textarea {
@@ -265,7 +274,7 @@ textarea {
   background: var(--secondary-hover);
 }
 
-.button:disabled {
+.button[aria-disabled='true'] {
   cursor: not-allowed;
   opacity: 0.55;
 }
@@ -499,6 +508,19 @@ main {
   gap: var(--space-2xs);
 }
 
+.overview__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: start;
+  justify-content: space-between;
+  gap: var(--space-sm) var(--space-lg);
+}
+
+.overview__head > div {
+  flex: 1 1 320px;
+  min-width: 0;
+}
+
 .overview h2 {
   font-size: var(--type-h4-size);
   line-height: 26px;
@@ -557,6 +579,20 @@ main {
 .notice[data-tone='whatif'] {
   border-left-color: var(--st-reverify);
   border-left-style: double;
+}
+
+.notice[data-tone='copy'] {
+  border: 2px dashed var(--st-reverify);
+  border-left: 6px double var(--st-reverify);
+}
+
+.notice[data-tone='copy'] > .icon {
+  color: var(--st-reverify);
+}
+
+.notice[data-tone='review'] {
+  border-left-color: var(--st-unknown);
+  border-left-style: dotted;
 }
 
 .notice[data-tone='recovered'] {
@@ -632,6 +668,18 @@ main {
   align-items: baseline;
   justify-content: space-between;
   gap: var(--space-2xs) var(--space-md);
+}
+
+/* The tag stays next to the heading it qualifies. */
+.copy-tag {
+  margin-right: auto;
+}
+
+/* The edited copy takes the place of the history: only one of the two shows. */
+.panel--edit {
+  grid-area: history;
+  border-style: dashed;
+  border-color: var(--st-reverify);
 }
 
 /* ── Status: icon + label everywhere ────────────────────────────────────────── */
@@ -715,6 +763,16 @@ main {
   color: var(--muted-foreground);
 }
 
+/* Muted ink does not reach 4.5:1 on the selected fill, so selected parts use full ink. */
+.legend__item[aria-pressed='true'],
+.legend__item[aria-pressed='true'] .legend__count,
+.node-row[aria-selected='true'] .node-row__version,
+.node-row[aria-selected='true'] .node-row__meta,
+.node-row[aria-selected='true'] .node-row__evidence,
+.revision[aria-current='true'] .revision__text {
+  color: var(--foreground);
+}
+
 /* ── Node list ──────────────────────────────────────────────────────────────── */
 
 .node-list {
@@ -731,7 +789,7 @@ main {
 .node-row {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
-  grid-template-areas: 'icon id version' 'icon meta meta';
+  grid-template-areas: 'icon id version' 'icon meta meta' 'icon evidence evidence';
   align-items: center;
   column-gap: var(--space-sm);
   padding: var(--space-xs) var(--space-sm);
@@ -764,26 +822,43 @@ main {
   font-family: var(--font-mono);
   font-size: 13px;
   font-weight: 600;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  /* Long ids often differ at the end, so an id is never cut. */
+  overflow-wrap: anywhere;
 }
 
 .node-row__version {
   grid-area: version;
+  max-width: 12ch;
+  overflow-wrap: anywhere;
+  text-align: right;
   font-size: var(--type-caption-size);
   color: var(--muted-foreground);
   font-variant-numeric: tabular-nums;
 }
 
+/* The reason wraps: a cut reason hides why a node is uncertain. */
 .node-row__meta {
   grid-area: meta;
   font-size: var(--type-caption-size);
   line-height: var(--type-caption-leading);
   color: var(--muted-foreground);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+}
+
+.node-row__evidence {
+  grid-area: evidence;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2xs);
+  font-size: var(--type-caption-size);
+  line-height: var(--type-caption-leading);
+  color: var(--muted-foreground);
+}
+
+.node-row__evidence .icon,
+#graph-marks .icon {
+  width: var(--icon-marker);
+  height: var(--icon-marker);
 }
 
 .node-row__status {
@@ -1177,6 +1252,17 @@ td {
   color: var(--st-invalid);
 }
 
+.gnode__evidence {
+  color: var(--foreground);
+}
+
+.gnode__open {
+  fill: var(--foreground);
+  font-size: 13px;
+  font-weight: 650;
+  text-anchor: middle;
+}
+
 .gnode__label {
   fill: var(--foreground);
   font-family: var(--font-mono);
@@ -1295,6 +1381,31 @@ td {
 
 .assessment[data-status='preserved'] {
   border-left-color: var(--st-preserved);
+}
+
+.evidence-line {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--space-xs);
+}
+
+.evidence-line > span:only-child {
+  grid-column: 1 / -1;
+}
+
+.evidence-line .icon {
+  margin-top: 1px;
+}
+
+.next-steps {
+  display: grid;
+  gap: var(--space-xs);
+  padding-left: var(--space-xl);
+  list-style: decimal;
+}
+
+.next-steps .path__node {
+  margin-left: var(--space-xs);
 }
 
 .library-fields {
@@ -1485,6 +1596,201 @@ td {
   font-weight: 600;
 }
 
+/* ── Edited copy ────────────────────────────────────────────────────────────── */
+
+.edit-node,
+.edit-section {
+  display: grid;
+  gap: var(--space-md);
+  min-width: 0;
+  padding-top: var(--space-md);
+  border-top: 1px solid var(--border);
+}
+
+.edit-node__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2xs) var(--space-md);
+}
+
+.edit-node__head h3 {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.edit-pair {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: var(--space-md);
+}
+
+.edit-group {
+  display: grid;
+  gap: var(--space-md);
+  padding: var(--space-md);
+  border: 1px solid var(--input);
+  border-radius: var(--radius-sm);
+}
+
+.edit-group legend {
+  padding: 0 var(--space-xs);
+  font-size: var(--type-body-sm-size);
+  font-weight: 650;
+  color: var(--foreground);
+}
+
+.edit-group--new {
+  border-style: dashed;
+}
+
+.edit-inputs {
+  display: grid;
+  gap: var(--space-md);
+}
+
+.edit-input {
+  display: grid;
+  gap: var(--space-2xs);
+  padding-left: var(--space-md);
+  border-left: 2px solid var(--border);
+}
+
+.edit-input__id {
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+
+.field-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-xs);
+}
+
+.field-row > input {
+  flex: 1 1 140px;
+  width: auto;
+}
+
+.field-row > .button {
+  min-height: var(--row-height);
+}
+
+.field-hint {
+  font-size: var(--type-caption-size);
+  line-height: var(--type-caption-leading);
+  color: var(--muted-foreground);
+}
+
+.field-problem {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--space-2xs);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.field-row + .field-problem,
+.field-row + .field-problem[hidden] + .field-hint,
+input + .field-problem,
+input + .field-problem[hidden] + .field-hint,
+select + .field-problem,
+select + .field-problem[hidden] + .field-hint {
+  margin-top: var(--space-2xs);
+}
+
+.field-problem .icon {
+  color: var(--st-invalid);
+}
+
+input[aria-invalid='true'],
+select[aria-invalid='true'] {
+  border: 2px solid var(--st-invalid);
+}
+
+input[type='checkbox'][aria-invalid='true']:not(:focus-visible) {
+  outline: 2px solid var(--st-invalid);
+  outline-offset: 2px;
+}
+
+.check {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-xs);
+  min-height: 30px;
+  font-size: var(--type-body-sm-size);
+  font-weight: 600;
+  color: var(--foreground);
+  cursor: pointer;
+}
+
+.check input {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--foreground);
+}
+
+.edit-delete,
+.edit-return {
+  display: grid;
+  gap: var(--space-xs);
+  justify-items: start;
+}
+
+.edit-return .field {
+  width: 100%;
+}
+
+.edit-lineage {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--space-xs) var(--space-sm);
+  padding: var(--space-sm) var(--space-md);
+  background: var(--recessed);
+  border-left: 4px dotted var(--foreground);
+  border-radius: var(--radius-xs);
+}
+
+.edit-lineage .button {
+  grid-column: 2;
+  justify-self: start;
+}
+
+.edit-new {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: var(--space-sm);
+}
+
+.edit-new .field {
+  flex: 1 1 160px;
+}
+
+.edit-new .button {
+  min-height: var(--row-height);
+}
+
+.edit-new .field-problem {
+  flex: 1 0 100%;
+}
+
+.edit-effect {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2xs) var(--space-sm);
+}
+
+.edit-effect .status {
+  flex-wrap: wrap;
+  white-space: normal;
+}
+
 /* ── Dialog ─────────────────────────────────────────────────────────────────── */
 
 dialog {
@@ -1603,8 +1909,20 @@ dialog::backdrop {
 
   .button,
   .legend__item,
-  .button--small {
+  .button--small,
+  .field-row > .button,
+  .edit-new .button,
+  .check {
     min-height: var(--touch-target);
+  }
+
+  /* Text under 16px in a field makes iOS zoom the page in. */
+  select,
+  textarea,
+  input[type='text'],
+  input[type='search'],
+  input[type='number'] {
+    font-size: 16px;
   }
 
   .dialog {

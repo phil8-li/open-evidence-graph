@@ -78,7 +78,7 @@ Acceptance tests —
 - Compare with an independent oracle on seeded random graphs.
 
 ### EG-11 | Explorer
-*(Status: implemented; model tests run in `npm test`; rendered pages checked with headless Chrome; no screen-reader or cross-browser run)*
+*(Status: implemented; model tests run in `npm test`; the rendered page is checked by `scripts/browser-check.mjs`, see EG-16)*
 
 Ship a standalone local-first explorer under `demo/`: an interactive graph and a synchronized keyboard-accessible list, a "Why affected?" panel (shortest witnesses, surviving grounded alternatives, tombstones, restoration history), an as-of revision scrubber, explicit truncation banners, and every UI state (empty, loading, failure, partial, success, recovery). Desktop first, responsive, keyboard navigable, visible focus, ARIA labels, no colour-only meaning.
 
@@ -147,6 +147,21 @@ Acceptance tests —
 - Deterministic replay across restarts: real child processes killed with `SIGKILL` at each write step recover cleanly across restart; every prefix `0..headSequence` equals a from-scratch recomputation from the baseline bit for bit.
 - Fixed error messages never leak caller paths, commit IDs, scopes, node IDs, versions, or option keys. Unsupported environments (network file systems, disks that lie about `fsync`) are documented explicitly.
 
+### EG-16 | Explorer review pass and editable preview
+*(Status: implemented; verified in Playwright Chromium and WebKit on macOS; Firefox has a job in `browsers.yml` that has not run yet; no native Safari and no real assistive technology)*
+
+Review the explorer for keyboard use, focus, names, announcements, visible uncertainty and recovery. Show what EG-14 and EG-14b added. Add a safe local editable preview of a snapshot.
+
+Acceptance tests —
+
+- Every state passes axe-core (WCAG 2.2 A and AA rules, and best practices), in both themes, at 1440 px, 760 px and 320 px, without sideways scrolling and without cut text.
+- Every tab stop shows the focus. No action drops the focus to the page. Each action is announced once.
+- The evidence of a node and unresolved lineage are said in words, not only by color. Every node that is not certified has a next step.
+- An edit changes a copy only. The result is recomputed by the library after each edit, the recorded session is unchanged, nothing is stored or sent, and a file is written only on an explicit export that marks it as an edited copy.
+- An edit is refused exactly when the library refuses it, and the reason is next to the field. The last valid result stays on screen.
+- Undo and redo walk through every state exactly. Reset can be undone. A discarded copy can be brought back until the page is reloaded.
+- An edit never keeps evidence, an approval or a source status that it took the ground from.
+
 ## Requirement-to-test matrix
 
 EG-01..EG-07: 36 tests live in [`index.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/index.test.js) in the source repository (not packed in the consumer tarball):
@@ -161,14 +176,14 @@ EG-01..EG-07: 36 tests live in [`index.test.js`](https://github.com/phil8-li/ope
 | EG-06 | verified locally (Node v26.8.2); CI passed on Node 22.12.0, 22 and 24 (ubuntu-latest, `3ec04fd`, 2026-12-23) | `EG-06 acceptance: fresh alternative in any-of preserves derived item when coverage is complete`; `EG-06 acceptance: missing coverage (complete:false or unknown input version) MUST NOT count as fresh alternative`; `EG-06: unresolved cycles cannot self-justify freshness; grounded escapes resolve cycles`; `EG-06: rejects invalid groups (empty inputs, duplicates, conflicting versions, bad mode)`; `EG-06: 20,000-node alternatives chain is iterative without recursion`; `EG-06 oracle: matches independent brute-force recursive oracle on 100 small acyclic graphs`; `EG-06 oracle: matches independent finite derivation-tree proof-search oracle on 80 cyclic graphs`; `Regression EG-06: via chains terminate at null within affected for pure cycles, self-loops, and random cyclic graphs` |
 | EG-07 | verified locally (Node v26.8.2); CI passed on Node 22.12.0, 22 and 24 (ubuntu-latest, `3ec04fd`, 2026-12-23) | `EG-07 acceptance: diamond yields two distinct simple causal witnesses when requested`; `EG-07 acceptance: stops deterministically on cycles (simple paths only) without false truncation`; `EG-07 acceptance: exposes truncation explicitly for every budget and never falsely truncates exact fit`; `EG-07: handles 20,000-node chain iteratively without stack overflow`; `EG-07: rejects invalid options eagerly`; `EG-07 oracle: matches independent recursive simple-path enumerator on 60 random cyclic graphs`; `Zero-budget boundaries and no-op changes behave deterministically in EG-07`; `Regression EG-07: maxDepth pops after first witness so examinedEdges stays bounded regardless of hub out-degree`; `Regression EG-07: targets prune dead branches so exact fit does not falsely report maxDepth`; `Regression EG-07: iterator return()/throw() before first next() and truncated while !done` |
 
-`npm test` runs 205 tests in fourteen files. `index.test.js` is unchanged since 0.1.
+`npm test` runs 223 tests in fifteen files. `index.test.js` is unchanged since 0.1.
 
 | ID | Status | Test file | Tests |
 | --- | --- | --- | --- |
 | EG-08 | verified locally (Linux, Node v22.23.2, v24.23.0) | [`test/eg-08-deletion.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-08-deletion.test.js): `EG-08 Gate 1.1` to `Gate 1.4`, three `EG-08 acceptance:` tests, edge classes, proven-invalid rules, incomplete manifests, migration, compatibility. [`test/eg-08-oracle.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-08-oracle.test.js): four oracle sweeps, 1,200 graphs | 24 + 4 |
 | EG-09 | verified locally (Linux, Node v22.23.2, v24.23.0) | [`test/eg-09-restoration.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-09-restoration.test.js): four `EG-09 acceptance:` tests (restore and reappear, versioned and alternatives), proposed restorations, repeated incarnations, regained visibility, contracts | 13 |
 | EG-10 | verified locally (Linux, Node v22.23.2, v24.23.0) | [`test/eg-10-alternatives.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-10-alternatives.test.js): eight named topologies, two oracle sweeps, 1,100 graphs | 10 |
-| EG-11 | model verified locally; pages checked with headless Chrome only | [`test/eg-11-demo.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-11-demo.test.js): scenarios, deterministic view-model, truncation banners, explanation data, server allowlist | 24 |
+| EG-11 | model verified locally; pages: see EG-16 | [`test/eg-11-demo.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-11-demo.test.js): scenarios, deterministic view-model, truncation banners, explanation data, server allowlist | 24 |
 | EG-12 | verified locally (Linux, Node v22.23.2, v24.23.0) | [`test/eg-12-stress.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-12-stress.test.js): 25,000-node chain, 10,000-edge fan-out, dense diamonds, truncation determinism, 20,000-node ledger | 5 |
 | EG-09, EG-13 | verified locally | [`test/eg-review-regressions.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-review-regressions.test.js): one test per finding of the independent review and the black-box audit | 9 |
 | EG-14 | verified locally (macOS arm64, Node v22.12.0, v22.23.5, v24.22.3) | [`test/eg-14-evidence.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-14-evidence.test.js): two `EG-14 acceptance:` tests; what a certificate needs; certified nodes do not pass a disturbance on; contradictions; removals with and without evidence; lost access, dangling references and unconfirmed tombstones; changes that end evidence; ledger; explorer; 20,000-node chain; three oracle tests, 3,300 graphs | 14 |
@@ -176,6 +191,8 @@ EG-01..EG-07: 36 tests live in [`index.test.js`](https://github.com/phil8-li/ope
 | EG-14b, EG-14 | verified locally (macOS arm64, Node v22.12.0, v22.23.5, v24.22.3) | [`test/eg-14-review-regressions.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-14-review-regressions.test.js): the six findings of the first independent review; record shape in every function; stored and migrated ledgers; one read per property in every function | 11 |
 | EG-13 | verified locally (Linux, Node v22.23.2, v24.23.0) | [`test/eg-13-history.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-13-history.test.js): as-of reconstruction, append-only, corrections, comparison, all event types, tampering, 180 random ledgers compared bit for bit with a from-scratch replay | 13 |
 | EG-15 | verified locally (macOS arm64, Node v22.12.0, v22.23.5, v24.22.3) | [`test/eg-15-ledger-file.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-15-ledger-file.test.js): browser-safety of core/src; framing, hash chain, permissions and write->fsync->ack; torn final record at every byte offset (`1..frameLen-1`, including multi-byte UTF-8); corruption at every byte offset, earlier-record splice ranges, raw control bytes, and checksum-valid body tampering; optimistic concurrency and idempotent `commitId` with `fsync` before duplicate ack; two-process races including symlink aliases and hard-link refusal; `SIGKILL` at all four `createLedgerFile` steps (including `after-link` `nlink === 2` recovery + 25 concurrent-create polls) and all six append steps + restart; stale lock clearing, barrier-ordered two-cleaner races, non-auto-reclaimed recovery-lock checks, explicit `clearRecoveryLock`/`force` recovery, displaced-lock restore, and token re-check before append write, recovery truncate, and release; 40 seeded random ledgers prefix-verified bit for bit; restore/lineage/evidence across restart; trust boundary, edge cases, and stored-ledger conversion | 20 |
+| EG-16 | verified locally (macOS arm64, Node v22.12.0, v22.23.5, v24.22.3) | [`test/eg-16-preview.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-16-preview.test.js): three `EG-16 acceptance:` tests; the copy against the view it came from in every scenario, revision and shape; drafts; keystrokes as one step; every other problem; evidence, approvals and lineage under edits; undo, redo, reset and the 100-step limit; 20,000 nodes; export; no storage, network or markup; the two scenarios; next steps; one oracle test, 1,500 random edits compared with the library's own refusals | 18 |
+| EG-16, EG-11 | verified in Playwright Chromium 138 and WebKit 18.5 (macOS arm64) | [`scripts/browser-check.mjs`](https://github.com/phil8-li/open-evidence-graph/blob/main/scripts/browser-check.mjs): axe in 33 states, layout, tab walks, focus after each action, announcements, recovery, and the preview | 20 per browser |
 
 ## Non-functional requirements
 

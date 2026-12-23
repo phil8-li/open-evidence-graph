@@ -336,6 +336,20 @@ Record `0` (`kind: 'baseline'`) stores `previousHash` as 64 zeroes and holds the
 
 The library never recurses and never enumerates without a budget. The explorer never draws or lists without one either, and shows a banner whenever it cut something.
 
+### Editable preview (EG-16)
+
+`demo/preview.js` holds the preview and has no DOM. `demo/edit-panel.js` draws its fields.
+
+- **A copy, not a branch of the history.** The preview clones the snapshot that a view shows, in the alternatives shape, and builds a session of its own. The recorded session is only read. A test compares it, as JSON, before and after.
+- **The library makes every edit.** A version edit is `applyChanges`, a dependency edit is `rewireInputs`, "Approve current" is `reverifyInputs`, and evidence, completeness and new nodes are ledger events on a throwaway ledger. So an edited `observed` node stops being observed, a returned node has the lineage that EG-14b gives it, and typing an approved version never approves a new incarnation. The page adds only words: `problemOf` explains why an edit cannot apply, and a test over random edits checks that it refuses exactly what the library refuses.
+- **Drafts.** An invalid value of a field is kept beside the last valid copy. When another edit makes it valid, it applies, because the field already shows it.
+- **Undo** keeps up to 100 states. States share every node that did not change. Keystrokes in one field are one step. Reset is a step too.
+- **No silent output.** Nothing is stored, the link in the address bar stays the link of the recorded view, and `exportCopy` returns text that only the Export button turns into a file. The file carries a note, and the explorer shows it as an edited copy when it is pasted again.
+
+Considered and not done: recording edits as real ledger events (a guess would look like a record), editing raw JSON in the page (a mistake cannot be shown at its field), and changing an id (an id is an identity; add a node instead).
+
+### Bounds
+
 | Operation | Bound |
 | --- | --- |
 | `impact`, `validateSnapshot`, `evaluateAlternatives` | O(V + E + C) time and space, iterative |
@@ -389,7 +403,7 @@ Accept plain JSON from a caller that has authorized the input and chosen its rev
 
 ## Residual risks and known trade-offs
 
-1. **CI covers one operating system:** The push workflow passed on `ubuntu-latest` with Node `22.12.0`, `22` and `24` at `3ec04fd` on 2026-12-23. It does not run on macOS or Windows. Later commits have only the local runs listed in [testing](TESTING.md#what-was-run) until they are pushed.
+1. **CI covers one operating system:** The push workflow passed on `ubuntu-latest` with Node `22.12.0`, `22` and `24` at `3ec04fd` on 2026-12-23. It passed again for EG-14b and EG-14 at `5f0d468` on the same day. It does not run on macOS or Windows. Later commits have only the local runs listed in [testing](TESTING.md#what-was-run) until they are pushed.
 2. **Permanent review flags on ungrounded feedback loops (`evaluateAlternatives`):** Under the specified LFP grounding semantics, every `all-of` or `any-of` cycle with no external grounded escape is reported in `affected` (`unresolvedCycle`) even with zero changes and all locally fresh edges, whereas `validateSnapshot` reports the same edges clean. Callers with legitimate cyclic feedback loops must break or ground them explicitly.
 3. **Proposed reversion (`A2 -> A1`) in `validateSnapshot`:** Reverting an input back to a version previously consumed by a downstream artifact still flags the snapshot edge as `stale` (Phase 1) and the downstream artifact as `possibleImpact` (Phase 2), because version strings do not guarantee idempotent content reversion.
 4. **Scope of `explainImpact` exhaustiveness:** `truncated: false` guarantees exhaustiveness only over simple paths (no repeated vertices) within the supplied graph snapshot; non-simple walks are excluded by definition, and `complete: false` snapshots make no claim about unobserved nodes or edges.
