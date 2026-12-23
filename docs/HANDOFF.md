@@ -1,11 +1,12 @@
 # Open Evidence Graph — engineering handoff
 
-**State.** EG-01 through EG-14b are implemented. Package version `0.3.0`. Zero runtime dependencies; modular ESM under `src/`, re-exported by [index.js](../index.js), with strict NodeNext declarations in [index.d.ts](../index.d.ts). `main` is at `3ec04fd` (0.2.0) and its CI passed on 2026-12-23. Version 0.3.0 is on a review branch. No tag was made after `v0.1.0`, and nothing is published.
+**State.** EG-01 through EG-15 are implemented. Package version `0.3.0`. Zero runtime dependencies; modular ESM under `src/`, re-exported by [index.js](../index.js), with strict NodeNext declarations in [index.d.ts](../index.d.ts), plus the optional Node-only subpath export `open-evidence-graph/ledger-file` in [ledger-file.js](../ledger-file.js) and [ledger-file.d.ts](../ledger-file.d.ts). `main` is at `3ec04fd` (0.2.0) and its CI passed on 2026-12-23. Version 0.3.0 is on a review branch. No tag was made after `v0.1.0`, and nothing is published.
 
 | Branch | Base | Contents |
 | --- | --- | --- |
 | `main` | | EG-01..EG-13, version `0.2.0` (`3ec04fd`) |
 | `feat/eg-14-per-node-evidence-and-lineage` | `main` | EG-14b, then EG-14, version `0.3.0` |
+| `feat/eg-15-16-ledger-adapter-and-explorer` | `feat/eg-14-per-node-evidence-and-lineage` | EG-15 (optional append-only ledger file adapter), version `0.3.0` |
 
 **Reproduce and verify.**
 
@@ -31,6 +32,7 @@ node demo/serve.mjs
 | `src/explain.js` | `iterateCausalPaths`, `explainImpact` (EG-07, 08, 09) |
 | `src/lifecycle.js` | Working snapshots; `applyDeletion`, `applyChanges`, `reverifyInputs`, `rewireInputs`, `migrateToTombstoneSnapshot`; the lineage rules (EG-14b) |
 | `src/history.js` | Ledger, as-of reconstruction, comparison, correction replay, verification (EG-13); migration of 0.2 ledgers (EG-14b) |
+| `ledger-file.js`, `ledger-file.d.ts` | Optional Node-only subpath (`open-evidence-graph/ledger-file`): append-only file adapter, hash chain, recovery, locking, idempotency, prefix replay (EG-15) |
 | `demo/` | Explorer (EG-11). `demo/model.js` is DOM-free and tested in Node |
 | `prototypes/` | The rejected design and the experiment script (EG-12). Not packed, not imported by `src/` |
 | `test/` | One file per ticket from EG-08 on. `index.test.js` holds EG-01..07 and is unchanged since 0.1 |
@@ -98,7 +100,7 @@ The reviewer's own scripts were run again on the fixed package and report none o
 - **The standard shape records no approvals.** An applied update or restoration leaves nothing to flag in a standard snapshot or ledger (F2). Use the versioned or alternatives shape when approvals must be tracked.
 - **`provenInvalid` is about the declared derivation, not the artifact's content.** It says the recorded inputs cannot all exist. It does not say the artifact is wrong.
 - **Corrections are order-sensitive.** Each correction must leave a history that replays, so a dependent event has to be corrected before the event it depends on. The failure is a fixed `invalid correction` with no hint about which later event broke.
-- **Ledger cost.** `appendHistory` copies the event list, so appending one event at a time to a long ledger is quadratic in total. Reconstruction of one point costs O(V + E) for the evaluation regardless of how few events changed. The ledger is in memory only (EG-15).
+- **Ledger cost.** `appendHistory` copies the event list, so appending one event at a time to a long ledger is quadratic in total. Reconstruction of one point costs O(V + E) for the evaluation regardless of how few events changed. The in-memory ledger stays usable alone; optional local file persistence is in `open-evidence-graph/ledger-file` (EG-15), which re-scans the file on each `load`/`append` and is intended for local single-host filesystems (not NFS/SMB/FUSE or disks that lie about `fsync`).
 - **Unresolved feedback loops in `evaluateAlternatives`.** Under least-fixed-point grounding, a cycle with no grounded way in is flagged (`unresolvedCycle`) even with no change and all edges matching, whereas `validateSnapshot` calls those edges clean. Callers with intentional feedback loops must ground or break them.
 - **Proposed reversion (`A2 -> A1`) in `validateSnapshot`** still flags the edge as stale: a version label does not prove the content went back.
 - **`explainImpact` is exhaustive only for simple paths in the supplied snapshot**, and only when `truncated` is `false`. Raising the budgets on deep or dense graphs can still materialize a lot of path data; that is the caller's decision and is reported in `stats`.
@@ -106,4 +108,4 @@ The reviewer's own scripts were run again on the fixed package and report none o
 
 ## Next unresolved ticket
 
-- **EG-15 | Ledger storage adapter.** See [roadmap](ROADMAP.md#open-tickets).
+- **EG-16 | Explorer review pass.** See [roadmap](ROADMAP.md#open-tickets).

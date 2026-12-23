@@ -1,10 +1,13 @@
-// Synthetic benchmark script for open-evidence-graph (EG-01..EG-14b).
+// Synthetic benchmark script for open-evidence-graph (EG-01..EG-15).
 // Run with: node bench.mjs
 // Sections 1-4 are the 0.1 benchmarks, unchanged. Sections 5-10 cover deletion,
 // wide fan-out, dense diamonds and the history ledger. Section 11 covers
-// evidence on single nodes and the lineage of restored nodes.
+// evidence on single nodes and the lineage of restored nodes. Section 12 covers
+// the optional append-only ledger file adapter (EG-15).
 
+import fs from 'node:fs'
 import os from 'node:os'
+import path from 'node:path'
 import {
   appendHistory,
   applyChanges,
@@ -16,6 +19,7 @@ import {
   validateSnapshot,
   verifyHistoryLedger,
 } from './index.js'
+import { createLedgerFile, openLedgerFile } from './ledger-file.js'
 
 const N = 20000
 
@@ -260,4 +264,61 @@ console.log(
     const back = applyChanges(gone, every2nd.map((id) => ({ scope: 'bench', id, kind: 'restore', to: '1' })))
     return `${back.nodes.filter((n) => n.groups.length > 0).length} derived nodes with their edges`
   })
+}
+
+// 12. Optional append-only ledger file adapter (EG-15): 50 fsynced commits over a
+// 200-node chain, plus full reopen/load and prefix verification.
+{
+  const M = 200
+  const COMMITS = 50
+  const nodes = Array.from({ length: M }, (_, i) => ({
+    scope: 'bench',
+    id: String(i),
+    version: '1',
+    inputs: i === 0 ? [] : [{ id: String(i - 1), consumedVersion: '1' }],
+  }))
+  const baseline = { scope: 'bench', complete: true, nodes }
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'eg-15-bench-'))
+  try {
+    const filePath = path.join(tmpDir, 'bench.eglf')
+    const tCreate0 = performance.now()
+    const handle = await createLedgerFile(filePath, baseline)
+    const createMs = performance.now() - tCreate0
+    console.log(
+      `ledger-file: create (${M} nodes): ${createMs.toFixed(2)} ms | ${fs.statSync(filePath).size} bytes`,
+    )
+
+    const tAppend0 = performance.now()
+    for (let i = 0; i < COMMITS; i++) {
+      const id = String(i % M)
+      const from = i < M ? '1' : `v${i - M}`
+      const to = `v${i}`
+      await handle.append([{ type: 'change', changes: [{ scope: 'bench', id, from, to }] }], {
+        expectedSequence: i,
+        commitId: `bench-${i}`,
+      })
+    }
+    const appendMs = performance.now() - tAppend0
+    const finalBytes = fs.statSync(filePath).size
+    console.log(
+      `ledger-file: ${COMMITS} fsynced commits: ${appendMs.toFixed(2)} ms (${(appendMs / COMMITS).toFixed(2)} ms/commit) | ${finalBytes} bytes`,
+    )
+
+    const tOpen0 = performance.now()
+    const reopened = await openLedgerFile(filePath)
+    const state = await reopened.load()
+    const openMs = performance.now() - tOpen0
+    console.log(
+      `ledger-file: open + load (${state.recordCount} records): ${openMs.toFixed(2)} ms | head revision ${state.revision}`,
+    )
+
+    const tVerify0 = performance.now()
+    const verification = await reopened.verify()
+    const verifyMs = performance.now() - tVerify0
+    console.log(
+      `ledger-file: verify (${verification.prefixesChecked} prefixes, ${verification.viewsChecked} views): ${verifyMs.toFixed(2)} ms | ok=${verification.ok}`,
+    )
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
 }

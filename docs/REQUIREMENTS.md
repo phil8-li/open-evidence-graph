@@ -133,6 +133,20 @@ Acceptance tests —
 - A change to a node ends what was observed about it.
 - Compare with an independent oracle that enumerates every completion of what was not seen: nothing certified is wrong in any completion, nothing proven invalid is valid in any, and whatever holds in all of them is reported.
 
+### EG-15 | Local append-only ledger adapter
+*(Status: implemented; see [testing](TESTING.md#what-was-run) for the environments)*
+
+Deliver an optional local append-only ledger file adapter (`open-evidence-graph/ledger-file`) that alone may import `node:fs`, while keeping the main entry browser-safe and the in-memory API usable alone.
+
+Acceptance tests —
+
+- Each on-disk record carries a monotonic sequence number, its byte length, checksums (header + full-frame SHA-256), and the hash of the previous record. Commits follow write -> `fsync` -> acknowledge order. Files and lock files are created with owner-only permissions (`0o600`).
+- A torn final commit record cut at every byte offset (`1 .. frameLen - 1`) is detected, refused by `openLedgerFile`/`load`/`append` (`torn ledger tail`), and ignored or truncated only by an explicit `recoverLedgerFile` call with a report of dropped bytes. Corruption anywhere else (including baseline record 0, bit flips in intact records, hash chain breaks, sequence gaps, invalid replay, or trailing garbage) refuses open and recovery (`corrupt ledger file`) without modifying the file.
+- Optimistic concurrency (`expectedSequence`) plus an exclusive local writer lock: two real processes appending at the same sequence yield exactly one winner and one recoverable `sequence conflict`. A stale lock left by a killed process refuses silent theft (`ledger locked`) and has a safe, documented recovery (`clearStaleLedgerLock`, `recoverLedgerFile(..., { breakStaleLock: true })`).
+- Duplicate commits (same `commitId`, same content) are idempotent even after a timeout following a successful `fsync`; same `commitId` with different content throws `commit conflict`.
+- Deterministic replay across restarts: real child processes killed with `SIGKILL` at each write step recover cleanly across restart; every prefix `0..headSequence` equals a from-scratch recomputation from the baseline bit for bit.
+- Fixed error messages never leak caller paths, commit IDs, scopes, node IDs, versions, or option keys. Unsupported environments (network file systems, disks that lie about `fsync`) are documented explicitly.
+
 ## Requirement-to-test matrix
 
 EG-01..EG-07: 36 tests live in [`index.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/index.test.js) in the source repository (not packed in the consumer tarball):
@@ -147,7 +161,7 @@ EG-01..EG-07: 36 tests live in [`index.test.js`](https://github.com/phil8-li/ope
 | EG-06 | verified locally (Node v26.8.2); CI passed on Node 22.12.0, 22 and 24 (ubuntu-latest, `3ec04fd`, 2026-12-23) | `EG-06 acceptance: fresh alternative in any-of preserves derived item when coverage is complete`; `EG-06 acceptance: missing coverage (complete:false or unknown input version) MUST NOT count as fresh alternative`; `EG-06: unresolved cycles cannot self-justify freshness; grounded escapes resolve cycles`; `EG-06: rejects invalid groups (empty inputs, duplicates, conflicting versions, bad mode)`; `EG-06: 20,000-node alternatives chain is iterative without recursion`; `EG-06 oracle: matches independent brute-force recursive oracle on 100 small acyclic graphs`; `EG-06 oracle: matches independent finite derivation-tree proof-search oracle on 80 cyclic graphs`; `Regression EG-06: via chains terminate at null within affected for pure cycles, self-loops, and random cyclic graphs` |
 | EG-07 | verified locally (Node v26.8.2); CI passed on Node 22.12.0, 22 and 24 (ubuntu-latest, `3ec04fd`, 2026-12-23) | `EG-07 acceptance: diamond yields two distinct simple causal witnesses when requested`; `EG-07 acceptance: stops deterministically on cycles (simple paths only) without false truncation`; `EG-07 acceptance: exposes truncation explicitly for every budget and never falsely truncates exact fit`; `EG-07: handles 20,000-node chain iteratively without stack overflow`; `EG-07: rejects invalid options eagerly`; `EG-07 oracle: matches independent recursive simple-path enumerator on 60 random cyclic graphs`; `Zero-budget boundaries and no-op changes behave deterministically in EG-07`; `Regression EG-07: maxDepth pops after first witness so examinedEdges stays bounded regardless of hub out-degree`; `Regression EG-07: targets prune dead branches so exact fit does not falsely report maxDepth`; `Regression EG-07: iterator return()/throw() before first next() and truncated while !done` |
 
-`npm test` runs 185 tests in thirteen files. `index.test.js` is unchanged since 0.1.
+`npm test` runs 198 tests in fourteen files. `index.test.js` is unchanged since 0.1.
 
 | ID | Status | Test file | Tests |
 | --- | --- | --- | --- |
@@ -161,6 +175,7 @@ EG-01..EG-07: 36 tests live in [`index.test.js`](https://github.com/phil8-li/ope
 | EG-14b | verified locally (macOS arm64, Node v22.12.0, v22.23.5, v24.22.3) | [`test/eg-14b-lineage.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-14b-lineage.test.js): three `EG-14b acceptance:` tests (one per shape); input changed, deleted or restored meanwhile; batches; deleted twice; no usable record; source or unknown; `rewireInputs`; migration; cycles; `any-of`; remembered approvals; contradictions; 0.2 ledgers from `test/fixtures/history-v1.json`; the explorer; two oracle tests, 1,100 random walks | 22 |
 | EG-14b, EG-14 | verified locally (macOS arm64, Node v22.12.0, v22.23.5, v24.22.3) | [`test/eg-14-review-regressions.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-14-review-regressions.test.js): the six findings of the first independent review; record shape in every function; stored and migrated ledgers; one read per property in every function | 11 |
 | EG-13 | verified locally (Linux, Node v22.23.2, v24.23.0) | [`test/eg-13-history.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-13-history.test.js): as-of reconstruction, append-only, corrections, comparison, all event types, tampering, 180 random ledgers compared bit for bit with a from-scratch replay | 13 |
+| EG-15 | verified locally (macOS arm64, Node v22.12.0, v22.23.5, v24.22.3) | [`test/eg-15-ledger-file.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-15-ledger-file.test.js): browser-safety of core/src; framing, hash chain, permissions and write->fsync->ack; torn final record at every byte offset (`1..frameLen-1`); corruption at every byte offset and tampering; optimistic concurrency and idempotent `commitId`; two-process races; stale lock clearing; `SIGKILL` at every write step + restart; 40 seeded random ledgers prefix-verified bit for bit; restore/lineage/evidence across restart; trust boundary and edge cases | 13 |
 
 ## Non-functional requirements
 

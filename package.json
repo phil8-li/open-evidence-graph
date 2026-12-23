@@ -7,6 +7,10 @@
     ".": {
       "types": "./index.d.ts",
       "default": "./index.js"
+    },
+    "./ledger-file": {
+      "types": "./ledger-file.d.ts",
+      "default": "./ledger-file.js"
     }
   },
   "engines": {
@@ -25,6 +29,8 @@
   "files": [
     "index.js",
     "index.d.ts",
+    "ledger-file.js",
+    "ledger-file.d.ts",
     "src",
     "docs",
     "demo",

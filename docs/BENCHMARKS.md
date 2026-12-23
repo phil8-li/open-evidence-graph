@@ -66,6 +66,19 @@ The differences are the size of the noise. The extra work on a 0.1 input is read
 
 A tombstone now holds the dependencies of the node it replaced, so a snapshot does not shrink when a derived node is deleted.
 
+## Version 0.3 (EG-15: append-only ledger file adapter)
+
+macOS `darwin` `arm64`, 15 CPUs, Node.js `v22.23.5`, 2026-12-23 (machine shared with other lanes). Section 12 of `npm run bench` (200-node versioned chain, 50 sequential fsynced commits):
+
+~~~text
+ledger-file: create (200 nodes): 55.25 ms | 17907 bytes
+ledger-file: 50 fsynced commits: 1422.53 ms (28.45 ms/commit) | 39950 bytes
+ledger-file: open + load (51 records): 16.30 ms | head revision 50
+ledger-file: verify (51 prefixes, 101 views): 412.25 ms | ok=true
+~~~
+
+Commit latency (~28 ms/commit on this local SSD) is dominated by real `fsync` calls (lock metadata `fsync` plus record `fsync` per commit). Opening and verifying 51 records takes 16.30 ms; each `append` re-scans the file under the exclusive lock so corruption or torn tails introduced externally are caught before any new bytes are written.
+
 ## Two-prototype experiment
 
 Before choosing how to explain impact on deep and wide graphs and how to reconstruct history, two materially different designs were built and measured with [`prototypes/experiment.mjs`](https://github.com/phil8-li/open-evidence-graph/blob/main/prototypes/experiment.mjs).

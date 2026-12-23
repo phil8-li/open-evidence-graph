@@ -285,6 +285,46 @@ Before it returns, the migration replays every timeline that a view can read. Th
 
 The migrated view does not rebuild the lost dependencies from the older events, although for some nodes it could. A `reverify` event recorded after the restoration was given for a node that showed no inputs. Replaying it onto rebuilt edges would turn it into an approval that nobody gave.
 
+### Append-only ledger file adapter (EG-15)
+
+`open-evidence-graph/ledger-file` ([ledger-file.js](../ledger-file.js), [ledger-file.d.ts](../ledger-file.d.ts)) is an optional Node-only entry point. It alone imports `node:fs`, `node:crypto`, and `node:path`. The main entry ([index.js](../index.js)) and [src/](../src/) stay pure, synchronous, and browser-safe with zero `node:*` imports.
+
+**On-disk frame layout (`open-evidence-graph/ledger-file@1`).** Each record on disk is a self-delimiting binary frame:
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| `0..3` | 4 bytes | ASCII magic `"EGLF"` |
+| `4..7` | 4 bytes | Frame format version (`uint32be`, currently `1`) |
+| `8..15` | 8 bytes | Monotonic `sequence` (`uint64be`: `0` for baseline, `1..N` for commits) |
+| `16..19` | 4 bytes | UTF-8 JSON payload byte length `L` (`uint32be`, `1..64 MiB`) |
+| `20..23` | 4 bytes | Header checksum: first 4 bytes of `SHA-256(bytes 0..19)` |
+| `24..24+L-1` | `L` bytes | UTF-8 JSON body (`format`, `kind`, `sequence`, `previousHash`, payload) |
+| `24+L..24+L+31` | 32 bytes | Record checksum and hash: `SHA-256(bytes 0..24+L-1)` |
+
+Record `0` (`kind: 'baseline'`) stores `previousHash` as 64 zeroes and holds the validated `history@2` baseline snapshot, `shape`, and `checkpointInterval`. Each commit record (`kind: 'commit'`, `sequence >= 1`) chains `previousHash` to the previous record's 32-byte SHA-256 hash, stores `commitId` (or `null`), `contentHash` (`SHA-256` of canonicalized JSON over the normalized event inputs), `fromRevision`, `toRevision`, and `events`.
+
+**Write order and permissions.** Creation writes record `0` to a sibling temp file with owner-only mode `0o600`, calls `fchmod` + `fsync`, links it atomically into place (failing with `ledger file exists` if the target already exists), and best-effort `fsync`s the parent directory. Every `append` validates inputs, acquires the exclusive local lock file (`<path>.lock`, created with `O_CREAT | O_EXCL` and mode `0o600`, carrying `{ format, pid, token, createdAt }` and `fsync`ed), re-reads and verifies the ledger file from the open descriptor, validates `commitId` idempotency and `expectedSequence`, validates events with `appendHistory`, writes the full frame at `validBytes`, calls `fsync`, unlocks (verifying its own `token`), and then acknowledges.
+
+**Recovery rules.**
+
+- **Torn final commit record.** If the final commit record (`sequence >= 1`) was cut short at any byte offset `1 .. frameLength - 1` (while matching the expected header prefix and header checksum where present), `openLedgerFile` and all handle methods refuse with `torn ledger tail` and never silently drop or append over it. `inspectLedgerFile` reports `status: 'tornTail'` with `validBytes`, `droppedBytes`, and `droppedOffset`. Only an explicit `recoverLedgerFile(filePath, { mode: 'truncate' | 'ignore' })` call drops or ignores it and reports what was dropped (`'truncate'` truncates to `validBytes` and `fsync`s under the writer lock; `'ignore'` is read-only and leaves disk untouched).
+- **Corruption anywhere else.** Empty files, a torn or corrupt baseline record `0`, any bit flip in an intact record (including the final record, caught by the 4-byte header checksum or 32-byte frame SHA-256), any broken `previousHash` chain, any sequence mismatch or gap, invalid UTF-8/JSON/schema, duplicate `commitId` on disk, invalid event replay, or trailing non-frame garbage all refuse both `openLedgerFile` and `recoverLedgerFile` with `corrupt ledger file`. Recovery never modifies a corrupt file and never repairs by guessing.
+
+**Concurrency and stale locks.** Optimistic concurrency (`expectedSequence`) pairs with the exclusive local lock file. When two processes append concurrently at the same `expectedSequence`, the lock serializes them: one commits at `expectedSequence + 1` and the other reloads and sees `sequence conflict`, after which it can reload via `load()` and retry. If a writer is killed (`SIGKILL`) while holding `<path>.lock`, later writers time out with `ledger locked` rather than stealing the lock silently. `clearStaleLedgerLock` (and `recoverLedgerFile(..., { breakStaleLock: true })`) safely removes a lock under a short-lived recovery lock only when the recorded PID is dead on this host (`ESRCH`), when an empty/unreadable lock file is older than `staleAfterMs`, or when `force: true` is passed explicitly; an active lock refuses with `lock active`.
+
+**Idempotency.** Re-sending the same `commitId` with canonically identical events returns `{ committed: false, duplicate: true }` with the original commit metadata without appending a second record, even after a timeout following a successful `fsync` or after later commits have moved the head. Re-using a `commitId` with different events always fails with `commit conflict`.
+
+**Deterministic prefix replay.** `replayPrefix(maxSequence)` replays records `0..maxSequence` from disk and returns the exact state and `HistoryLedger` for that prefix. `verify()` checks every prefix `0..headSequence` against from-scratch recomputation from the baseline and runs `verifyHistoryLedger`.
+
+**What is not covered.**
+
+- Network file systems (NFS, SMB, FUSE) where `O_CREAT | O_EXCL` atomicity or `fsync` durability may not hold across hosts.
+- Disks, controllers, virtualization layers, or OS write caches that report `fsync` complete before bytes reach non-volatile media.
+- Multi-host concurrency: lock ownership and PID liveness checks (`kill(pid, 0)`) are local to one host.
+- OS PID recycling after a crash if an unrelated live process reuses the dead writer's PID (operator recovery uses `clearStaleLedgerLock(path, { force: true })`).
+- POSIX permission enforcement on Windows (where mode `0o600` does not set NTFS ACLs; the host must configure directory ACLs).
+- An adversary with owner-level write access who rewrites the entire file and recomputes every SHA-256 checksum and hash link.
+
 ### Explorer demo and scale bounds (EG-11, EG-12)
 
 `demo/` is a standalone local-first explorer: one HTML page, browser ESM that imports this package directly, and a static server bound to `127.0.0.1`. It has no build step and no network access. It shows a graph and a synchronized, keyboard-accessible list; a "Why affected?" panel with shortest witnesses, surviving grounded alternatives, tombstones and restoration history; and an as-of revision scrubber over a ledger. See [`demo/README.md`](../demo/README.md).

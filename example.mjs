@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import {
   appendHistory,
   applyChanges,
@@ -14,6 +17,7 @@ import {
   rewireInputs,
   validateSnapshot,
 } from './index.js'
+import { createLedgerFile, inspectLedgerFile, openLedgerFile } from './ledger-file.js'
 
 // 1. Core impact propagation (EG-01..EG-04)
 const node = (id, inputs = []) => ({ id, inputs, scope: 'demo', version: '1' })
@@ -223,4 +227,30 @@ try {
   applyChanges(mixedSnapshot, [{ scope: 'lab', id: 'mirrorFeed', kind: 'delete', from: '1' }])
 } catch (err) {
   console.log('deletion without evidence:', err.message)
+}
+
+// 10. Optional append-only ledger file adapter (EG-15)
+const tmpDir = mkdtempSync(join(tmpdir(), 'open-evidence-graph-example-'))
+try {
+  const filePath = join(tmpDir, 'lab.eglf')
+  const fileHandle = await createLedgerFile(filePath, lab)
+  const c1 = await fileHandle.append(
+    [{ type: 'change', changes: [{ scope: 'lab', id: 'data', from: '1', to: '2' }] }],
+    { expectedSequence: 0, commitId: 'example-commit-1' },
+  )
+  const retry = await fileHandle.append(
+    [{ type: 'change', changes: [{ scope: 'lab', id: 'data', from: '1', to: '2' }] }],
+    { expectedSequence: 0, commitId: 'example-commit-1' },
+  )
+  const reopened = await openLedgerFile(filePath)
+  const inspection = await inspectLedgerFile(filePath)
+  const verification = await reopened.verify()
+  console.log('ledger-file:', {
+    sequence: c1.sequence,
+    retryDuplicate: retry.duplicate,
+    status: inspection.status,
+    prefixesChecked: verification.prefixesChecked,
+  })
+} finally {
+  rmSync(tmpDir, { recursive: true, force: true })
 }

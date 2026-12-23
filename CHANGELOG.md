@@ -14,6 +14,15 @@ Not tagged, not published. Steps to upgrade are in [docs/MIGRATION.md](docs/MIGR
 
 ### Added
 
+- **EG-15: Optional append-only ledger file adapter (`open-evidence-graph/ledger-file`).**
+  - New Node-only subpath export (`ledger-file.js`, `ledger-file.d.ts`). The main entry point (`index.js`, `src/`) stays browser-safe with zero `node:*` imports and remains usable alone.
+  - Exports `LEDGER_FILE_FORMAT`, `createLedgerFile`, `openLedgerFile`, `inspectLedgerFile`, `recoverLedgerFile`, and `clearStaleLedgerLock`.
+  - Binary-framed local append-only format (`open-evidence-graph/ledger-file@1`) with monotonic sequence numbers, byte lengths, 4-byte header checksum, 32-byte SHA-256 record checksum/hash chain (`previousHash`), owner-only file permissions (`0o600`), and write -> `fsync` -> acknowledge ordering.
+  - Explicit recovery for a torn final commit record (`recoverLedgerFile` with `mode: 'truncate'` or `'ignore'`); `openLedgerFile` refuses torn tails (`torn ledger tail`) and corruption anywhere else refuses both open and recovery (`corrupt ledger file`) without modifying the file.
+  - Concurrency control via optimistic `expectedSequence` plus an exclusive `O_CREAT | O_EXCL` writer lock (`<path>.lock`) and safe stale-lock clearing (`clearStaleLedgerLock`).
+  - Idempotent commits via `commitId`: identical ID and content return `{ committed: false, duplicate: true }`; same ID with different content throws `commit conflict`.
+  - Deterministic prefix replay (`replayPrefix`) and full prefix/history verification (`verify`).
+  - Fixed error messages without caller data: `invalid path`, `invalid sequence`, `ledger file exists`, `ledger file not found`, `torn ledger tail`, `corrupt ledger file`, `sequence conflict`, `commit conflict`, `ledger locked`, `lock active`, `ledger io error`.
 - **EG-14: Evidence about single nodes.** A node can state `evidence: 'observed'`, `'unobserved'` or, on a tombstone, `'confirmedAbsent'`. One incomplete snapshot can now hold a removal that was confirmed independently, a part that nobody could read, and an alternative that is still certified. `complete` keeps its meaning, and a snapshot without the field gives the 0.2 result.
   - A `delete` change can carry `evidence: 'confirmedAbsent'` and is then accepted on an incomplete manifest. With it, `from: null` is accepted for a node whose version was not known.
   - A ledger `coverage` event can carry `evidence` for single nodes.

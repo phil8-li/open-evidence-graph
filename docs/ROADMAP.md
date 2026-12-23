@@ -1,6 +1,6 @@
 # Delivery sequence
 
-Reference baseline: EG-01 through EG-04 (`597447f`, tag `v0.1.0`). EG-05 through EG-07 were merged to `main` in `c232beb`. EG-08 through EG-13 were merged in `7600e52` and `3ec04fd`. Package version `0.2.0` covers EG-05 through EG-13; `0.3.0` covers EG-14b and EG-14. See [requirements](REQUIREMENTS.md) for the complete requirement-to-test matrix.
+Reference baseline: EG-01 through EG-04 (`597447f`, tag `v0.1.0`). EG-05 through EG-07 were merged to `main` in `c232beb`. EG-08 through EG-13 were merged in `7600e52` and `3ec04fd`. Package version `0.2.0` covers EG-05 through EG-13; `0.3.0` covers EG-14b, EG-14, and EG-15. See [requirements](REQUIREMENTS.md) for the complete requirement-to-test matrix.
 
 1. **EG-01..EG-04 | Core scoped impact** (implemented; verified locally on Node v26.8.2). Pure `impact(graph, changes)` with strict validation, iterative multi-source BFS, shortest witness `via`, and explicit `complete: false`.
 2. **EG-05 | Versioned edges** (implemented; verified locally on Node v26.8.2; CI passed on Node 22.12.0, 22 and 24 (ubuntu-latest, `3ec04fd`, 2026-12-23)). Separate `validateSnapshot(graph, changes?)` validating consumed input versions before propagating proposed changes, distinguishing `stale` vs. `unknownVersion` and `possibleImpact` vs. proven invalidity, with terminating `via` forest and seed `origin`.
@@ -14,12 +14,12 @@ Reference baseline: EG-01 through EG-04 (`597447f`, tag `v0.1.0`). EG-05 through
 10. **EG-13 | History ledger** (implemented; verified locally). Append-only ledger, as-of reconstruction, point comparison, correction replay, bit-for-bit verification.
 11. **EG-14b | Dependencies of a restored node** (implemented; verified locally). A tombstone records the dependencies of the deleted version, `restore` to that version reinstates them as approved, and every other return has unresolved lineage until `rewireInputs`. Ledgers recorded by 0.2 are migrated explicitly.
 12. **EG-14 | Evidence about single nodes** (implemented; verified locally). `evidence` on a node or on a removal lets one incomplete snapshot hold a confirmed deletion, an unseen part and a certified alternative. Compared with partition coverage in [architecture](ARCHITECTURE.md#evidence-about-single-nodes-eg-14).
+13. **EG-15 | Ledger storage adapter** (implemented; verified locally). Optional Node-only subpath `open-evidence-graph/ledger-file`: append-only binary-framed file with monotonic sequences, lengths, SHA-256 checksums, `previousHash` chain, `fsync` before ack, explicit torn-tail recovery, optimistic concurrency + exclusive lock with stale-lock recovery, idempotent `commitId` retries, and deterministic prefix replay.
 
 ## Open tickets
 
 Not started. Each needs its own failing reproduction before any code.
 
-- **EG-15 | Ledger storage adapter.** The ledger is in-memory JSON. Define an append-only file format with integrity checks and a documented recovery path.
 - **EG-16 | Explorer review pass.** Run the explorer with a screen reader and in Firefox and Safari; record the result. Add editing of a snapshot in the page.
 
 ## Release gate

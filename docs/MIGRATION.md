@@ -7,7 +7,7 @@
 | `0.1.0` | tag `v0.1.0` at `597447f` | EG-01..EG-04 |
 | `0.1.0` (unreleased) | `c232beb` on `main`, no tag | EG-05..EG-07 were merged without a version bump |
 | `0.2.0` | `3ec04fd` on `main`, no tag | EG-05..EG-13 |
-| `0.3.0` | not tagged yet | EG-14b, EG-14 |
+| `0.3.0` | not tagged yet | EG-14b, EG-14, EG-15 |
 
 `package.json` said `0.1.0` both at the tag and two commits later, with five more exports. `0.2.0` ends that ambiguity: the tag `v0.1.0` stays where it is, no history is rewritten, and everything after it is `0.2.0`. A maintainer creates the tag `v0.2.0` at release.
 
@@ -142,6 +142,41 @@ If you stored one of these keys as private metadata, or one of the keys of EG-14
 ### Fixtures
 
 [`test/eg-14-evidence.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-14-evidence.test.js). No earlier assertion changed for EG-14.
+
+## 0.2 to 0.3: optional append-only ledger file adapter (EG-15)
+
+This is an additive optional subpath export (`open-evidence-graph/ledger-file`). The main entry point (`open-evidence-graph`) is unchanged, stays browser-safe with zero `node:*` imports, and keeps its synchronous in-memory API usable alone.
+
+If you previously serialized a `HistoryLedger` with `JSON.stringify` and `writeFileSync`, move to the append-only file adapter to get crash durability, integrity checks, optimistic concurrency, and idempotent retries:
+
+~~~js
+import { createLedgerFile, openLedgerFile, recoverLedgerFile } from 'open-evidence-graph/ledger-file'
+
+const handle = await createLedgerFile('./lab.eglf', baseline)
+await handle.append(events, { expectedSequence: 0, commitId: 'commit-1' })
+
+// After restart, reopen and verify; recover explicitly only on `torn ledger tail`:
+try {
+  const reopened = await openLedgerFile('./lab.eglf')
+  const { ledger } = await reopened.load()
+} catch (err) {
+  if (err.message === 'torn ledger tail') {
+    await recoverLedgerFile('./lab.eglf', { mode: 'truncate', breakStaleLock: true })
+  }
+}
+~~~
+
+### New subpath exports
+
+From `'open-evidence-graph/ledger-file'`: `LEDGER_FILE_FORMAT`, `createLedgerFile`, `openLedgerFile`, `inspectLedgerFile`, `recoverLedgerFile`, `clearStaleLedgerLock`.
+
+### New fixed errors
+
+`invalid path`, `invalid sequence`, `ledger file exists`, `ledger file not found`, `torn ledger tail`, `corrupt ledger file`, `sequence conflict`, `commit conflict`, `ledger locked`, `lock active`, `ledger io error`.
+
+### Fixtures
+
+[`test/eg-15-ledger-file.test.js`](https://github.com/phil8-li/open-tools-r4/blob/main/test/eg-15-ledger-file.test.js). No earlier assertion changed for EG-15.
 
 ## 0.1 to 0.2: deletion and tombstones (EG-08)
 

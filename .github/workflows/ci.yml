@@ -42,6 +42,10 @@ jobs:
           npm pack --pack-destination "$WORK_DIR"
           TARBALL="$(ls "$WORK_DIR"/open-evidence-graph-*.tgz)"
 
+          # Verify packed files include the optional ledger-file subpath and core stays browser-safe.
+          tar -tzf "$TARBALL" | grep -q '^package/ledger-file\.js$'
+          tar -tzf "$TARBALL" | grep -q '^package/ledger-file\.d\.ts$'
+
           CONSUMER="$WORK_DIR/consumer"
           mkdir -p "$CONSUMER"
           cd "$CONSUMER"
@@ -56,9 +60,14 @@ jobs:
 
           npm install --no-audit --no-fund "$TARBALL"
 
+          # Main entry and src/ must not import node:* built-ins.
+          if grep -rn "node:" node_modules/open-evidence-graph/index.js node_modules/open-evidence-graph/src; then exit 1; fi
+
           cat > smoke.mjs <<'EOF'
           import assert from 'node:assert/strict'
-          import { writeFileSync } from 'node:fs'
+          import { mkdtempSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs'
+          import { tmpdir } from 'node:os'
+          import { join } from 'node:path'
           import {
             DEFAULT_EXPLAIN_LIMITS,
             appendHistory,
@@ -79,6 +88,14 @@ jobs:
             validateSnapshot,
             verifyHistoryLedger,
           } from 'open-evidence-graph'
+          import {
+            LEDGER_FILE_FORMAT,
+            clearStaleLedgerLock,
+            createLedgerFile,
+            inspectLedgerFile,
+            openLedgerFile,
+            recoverLedgerFile,
+          } from 'open-evidence-graph/ledger-file'
 
           const node = (id, inputs = []) => ({ id, inputs, scope: 'demo', version: '1' })
           const graph = {
@@ -295,6 +312,56 @@ jobs:
           altered.events[0].type = 'unknown'
           assert.throws(() => reconstructAsOf(altered, 3), { message: 'invalid ledger' })
 
+          // EG-15: optional append-only ledger file adapter.
+          const lfDir = mkdtempSync(join(tmpdir(), 'eg-15-smoke-'))
+          let lfState
+          let lfCommit
+          let lfDup
+          let lfRecords
+          let lfInspectOk
+          let lfInspectTorn
+          let lfRecover
+          let lfVerify
+          let lfClearLock
+          try {
+            const lfPath = join(lfDir, 'smoke.eglf')
+            const handle = await createLedgerFile(lfPath, vgraph)
+            assert.equal(LEDGER_FILE_FORMAT, 'open-evidence-graph/ledger-file@1')
+            lfCommit = await handle.append(
+              [{ type: 'change', changes: [{ scope: 'demo', id: 'data', from: '1', to: '2' }] }],
+              { expectedSequence: 0, commitId: 'smoke-c1' },
+            )
+            assert.equal(lfCommit.committed, true)
+            assert.equal(lfCommit.sequence, 1)
+            lfDup = await handle.append(
+              [{ type: 'change', changes: [{ scope: 'demo', id: 'data', from: '1', to: '2' }] }],
+              { expectedSequence: 0, commitId: 'smoke-c1' },
+            )
+            assert.equal(lfDup.duplicate, true)
+            await assert.rejects(
+              () => handle.append([{ type: 'reverify', id: 'plot' }], { expectedSequence: 0, commitId: 'smoke-c2' }),
+              { message: 'sequence conflict' },
+            )
+            const reopened = await openLedgerFile(lfPath)
+            lfState = await reopened.load()
+            lfRecords = await reopened.readRecords()
+            lfInspectOk = await inspectLedgerFile(lfPath)
+            lfVerify = await reopened.verify()
+            assert.equal(lfVerify.ok, true)
+            // Torn final record refused on open and recovered explicitly.
+            truncateSync(lfPath, statSync(lfPath).size - 5)
+            await assert.rejects(() => openLedgerFile(lfPath), { message: 'torn ledger tail' })
+            lfInspectTorn = await inspectLedgerFile(lfPath)
+            assert.equal(lfInspectTorn.status, 'tornTail')
+            lfRecover = await recoverLedgerFile(lfPath, { mode: 'truncate' })
+            assert.equal(lfRecover.recovered, true)
+            assert.equal(lfRecover.sequence, 0)
+            lfClearLock = await clearStaleLedgerLock(lfPath)
+            assert.equal(lfClearLock.cleared, false)
+          } finally {
+            rmSync(lfDir, { recursive: true, force: true })
+          }
+
           // Emit actual runtime JSON outputs as TypeScript object literals so tsc
           // performs non-tautological excess-property and missing-property checks.
           writeFileSync(
@@ -317,6 +384,15 @@ jobs:
               "  LifecycleVersionedGraph,",
               "  SnapshotValidationResult,",
               "} from 'open-evidence-graph'",
+              "import type {",
+              "  ClearStaleLockResult,",
+              "  LedgerCommitResult,",
+              "  LedgerFileInspection,",
+              "  LedgerFileState,",
+              "  LedgerFileVerification,",
+              "  LedgerRecordInfo,",
+              "  LedgerRecoveryResult,",
+              "} from 'open-evidence-graph/ledger-file'",
               `export const rt1: ImpactResult = ${JSON.stringify(r1)}`,
               `export const rt2: SnapshotValidationResult = ${JSON.stringify(r2)}`,
               `export const rt3: AlternativeEvaluationResult = ${JSON.stringify(r3)}`,
@@ -340,6 +416,15 @@ jobs:
               `export const ht3: HistoryComparison = ${JSON.stringify(comparison)}`,
               `export const ht4: CorrectionReplay = ${JSON.stringify(replay)}`,
               `export const ht5: HistoryVerification = ${JSON.stringify(verification)}`,
+              `export const lft1: LedgerFileState = ${JSON.stringify(lfState)}`,
+              `export const lft2: LedgerCommitResult = ${JSON.stringify(lfCommit)}`,
+              `export const lft3: LedgerCommitResult = ${JSON.stringify(lfDup)}`,
+              `export const lft4: readonly LedgerRecordInfo[] = ${JSON.stringify(lfRecords)}`,
+              `export const lft5: LedgerFileInspection = ${JSON.stringify(lfInspectOk)}`,
+              `export const lft6: LedgerFileInspection = ${JSON.stringify(lfInspectTorn)}`,
+              `export const lft7: LedgerRecoveryResult = ${JSON.stringify(lfRecover)}`,
+              `export const lft8: LedgerFileVerification = ${JSON.stringify(lfVerify)}`,
+              `export const lft9: ClearStaleLockResult = ${JSON.stringify(lfClearLock)}`,
               '',
             ].join('\n'),
           )
@@ -407,6 +492,22 @@ jobs:
             type Tombstone,
             type VersionedGraph,
           } from 'open-evidence-graph'
+          import {
+            LEDGER_FILE_FORMAT,
+            clearStaleLedgerLock,
+            createLedgerFile,
+            inspectLedgerFile,
+            openLedgerFile,
+            recoverLedgerFile,
+            type ClearStaleLockResult,
+            type LedgerCommitResult,
+            type LedgerFileHandle,
+            type LedgerFileInspection,
+            type LedgerFileState,
+            type LedgerFileVerification,
+            type LedgerRecordInfo,
+            type LedgerRecoveryResult,
+          } from 'open-evidence-graph/ledger-file'
 
           // 0.1.0 baseline consumer compatibility (mutable baseline types)
           const nodes: GraphNode[] = [
@@ -568,6 +669,40 @@ jobs:
           const inferredSeenLie: false | undefined = validateSnapshot(inferredSeen).affected[0]?.provenInvalid
           void [unproven, contradiction, seenProven, coverage, inferredSeenLie]
           void [badTombstone, unresolvedIds, rewired, rewiredAlt, notMigrated, upgraded]
+          // EG-15 types (including exactOptionalPropertyTypes undefined values)
+          const lfFormat: 'open-evidence-graph/ledger-file@1' = LEDGER_FILE_FORMAT
+          const checkLedgerFileTypes = async (): Promise<void> => {
+            const h: LedgerFileHandle = await createLedgerFile('x.eglf', lag, {
+              checkpointInterval: undefined,
+              shape: undefined,
+              lockTimeoutMs: undefined,
+            })
+            const h2: LedgerFileHandle = await openLedgerFile('x.eglf', { lockTimeoutMs: undefined })
+            const s: LedgerFileState = await h.load()
+            const c: LedgerCommitResult = await h2.append(events, {
+              expectedSequence: undefined,
+              commitId: undefined,
+              lockTimeoutMs: undefined,
+            })
+            const p: LedgerFileState = await h.replayPrefix(0)
+            const recs: readonly LedgerRecordInfo[] = await h.readRecords()
+            const ver: LedgerFileVerification = await h.verify()
+            const insp: LedgerFileInspection = await inspectLedgerFile('x.eglf')
+            const rec: LedgerRecoveryResult = await recoverLedgerFile('x.eglf', {
+              mode: undefined,
+              breakStaleLock: undefined,
+              staleAfterMs: undefined,
+              lockTimeoutMs: undefined,
+            })
+            const clr: ClearStaleLockResult = await clearStaleLedgerLock('x.eglf', {
+              staleAfterMs: undefined,
+              force: undefined,
+            })
+            // @ts-expect-error invalid recovery mode
+            await recoverLedgerFile('x.eglf', { mode: 'repair' })
+            void [lfFormat, s, c, p, recs, ver, insp, rec, clr]
+          }
+          void checkLedgerFileTypes
           void r1
           void r2
           void r3
