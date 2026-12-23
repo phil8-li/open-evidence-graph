@@ -147,13 +147,20 @@ If you stored one of these keys as private metadata, or one of the keys of EG-14
 
 This is an additive optional subpath export (`open-evidence-graph/ledger-file`). The main entry point (`open-evidence-graph`) is unchanged, stays browser-safe with zero `node:*` imports, and keeps its synchronous in-memory API usable alone.
 
-If you previously serialized a `HistoryLedger` with `JSON.stringify` and `writeFileSync`, move to the append-only file adapter to get crash durability, integrity checks, optimistic concurrency, and idempotent retries:
+If you previously serialized an in-memory `history@2` `HistoryLedger` with `JSON.stringify` and `writeFileSync`, convert it into a `ledger-file@1` file by creating from `storedLedger.baseline` with the same `shape` and `checkpointInterval`, then stripping the stored `revision` key from each event before calling `append`:
 
 ~~~js
 import { createLedgerFile, openLedgerFile, recoverLedgerFile } from 'open-evidence-graph/ledger-file'
 
-const handle = await createLedgerFile('./lab.eglf', baseline)
-await handle.append(events, { expectedSequence: 0, commitId: 'commit-1' })
+// Import an existing in-memory history@2 ledger (with no `migration` event):
+const handle = await createLedgerFile('./lab.eglf', storedLedger.baseline, {
+  shape: storedLedger.shape,
+  checkpointInterval: storedLedger.checkpointInterval,
+})
+if (storedLedger.events.length > 0) {
+  const inputs = storedLedger.events.map(({ revision: _rev, ...event }) => event)
+  await handle.append(inputs, { expectedSequence: 0, commitId: 'import-1' })
+}
 
 // After restart, reopen and verify; recover explicitly only on `torn ledger tail`:
 try {
@@ -166,6 +173,8 @@ try {
 }
 ~~~
 
+A migrated `history@1` ledger that holds a `{ type: 'migration', from: 'open-evidence-graph/history@1' }` event cannot be imported directly into `ledger-file@1` because `append` does not accept `migration` events; keep those ledgers in JSON, or start a new `ledger-file@1` file from the migrated head snapshot. Hard-linked ledger files (`nlink > 1`) are refused with `invalid path`; symlink aliases resolve to the target's real path and share its writer lock.
+
 ### New subpath exports
 
 From `'open-evidence-graph/ledger-file'`: `LEDGER_FILE_FORMAT`, `createLedgerFile`, `openLedgerFile`, `inspectLedgerFile`, `recoverLedgerFile`, `clearStaleLedgerLock`.
@@ -176,7 +185,7 @@ From `'open-evidence-graph/ledger-file'`: `LEDGER_FILE_FORMAT`, `createLedgerFil
 
 ### Fixtures
 
-[`test/eg-15-ledger-file.test.js`](https://github.com/phil8-li/open-tools-r4/blob/main/test/eg-15-ledger-file.test.js). No earlier assertion changed for EG-15.
+[`test/eg-15-ledger-file.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-15-ledger-file.test.js). No earlier assertion changed for EG-15.
 
 ## 0.1 to 0.2: deletion and tombstones (EG-08)
 

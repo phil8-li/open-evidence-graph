@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -808,7 +808,8 @@ test('EG-15 crash & restart: real child process SIGKILLed at every write step re
       import { openLedgerFile } from ${JSON.stringify(LEDGER_MODULE_URL)}
 
       const [filePath, step, commitId] = process.argv.slice(1)
-      const lockPath = filePath + '.lock'
+      const realFilePath = fs.realpathSync(filePath)
+      const lockPath = realFilePath + '.lock'
       const origOpen = fs.openSync
       const origWrite = fs.writeSync
       const origFsync = fs.fsyncSync
@@ -826,7 +827,7 @@ test('EG-15 crash & restart: real child process SIGKILLed at every write step re
         if (armed && p === lockPath && flags === 'wx') {
           lockFd = fd
           if (step === 'after-lock-open') process.kill(process.pid, 'SIGKILL')
-        } else if (armed && p === filePath && flags === 'r+') {
+        } else if (armed && p === realFilePath && flags === 'r+') {
           ledgerFd = fd
         }
         return fd
@@ -875,6 +876,7 @@ test('EG-15 crash & restart: real child process SIGKILLed at every write step re
     `
 
     const restartWorker = `
+      import fs from 'node:fs'
       import { clearStaleLedgerLock, inspectLedgerFile, openLedgerFile, recoverLedgerFile } from ${JSON.stringify(LEDGER_MODULE_URL)}
       const [filePath, commitId] = process.argv.slice(1)
 
@@ -895,17 +897,36 @@ test('EG-15 crash & restart: real child process SIGKILLed at every write step re
         staleLockCleared = cleared.cleared
       }
 
+      const ledgerIno = fs.statSync(filePath).ino
+      let ledgerFsyncsOnRetry = 0
+      const origFsync = fs.fsyncSync
+      fs.fsyncSync = function (fd) {
+        const res = origFsync.apply(this, arguments)
+        try {
+          if (fs.fstatSync(fd).ino === ledgerIno) ledgerFsyncsOnRetry++
+        } catch {
+          // ignore
+        }
+        return res
+      }
+
       const h = await openLedgerFile(filePath)
-      const res = await h.append(
-        [{ type: 'change', changes: [{ scope: 'lab', id: 'data', from: '1', to: '2' }] }],
-        { expectedSequence: 0, commitId },
-      )
+      let res
+      try {
+        res = await h.append(
+          [{ type: 'change', changes: [{ scope: 'lab', id: 'data', from: '1', to: '2' }] }],
+          { expectedSequence: 0, commitId },
+        )
+      } finally {
+        fs.fsyncSync = origFsync
+      }
       const verified = await h.verify()
       console.log(JSON.stringify({
         initialStatus: info.status,
         initialLocked: info.locked,
         staleLockCleared,
         droppedBytes,
+        ledgerFsyncsOnRetry,
         committed: res.committed,
         duplicate: res.duplicate,
         sequence: res.sequence,
@@ -930,6 +951,10 @@ test('EG-15 crash & restart: real child process SIGKILLed at every write step re
       assert.equal(out.sequence, 1, `step=${step} must end with commit at sequence 1`)
       assert.equal(out.headSequence, 1, `step=${step} must have exactly 1 commit (no duplicate)`)
       assert.equal(out.headRevision, 1, `step=${step} must have exactly 1 revision`)
+      assert.ok(
+        out.ledgerFsyncsOnRetry >= 1,
+        `step=${step} must fsync the ledger file before acknowledging retry`,
+      )
 
       if (step === 'after-lock-open' || step === 'after-lock-write') {
         assert.equal(out.initialStatus, 'ok')
@@ -1445,5 +1470,694 @@ test('EG-15 edge cases: already-open handle refuses torn tail on every method, s
     assert.equal(rec.recovered, true)
     assert.equal(rec.sequence, 1)
     assert.equal((await handle.load()).sequence, 1)
+  })
+})
+
+test('EG-15 R1-1 regression: two processes appending through symlink alias share one lock and lose zero commits; hard links are refused', async () => {
+  await withTempDir(async (dir) => {
+    const realFile = path.join(dir, 'ledger.eglf')
+    const symlinkFile = path.join(dir, 'alias.eglf')
+    const symlinkDir = path.join(dir, 'linked-dir')
+    const subDir = path.join(dir, 'real-dir')
+    fs.mkdirSync(subDir)
+    const nestedReal = path.join(subDir, 'nested.eglf')
+    fs.symlinkSync(subDir, symlinkDir)
+    const nestedViaLink = path.join(symlinkDir, 'nested.eglf')
+
+    await createLedgerFile(realFile, makeVersionedLab())
+    fs.symlinkSync(realFile, symlinkFile)
+
+    // createLedgerFile through a symlinked parent dir resolves to the canonical path
+    // and refuses duplicate creation via the other path.
+    await createLedgerFile(nestedViaLink, makeVersionedLab())
+    await assert.rejects(() => createLedgerFile(nestedReal, makeVersionedLab()), {
+      message: 'ledger file exists',
+    })
+    // Refuses creation on an existing symlink or dangling symlink.
+    await assert.rejects(() => createLedgerFile(symlinkFile, makeVersionedLab()), {
+      message: 'ledger file exists',
+    })
+    const dangling = path.join(dir, 'dangling.eglf')
+    fs.symlinkSync(path.join(dir, 'nonexistent.eglf'), dangling)
+    await assert.rejects(() => createLedgerFile(dangling, makeVersionedLab()), {
+      message: 'ledger file exists',
+    })
+
+    // Two real processes append 30 commits each: one via real path, one via symlink.
+    const worker = `
+      import { openLedgerFile } from ${JSON.stringify(LEDGER_MODULE_URL)}
+      const [filePath, tag, countStr] = process.argv.slice(1)
+      const count = Number(countStr)
+      const h = await openLedgerFile(filePath, { lockTimeoutMs: 10000 })
+      const acks = []
+      for (let i = 0; i < count; i++) {
+        const id = tag + '-' + i
+        const res = await h.append(
+          [{ type: 'declare', nodes: [{ scope: 'lab', id, version: '1', inputs: [] }] }],
+          { commitId: id },
+        )
+        acks.push({ commitId: id, sequence: res.sequence, hash: res.hash })
+      }
+      console.log(JSON.stringify(acks))
+    `
+    const [w1, w2] = await Promise.all([
+      spawnInlineNode(worker, [realFile, 'real', '30']),
+      spawnInlineNode(worker, [symlinkFile, 'sym', '30']),
+    ])
+    assert.equal(w1.code, 0, w1.stderr)
+    assert.equal(w2.code, 0, w2.stderr)
+    const acks = [...JSON.parse(w1.stdout.trim()), ...JSON.parse(w2.stdout.trim())]
+    assert.equal(acks.length, 60)
+    const seqs = new Set(acks.map((a) => a.sequence))
+    assert.equal(seqs.size, 60, 'every acknowledged commit must have a distinct sequence')
+
+    const info = await inspectLedgerFile(symlinkFile)
+    assert.equal(info.status, 'ok')
+    assert.equal(info.sequence, 60)
+    const hSym = await openLedgerFile(symlinkFile)
+    const records = await hSym.readRecords()
+    const recordHashes = new Set(records.map((r) => r.checksum))
+    for (const ack of acks) {
+      assert.equal(recordHashes.has(ack.hash), true, `acknowledged commit ${ack.commitId} missing`)
+    }
+    assert.equal((await hSym.verify()).ok, true)
+
+    // clearStaleLedgerLock and recoverLedgerFile through symlink act on the canonical lock/file.
+    const deadSymPid = spawnSync(process.execPath, ['-e', '0']).pid
+    const canonicalReal = fs.realpathSync(realFile)
+    fs.writeFileSync(
+      `${canonicalReal}.lock`,
+      JSON.stringify({
+        format: 'open-evidence-graph/ledger-lock@1',
+        pid: deadSymPid,
+        token: 'dead-sym',
+        createdAt: Date.now(),
+      }),
+      { mode: 0o600 },
+    )
+    const inspectedViaSym = await inspectLedgerFile(symlinkFile)
+    assert.equal(inspectedViaSym.locked, true)
+    assert.equal(inspectedViaSym.lockStale, true)
+    const clearedViaSym = await clearStaleLedgerLock(symlinkFile)
+    assert.equal(clearedViaSym.cleared, true)
+    assert.equal(fs.existsSync(`${canonicalReal}.lock`), false)
+
+    // Hard link refusal: once nlink > 1, every entry point and handle method refuses with 'invalid path'.
+    const hardLink = path.join(dir, 'hardlink.eglf')
+    fs.linkSync(realFile, hardLink)
+    const sizeBeforeHardlink = fs.statSync(realFile).size
+    await assert.rejects(() => openLedgerFile(realFile), { message: 'invalid path' })
+    await assert.rejects(() => openLedgerFile(hardLink), { message: 'invalid path' })
+    await assert.rejects(() => inspectLedgerFile(realFile), { message: 'invalid path' })
+    await assert.rejects(() => inspectLedgerFile(hardLink), { message: 'invalid path' })
+    await assert.rejects(() => recoverLedgerFile(realFile, { mode: 'truncate' }), {
+      message: 'invalid path',
+    })
+    await assert.rejects(() => recoverLedgerFile(hardLink, { mode: 'ignore' }), {
+      message: 'invalid path',
+    })
+    await assert.rejects(() => clearStaleLedgerLock(hardLink), { message: 'invalid path' })
+    await assert.rejects(() => hSym.load(), { message: 'invalid path' })
+    await assert.rejects(() => hSym.readRecords(), { message: 'invalid path' })
+    await assert.rejects(() => hSym.replayPrefix(0), { message: 'invalid path' })
+    await assert.rejects(() => hSym.verify(), { message: 'invalid path' })
+    await assert.rejects(
+      () =>
+        hSym.append([{ type: 'declare', nodes: [{ scope: 'lab', id: 'hl-x', version: '1', inputs: [] }] }], {
+          commitId: 'hl-c',
+        }),
+      { message: 'invalid path' },
+    )
+    assert.equal(fs.statSync(realFile).size, sizeBeforeHardlink)
+
+    // Removing the hard link restores normal operation.
+    fs.unlinkSync(hardLink)
+    assert.equal((await hSym.load()).sequence, 60)
+  })
+})
+
+test('EG-15 R1-2 regression: duplicate commit retry always fsyncs the ledger descriptor before acknowledging', async () => {
+  await withTempDir(async (dir) => {
+    const filePath = path.join(dir, 'dup-fsync.eglf')
+    const handle = await createLedgerFile(filePath, makeVersionedLab())
+    const ledgerIno = fs.statSync(filePath).ino
+    const ev = [{ type: 'change', changes: [{ scope: 'lab', id: 'data', from: '1', to: '2' }] }]
+
+    const origFsync = fs.fsyncSync
+    let failCount = 2
+    let successfulLedgerFsyncs = 0
+    fs.fsyncSync = function (fd) {
+      let isLedger = false
+      try {
+        isLedger = fs.fstatSync(fd).ino === ledgerIno
+      } catch {
+        isLedger = false
+      }
+      if (isLedger && failCount > 0) {
+        failCount--
+        throw Object.assign(new Error('EIO'), { code: 'EIO' })
+      }
+      const res = origFsync.apply(this, arguments)
+      if (isLedger) successfulLedgerFsyncs++
+      return res
+    }
+
+    try {
+      // Attempt 1: record written, fsync fails -> must reject with ledger io error.
+      await assert.rejects(() => handle.append(ev, { expectedSequence: 0, commitId: 'c-sync' }), {
+        message: 'ledger io error',
+      })
+      assert.equal(successfulLedgerFsyncs, 0)
+
+      // Attempt 2: duplicate detected on disk, fsync STILL fails -> must still reject, never ack!
+      await assert.rejects(() => handle.append(ev, { expectedSequence: 0, commitId: 'c-sync' }), {
+        message: 'ledger io error',
+      })
+      assert.equal(successfulLedgerFsyncs, 0)
+
+      // Attempt 3: duplicate detected, fsync succeeds -> acknowledged ONLY after successful fsync.
+      const ack = await handle.append(ev, { expectedSequence: 0, commitId: 'c-sync' })
+      assert.equal(ack.committed, false)
+      assert.equal(ack.duplicate, true)
+      assert.equal(ack.sequence, 1)
+      assert.equal(successfulLedgerFsyncs, 1)
+    } finally {
+      fs.fsyncSync = origFsync
+    }
+  })
+})
+
+test('EG-15 R1-3 regression: contiguous byte loss inside earlier record N-1 is always corrupt (never tornTail) and recovery never drops intact record N', async () => {
+  await withTempDir(async (dir) => {
+    const filePath = path.join(dir, 'splice.eglf')
+    const handle = await createLedgerFile(filePath, makeVersionedLab())
+    await handle.append(
+      [
+        {
+          type: 'declare',
+          nodes: [{ scope: 'lab', id: 'big', version: '1', inputs: [] }],
+          label: 'x'.repeat(1200),
+        },
+      ],
+      { expectedSequence: 0, commitId: 'c1' },
+    )
+    await handle.append(
+      [{ type: 'declare', nodes: [{ scope: 'lab', id: 'small', version: '1', inputs: [] }] }],
+      { expectedSequence: 1, commitId: 'c2' },
+    )
+    const records = await handle.readRecords()
+    const fullBytes = fs.readFileSync(filePath)
+    const rec1 = records[1]
+    const rec2Frame = fullBytes.subarray(records[2].offset)
+
+    // Remove contiguous runs of EVERY length 1..rec1.byteLength from inside record 1
+    // (both mid-payload and from the start of record 1's payload).
+    const spliceStart = rec1.offset + 200
+    const maxMidDelete = rec1.offset + rec1.byteLength - spliceStart
+    for (let delLen = 1; delLen <= maxMidDelete; delLen++) {
+      const damaged = Buffer.concat([
+        fullBytes.subarray(0, spliceStart),
+        fullBytes.subarray(spliceStart + delLen),
+      ])
+      fs.writeFileSync(filePath, damaged)
+      const info = await inspectLedgerFile(filePath)
+      assert.equal(
+        info.status,
+        'corrupt',
+        `deleting ${delLen} bytes inside record 1 must be corrupt, got ${info.status}`,
+      )
+    }
+
+    // Representative case where remaining < rec1.frameLength and intact record 2 follows:
+    // recoverLedgerFile must refuse and leave the file (including intact record 2) untouched.
+    const bigDelete = Math.min(maxMidDelete, rec2Frame.length + 100)
+    const spliced = Buffer.concat([
+      fullBytes.subarray(0, spliceStart),
+      fullBytes.subarray(spliceStart + bigDelete),
+    ])
+    fs.writeFileSync(filePath, spliced)
+    assert.equal(fs.readFileSync(filePath).includes(rec2Frame), true)
+    await assert.rejects(() => openLedgerFile(filePath), { message: 'corrupt ledger file' })
+    await assert.rejects(() => recoverLedgerFile(filePath, { mode: 'truncate' }), {
+      message: 'corrupt ledger file',
+    })
+    await assert.rejects(() => recoverLedgerFile(filePath, { mode: 'ignore' }), {
+      message: 'corrupt ledger file',
+    })
+    assert.deepEqual(fs.readFileSync(filePath), spliced)
+    assert.equal(fs.readFileSync(filePath).includes(rec2Frame), true)
+
+    // Even when record 2 is ALSO truncated after splicing record 1, raw control bytes
+    // from record 2's header inside record 1's payload must report corrupt, not tornTail.
+    const splicedAndTruncated = spliced.subarray(0, spliced.length - 50)
+    fs.writeFileSync(filePath, splicedAndTruncated)
+    assert.equal((await inspectLedgerFile(filePath)).status, 'corrupt')
+
+    // Corrupting partial payload prefix, control byte, invalid UTF-8, or partial trailer byte
+    // in a truncated final record must report corrupt, not tornTail.
+    const tornInPayload = Buffer.from(fullBytes.subarray(0, records[2].offset + 80))
+    tornInPayload[records[2].offset + 24] = 0x58 // 'X' instead of '{'
+    fs.writeFileSync(filePath, tornInPayload)
+    assert.equal((await inspectLedgerFile(filePath)).status, 'corrupt')
+
+    const tornBadTrailer = Buffer.from(fullBytes.subarray(0, fullBytes.length - 5))
+    tornBadTrailer[tornBadTrailer.length - 1] ^= 0xff
+    fs.writeFileSync(filePath, tornBadTrailer)
+    assert.equal((await inspectLedgerFile(filePath)).status, 'corrupt')
+
+    // Genuine torn tail with multi-byte UTF-8 characters cut at EVERY byte offset 1..frameLen-1
+    // must still be detected as tornTail (not misclassified as corrupt).
+    const utf8Path = path.join(dir, 'utf8-torn.eglf')
+    const uh = await createLedgerFile(utf8Path, makeVersionedLab())
+    await uh.append(
+      [
+        {
+          type: 'declare',
+          nodes: [{ scope: 'lab', id: 'u1', version: '1', inputs: [] }],
+          label: '中文标题-αβγ-🔬',
+        },
+      ],
+      { expectedSequence: 0, commitId: 'utf8-1' },
+    )
+    const uRecs = await uh.readRecords()
+    const uFull = fs.readFileSync(utf8Path)
+    const u0Len = uRecs[0].byteLength
+    const u1Len = uRecs[1].byteLength
+    for (let kept = 1; kept < u1Len; kept++) {
+      fs.writeFileSync(utf8Path, uFull.subarray(0, u0Len + kept))
+      const uInfo = await inspectLedgerFile(utf8Path)
+      assert.equal(uInfo.status, 'tornTail', `UTF-8 record cut at ${kept}/${u1Len} must be tornTail`)
+      assert.equal(uInfo.validBytes, u0Len)
+    }
+
+    // Zero-filled tail (EG15-R1-6 documented limit): reports corrupt; manual truncate to validBytes recovers.
+    for (const zLen of [1, 24, 300]) {
+      fs.writeFileSync(utf8Path, Buffer.concat([uFull, Buffer.alloc(zLen)]))
+      const zInfo = await inspectLedgerFile(utf8Path)
+      assert.equal(zInfo.status, 'corrupt')
+      assert.equal(zInfo.reason, 'invalidHeader')
+      assert.equal(zInfo.validBytes, uFull.length)
+      assert.equal(zInfo.corruptOffset, uFull.length)
+      await assert.rejects(() => recoverLedgerFile(utf8Path, { mode: 'truncate' }), {
+        message: 'corrupt ledger file',
+      })
+      fs.truncateSync(utf8Path, zInfo.validBytes)
+      assert.equal((await inspectLedgerFile(utf8Path)).status, 'ok')
+    }
+  })
+})
+
+test('EG-15 R1-4 regression: two-cleaner race with dead writer + dead cleaner locks never deletes a live writer lock; append/recover re-check lock token before mutating', async () => {
+  await withTempDir(async (dir) => {
+    const filePath = path.join(dir, 'cleaner-race.eglf')
+    await createLedgerFile(filePath, makeVersionedLab())
+    const realFile = fs.realpathSync(filePath)
+    const lockPath = `${realFile}.lock`
+    const recoverLockPath = `${realFile}.lock.recover`
+
+    const deadPid = spawnSync(process.execPath, ['-e', '0']).pid
+    const writeLock = (p, pid, token) =>
+      fs.writeFileSync(
+        p,
+        JSON.stringify({
+          format: 'open-evidence-graph/ledger-lock@1',
+          pid,
+          token,
+          createdAt: 0,
+        }),
+        { flag: 'wx', mode: 0o600 },
+      )
+
+    writeLock(lockPath, deadPid, 'dead-writer')
+    writeLock(recoverLockPath, deadPid, 'dead-cleaner')
+
+    // Interleaving: Cleaner A inspects dead-cleaner, pauses right before renameSync
+    // on recoverLockPath; Cleaner B reclaims dead-cleaner, acquires recoverLockPath,
+    // inspects dead-writer, and pauses right before renameSync on lockPath; Cleaner A
+    // resumes (must NOT delete B's live recovery lock!); B finishes clearing dead-writer;
+    // a LIVE-WRITER acquires lockPath; A then sees LIVE-WRITER and refuses without deleting it.
+    const cleanerScript = `
+      import fs from 'node:fs'
+      import { clearStaleLedgerLock } from ${JSON.stringify(LEDGER_MODULE_URL)}
+      const [role, filePath, realFile] = process.argv.slice(1)
+      const wait = (p) => {
+        const sab = new Int32Array(new SharedArrayBuffer(4))
+        const deadline = Date.now() + 5000
+        while (!fs.existsSync(p) && Date.now() < deadline) Atomics.wait(sab, 0, 0, 5)
+      }
+      const origRename = fs.renameSync
+      let pausedA = false
+      let pausedB = false
+      fs.renameSync = function (src, dst) {
+        if (role === 'A' && src === realFile + '.lock.recover' && !pausedA) {
+          pausedA = true
+          fs.writeFileSync(realFile + '.sA', '')
+          wait(realFile + '.goA')
+        }
+        if (role === 'B' && src === realFile + '.lock' && !pausedB) {
+          pausedB = true
+          fs.writeFileSync(realFile + '.sB', '')
+          wait(realFile + '.goB')
+        }
+        return origRename.apply(this, arguments)
+      }
+      try {
+        const res = await clearStaleLedgerLock(filePath)
+        console.log(JSON.stringify({ ok: res }))
+      } catch (err) {
+        console.log(JSON.stringify({ err: err.message }))
+      }
+    `
+
+    const waitAsync = async (p, timeoutMs = 5000) => {
+      const deadline = Date.now() + timeoutMs
+      while (!fs.existsSync(p)) {
+        if (Date.now() >= deadline) throw new Error(`barrier timeout: ${path.basename(p)}`)
+        await new Promise((r) => setTimeout(r, 5))
+      }
+    }
+
+    const pA = spawnInlineNode(cleanerScript, ['A', filePath, realFile])
+    await waitAsync(`${realFile}.sA`)
+    const pB = spawnInlineNode(cleanerScript, ['B', filePath, realFile])
+    await waitAsync(`${realFile}.sB`)
+    // Let A resume while B holds recoverLock and is paused before removing dead-writer.
+    fs.writeFileSync(`${realFile}.goA`, '')
+    await new Promise((r) => setTimeout(r, 50))
+    // Now let B finish removing dead-writer and release recoverLock.
+    fs.writeFileSync(`${realFile}.goB`, '')
+    const resB = await pB
+    assert.equal(resB.code, 0, resB.stderr)
+    const outB = JSON.parse(resB.stdout.trim())
+    assert.equal(outB.ok?.cleared, true)
+    assert.equal(outB.ok?.reason, 'deadProcess')
+
+    // Immediately place LIVE-WRITER lock if not already raced, then await A.
+    let livePlaced = false
+    try {
+      writeLock(lockPath, process.pid, 'LIVE-WRITER')
+      livePlaced = true
+    } catch {
+      livePlaced = false
+    }
+    const resA = await pA
+    assert.equal(resA.code, 0, resA.stderr)
+    const outA = JSON.parse(resA.stdout.trim())
+    if (livePlaced) {
+      // A must NEVER delete LIVE-WRITER's lock!
+      assert.equal(fs.existsSync(lockPath), true, 'live writer lock must remain on disk')
+      assert.equal(JSON.parse(fs.readFileSync(lockPath, 'utf8')).token, 'LIVE-WRITER')
+      assert.equal(outA.err, 'lock active')
+      fs.unlinkSync(lockPath)
+    } else {
+      assert.equal(outA.ok?.cleared, false)
+    }
+
+    // Second check: append re-checks its own lock token right before writing, and
+    // releaseLockFile never unlinks another owner's lock after a force-clear.
+    const handle = await openLedgerFile(filePath)
+    const sizeBefore = fs.statSync(realFile).size
+    const origOpen = fs.openSync
+    let hijacked = false
+    fs.openSync = function (p, flags) {
+      const fd = origOpen.apply(this, arguments)
+      if (!hijacked && p === realFile && flags === 'r+') {
+        hijacked = true
+        // Simulate an operator force-clearing the lock and a new writer taking it.
+        fs.unlinkSync(lockPath)
+        writeLock(lockPath, process.pid, 'NEW-OWNER-TOKEN')
+      }
+      return fd
+    }
+    try {
+      await assert.rejects(
+        () =>
+          handle.append([{ type: 'change', changes: [{ scope: 'lab', id: 'data', from: '1', to: '2' }] }], {
+            expectedSequence: 0,
+            commitId: 'stalled-writer',
+          }),
+        { message: 'ledger locked' },
+      )
+    } finally {
+      fs.openSync = origOpen
+    }
+    // Zero bytes written, and NEW-OWNER-TOKEN lock is untouched!
+    assert.equal(fs.statSync(realFile).size, sizeBefore)
+    assert.equal(fs.existsSync(lockPath), true)
+    assert.equal(JSON.parse(fs.readFileSync(lockPath, 'utf8')).token, 'NEW-OWNER-TOKEN')
+    fs.unlinkSync(lockPath)
+  })
+})
+
+test('EG-15 R1-5 regression: fsync order on create and recovery truncate, frame body integrity checks, release token check, and cleaner recovery-lock branches', async () => {
+  await withTempDir(async (dir) => {
+    // 1. Create must fsync the temp baseline file BEFORE linkSync, and fsync the parent dir AFTER linkSync.
+    const createPath = path.join(dir, 'create-sync.eglf')
+    const realDir = fs.realpathSync(dir)
+    const createOps = []
+    const origOpen = fs.openSync
+    const origWrite = fs.writeSync
+    const origFsync = fs.fsyncSync
+    const origLink = fs.linkSync
+    let tmpFd = null
+    let dirFd = null
+
+    fs.openSync = function (p, flags) {
+      const fd = origOpen.apply(this, arguments)
+      if (typeof p === 'string' && p.includes('.init.') && flags === 'wx') {
+        tmpFd = fd
+        createOps.push('open-tmp')
+      } else if (p === realDir && flags === 'r') {
+        dirFd = fd
+        createOps.push('open-dir')
+      }
+      return fd
+    }
+    fs.writeSync = function (fd) {
+      if (fd === tmpFd) createOps.push('write-tmp')
+      return origWrite.apply(this, arguments)
+    }
+    fs.fsyncSync = function (fd) {
+      if (fd === tmpFd) createOps.push('fsync-tmp')
+      if (fd === dirFd) createOps.push('fsync-dir')
+      return origFsync.apply(this, arguments)
+    }
+    fs.linkSync = function () {
+      createOps.push('link')
+      return origLink.apply(this, arguments)
+    }
+    try {
+      await createLedgerFile(createPath, makeVersionedLab())
+    } finally {
+      fs.openSync = origOpen
+      fs.writeSync = origWrite
+      fs.fsyncSync = origFsync
+      fs.linkSync = origLink
+    }
+    const writeTmpIdx = createOps.indexOf('write-tmp')
+    const fsyncTmpIdx = createOps.indexOf('fsync-tmp')
+    const linkIdx = createOps.indexOf('link')
+    const fsyncDirIdx = createOps.indexOf('fsync-dir')
+    assert.ok(writeTmpIdx >= 0 && fsyncTmpIdx > writeTmpIdx, `expected fsync-tmp after write-tmp: ${createOps}`)
+    assert.ok(linkIdx > fsyncTmpIdx, `expected link after fsync-tmp: ${createOps}`)
+    assert.ok(fsyncDirIdx > linkIdx, `expected fsync-dir after link: ${createOps}`)
+
+    // 2. Recovery truncate must call fsyncSync on the ledger fd AFTER ftruncateSync.
+    const recPath = path.join(dir, 'rec-sync.eglf')
+    const rh = await createLedgerFile(recPath, makeVersionedLab())
+    await rh.append([{ type: 'change', changes: [{ scope: 'lab', id: 'data', from: '1', to: '2' }] }], {
+      expectedSequence: 0,
+      commitId: 'r1',
+    })
+    fs.truncateSync(recPath, fs.statSync(recPath).size - 10)
+    const recIno = fs.statSync(recPath).ino
+    const recOps = []
+    const origTrunc = fs.ftruncateSync
+    fs.ftruncateSync = function (fd) {
+      if (fs.fstatSync(fd).ino === recIno) recOps.push('ftruncate')
+      return origTrunc.apply(this, arguments)
+    }
+    fs.fsyncSync = function (fd) {
+      const res = origFsync.apply(this, arguments)
+      try {
+        if (fs.fstatSync(fd).ino === recIno) recOps.push('fsync')
+      } catch {
+        // ignore
+      }
+      return res
+    }
+    try {
+      const rec = await recoverLedgerFile(recPath, { mode: 'truncate' })
+      assert.equal(rec.recovered, true)
+    } finally {
+      fs.ftruncateSync = origTrunc
+      fs.fsyncSync = origFsync
+    }
+    assert.deepEqual(recOps, ['ftruncate', 'fsync'])
+
+    // 3. Checksum-valid frames with tampered body.sequence, contentHash, fromRevision, toRevision.
+    const tamperPath = path.join(dir, 'tamper-body.eglf')
+    const th = await createLedgerFile(tamperPath, makeVersionedLab())
+    await th.append([{ type: 'change', changes: [{ scope: 'lab', id: 'data', from: '1', to: '2' }] }], {
+      expectedSequence: 0,
+      commitId: 't1',
+    })
+    const tRecs = await th.readRecords()
+    const tFull = fs.readFileSync(tamperPath)
+    const r0Bytes = tFull.subarray(0, tRecs[0].byteLength)
+    const validBody1 = JSON.parse(
+      tFull.subarray(tRecs[1].offset + 24, tRecs[1].offset + 24 + tRecs[1].payloadLength).toString('utf8'),
+    )
+
+    // 3a. body.sequence mismatch (header sequence = 1, body.sequence = 99)
+    fs.writeFileSync(
+      tamperPath,
+      Buffer.concat([r0Bytes, buildRawFrame(1, { ...validBody1, sequence: 99 }).frame]),
+    )
+    let tInfo = await inspectLedgerFile(tamperPath)
+    assert.equal(tInfo.status, 'corrupt')
+    assert.equal(tInfo.reason, 'sequenceMismatch')
+
+    // 3b. body.contentHash mismatch (valid 64-hex string, wrong hash)
+    fs.writeFileSync(
+      tamperPath,
+      Buffer.concat([r0Bytes, buildRawFrame(1, { ...validBody1, contentHash: 'a'.repeat(64) }).frame]),
+    )
+    tInfo = await inspectLedgerFile(tamperPath)
+    assert.equal(tInfo.status, 'corrupt')
+    assert.equal(tInfo.reason, 'checksumMismatch')
+
+    // 3c. body.fromRevision mismatch
+    fs.writeFileSync(
+      tamperPath,
+      Buffer.concat([r0Bytes, buildRawFrame(1, { ...validBody1, fromRevision: 2 }).frame]),
+    )
+    tInfo = await inspectLedgerFile(tamperPath)
+    assert.equal(tInfo.status, 'corrupt')
+    assert.equal(tInfo.reason, 'invalidPayload')
+
+    // 3d. body.toRevision mismatch
+    fs.writeFileSync(
+      tamperPath,
+      Buffer.concat([r0Bytes, buildRawFrame(1, { ...validBody1, toRevision: 5 }).frame]),
+    )
+    tInfo = await inspectLedgerFile(tamperPath)
+    assert.equal(tInfo.status, 'corrupt')
+    assert.equal(tInfo.reason, 'invalidPayload')
+
+    // 3e. Corrupted header checksum on a 24-byte truncated commit header (no payload bytes yet).
+    const hdrOnly = Buffer.from(tFull.subarray(0, tRecs[1].offset + 24))
+    hdrOnly[tRecs[1].offset + 21] ^= 0x01
+    fs.writeFileSync(tamperPath, hdrOnly)
+    tInfo = await inspectLedgerFile(tamperPath)
+    assert.equal(tInfo.status, 'corrupt')
+    assert.equal(tInfo.reason, 'checksumMismatch')
+
+    // 4. Cleaner recovery-lock branches:
+    // 4a. Active recovery lock (live PID) blocks clearStaleLedgerLock with 'ledger locked'.
+    const cleanerPath = path.join(dir, 'cleaner-branches.eglf')
+    await createLedgerFile(cleanerPath, makeVersionedLab())
+    const realCleaner = fs.realpathSync(cleanerPath)
+    const cLock = `${realCleaner}.lock`
+    const cRecoverLock = `${realCleaner}.lock.recover`
+    const deadCleanerTestPid = spawnSync(process.execPath, ['-e', '0']).pid
+    fs.writeFileSync(
+      cLock,
+      JSON.stringify({
+        format: 'open-evidence-graph/ledger-lock@1',
+        pid: deadCleanerTestPid,
+        token: 'dead-w',
+        createdAt: 0,
+      }),
+      { mode: 0o600 },
+    )
+    fs.writeFileSync(
+      cRecoverLock,
+      JSON.stringify({
+        format: 'open-evidence-graph/ledger-lock@1',
+        pid: process.pid,
+        token: 'live-cleaner',
+        createdAt: Date.now(),
+      }),
+      { mode: 0o600 },
+    )
+    await assert.rejects(() => clearStaleLedgerLock(cleanerPath), { message: 'ledger locked' })
+    assert.equal(fs.existsSync(cLock), true, 'dead writer lock must stay when cleaner cannot acquire recovery lock')
+    assert.equal(fs.existsSync(cRecoverLock), true, 'active recovery lock must remain untouched')
+
+    // 4b. Dead recovery lock (dead PID) is safely reclaimed so clearStaleLedgerLock clears the dead writer lock.
+    fs.writeFileSync(
+      cRecoverLock,
+      JSON.stringify({
+        format: 'open-evidence-graph/ledger-lock@1',
+        pid: deadCleanerTestPid,
+        token: 'dead-cleaner',
+        createdAt: 0,
+      }),
+      { mode: 0o600 },
+    )
+    const cleared = await clearStaleLedgerLock(cleanerPath)
+    assert.equal(cleared.cleared, true)
+    assert.equal(cleared.reason, 'deadProcess')
+    assert.equal(fs.existsSync(cLock), false)
+    assert.equal(fs.existsSync(cRecoverLock), false)
+
+    // 5. Release after force-clear during fsync (after commit succeeds) must NOT unlink new owner's lock.
+    const relPath = path.join(dir, 'release-token.eglf')
+    const relHandle = await createLedgerFile(relPath, makeVersionedLab())
+    const realRel = fs.realpathSync(relPath)
+    const relIno = fs.statSync(realRel).ino
+    const relLock = `${realRel}.lock`
+    let replacedDuringFsync = false
+    fs.fsyncSync = function (fd) {
+      const res = origFsync.apply(this, arguments)
+      try {
+        if (!replacedDuringFsync && fs.fstatSync(fd).ino === relIno) {
+          replacedDuringFsync = true
+          fs.unlinkSync(relLock)
+          fs.writeFileSync(
+            relLock,
+            JSON.stringify({
+              format: 'open-evidence-graph/ledger-lock@1',
+              pid: process.pid,
+              token: 'post-force-new-owner',
+              createdAt: Date.now(),
+            }),
+            { mode: 0o600 },
+          )
+        }
+      } catch {
+        // ignore
+      }
+      return res
+    }
+    try {
+      const committed = await relHandle.append(
+        [{ type: 'change', changes: [{ scope: 'lab', id: 'data', from: '1', to: '2' }] }],
+        { expectedSequence: 0, commitId: 'rel-1' },
+      )
+      assert.equal(committed.committed, true)
+    } finally {
+      fs.fsyncSync = origFsync
+    }
+    assert.equal(fs.existsSync(relLock), true, 'releaseLockFile must not delete a lock with another token')
+    assert.equal(JSON.parse(fs.readFileSync(relLock, 'utf8')).token, 'post-force-new-owner')
+    fs.unlinkSync(relLock)
+
+    // 6. R1-7 migration conversion snippet: importing an in-memory history@2 ledger works when stripping `revision`.
+    let memLedger = createHistoryLedger(makeVersionedLab(), { checkpointInterval: 4 })
+    memLedger = appendHistory(memLedger, [
+      { type: 'change', changes: [{ scope: 'lab', id: 'data', from: '1', to: '2' }] },
+      { type: 'reverify', id: 'plot' },
+    ])
+    const importedPath = path.join(dir, 'imported.eglf')
+    const ih = await createLedgerFile(importedPath, memLedger.baseline, {
+      shape: memLedger.shape,
+      checkpointInterval: memLedger.checkpointInterval,
+    })
+    const stripped = memLedger.events.map(({ revision: _rev, ...event }) => event)
+    await ih.append(stripped, { expectedSequence: 0, commitId: 'import-1' })
+    const loaded = await ih.load()
+    assert.deepEqual(loaded.ledger, memLedger)
   })
 })

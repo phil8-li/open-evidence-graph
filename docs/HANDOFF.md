@@ -86,6 +86,22 @@ The same mistakes were found in four more places and fixed with them: `applyDele
 
 The reviewer's own scripts were run again on the fixed package and report none of the six findings. The fixes have not had a second review.
 
+### Review of EG-15, round 1
+
+An independent reviewer from another model family reported three high, two medium, and two low findings on `open-evidence-graph/ledger-file`. All seven were reproduced and fixed, with minimized regression tests added to `test/eg-15-ledger-file.test.js`.
+
+| Finding | Severity | Outcome |
+| --- | --- | --- |
+| EG15-R1-1: writer lock derived from unresolved path string allowed symlink or hard-link aliases to take two locks and lose acknowledged commits | high | fixed: resolve canonical real path via `fs.realpathSync` across all entry points and handle methods; refuse hard-linked ledger files (`nlink > 1`) with `invalid path` |
+| EG15-R1-2: duplicate `commitId` retry acknowledged without `fsync`, so a retry after a failed `fsync` or crash between write and `fsync` could acknowledge unsynced bytes | high | fixed: call `fs.fsyncSync(fd)` before returning duplicate result and throw `ledger io error` on failure |
+| EG15-R1-3: missing contiguous bytes inside earlier record `N-1` caused `remaining < frameLength` and reported `tornTail`, allowing recovery to drop intact acknowledged record `N` | high | fixed: scan leftover bytes for any later complete checksum-valid frame and validate partial payload prefix/UTF-8/control bytes and partial trailer before reporting `tornTail` |
+| EG15-R1-4: unguarded `unlinkSync` on a stale recovery lock allowed two cleaners to race and delete a live writer's lock | medium | fixed: atomic `renameSync` to a unique claim path + `(dev, ino, token)` verification with `linkSync` restore if replaced; writers also re-verify lock `(dev, ino, token)` before writing/truncating |
+| EG15-R1-5: 10 of 17 single-fault mutants survived `test/eg-15-ledger-file.test.js` | medium | fixed: added tests catching all 16 real-fault mutants plus 3 new mutants (19/19 caught); described `verify()`'s internal prefix cross-check accurately without overclaiming |
+| EG15-R1-6: boundary-aligned truncation and zero-filled power-loss tails not documented under "What is not covered" | low | fixed: documented both limits, host `(sequence, headHash)` check, and manual operator recovery in `docs/ARCHITECTURE.md` |
+| EG15-R1-7: `docs/MIGRATION.md` lacked a working stored-`HistoryLedger` conversion snippet and linked to `open-tools-r4` | low | fixed: added working `revision`-stripping conversion snippet, noted `migration`-event exclusion, fixed link to `open-evidence-graph` |
+
+The fixes have not had a second review yet.
+
 ## Residual risks and known limitations
 
 - **The largest generation.** An edge or a tombstone may claim `Number.MAX_SAFE_INTEGER - 1`. A node that comes back then gets the largest safe integer, and the next call refuses that snapshot with `invalid node`. 0.2 did the same, and a test pins it. It needs a hand-written claim.
@@ -100,7 +116,7 @@ The reviewer's own scripts were run again on the fixed package and report none o
 - **The standard shape records no approvals.** An applied update or restoration leaves nothing to flag in a standard snapshot or ledger (F2). Use the versioned or alternatives shape when approvals must be tracked.
 - **`provenInvalid` is about the declared derivation, not the artifact's content.** It says the recorded inputs cannot all exist. It does not say the artifact is wrong.
 - **Corrections are order-sensitive.** Each correction must leave a history that replays, so a dependent event has to be corrected before the event it depends on. The failure is a fixed `invalid correction` with no hint about which later event broke.
-- **Ledger cost.** `appendHistory` copies the event list, so appending one event at a time to a long ledger is quadratic in total. Reconstruction of one point costs O(V + E) for the evaluation regardless of how few events changed. The in-memory ledger stays usable alone; optional local file persistence is in `open-evidence-graph/ledger-file` (EG-15), which re-scans the file on each `load`/`append` and is intended for local single-host filesystems (not NFS/SMB/FUSE or disks that lie about `fsync`).
+- **Ledger cost and file adapter limits.** `appendHistory` copies the event list, so appending one event at a time to a long ledger is quadratic in total. Reconstruction of one point costs O(V + E) for the evaluation regardless of how few events changed. The in-memory ledger stays usable alone; optional local file persistence is in `open-evidence-graph/ledger-file` (EG-15), which re-scans the file on each `load`/`append`, refuses hard-linked ledger files (`nlink > 1`), and is intended for local single-host filesystems (not NFS/SMB/FUSE or disks that lie about `fsync`). Boundary-aligned whole-record truncation opens as `ok` at the earlier sequence unless the host compares `(sequence, headHash)` against an external record, and zero-filled tails after power loss report `corrupt` and require manual operator inspection and truncation to `validBytes`.
 - **Unresolved feedback loops in `evaluateAlternatives`.** Under least-fixed-point grounding, a cycle with no grounded way in is flagged (`unresolvedCycle`) even with no change and all edges matching, whereas `validateSnapshot` calls those edges clean. Callers with intentional feedback loops must ground or break them.
 - **Proposed reversion (`A2 -> A1`) in `validateSnapshot`** still flags the edge as stale: a version label does not prove the content went back.
 - **`explainImpact` is exhaustive only for simple paths in the supplied snapshot**, and only when `truncated` is `false`. Raising the budgets on deep or dense graphs can still materialize a lot of path data; that is the caller's decision and is reported in `stats`.

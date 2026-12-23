@@ -200,9 +200,12 @@ export type LedgerFileHandle = {
   /** Read and verify all records from disk and return the reconstructed ledger. */
   readonly load: () => Promise<LedgerFileState>
   /**
-   * Atomically append one or more history events. Acquires the exclusive writer
-   * lock, checks `commitId` idempotency and `expectedSequence`, writes the
-   * chained record, calls `fsync`, unlocks, and acknowledges.
+   * Atomically append one or more history events. Resolves symlinks to the
+   * canonical file path, refuses hard-linked ledger files (`invalid path`),
+   * acquires the exclusive writer lock, checks `commitId` idempotency (calling
+   * `fsync` before acknowledging duplicates) and `expectedSequence`, re-checks
+   * lock ownership, writes the chained record, calls `fsync`, unlocks, and
+   * acknowledges.
    */
   readonly append: (
     events: readonly HistoryEventInput[],
@@ -216,8 +219,10 @@ export type LedgerFileHandle = {
   /** Return verified framing and chain metadata for every record in the file. */
   readonly readRecords: () => Promise<readonly LedgerRecordInfo[]>
   /**
-   * Verify file integrity and compare every prefix `0..headSequence` against a
-   * from-scratch recomputation from the baseline.
+   * Verify on-disk frame integrity (headers, SHA-256 checksums, hash chain,
+   * sequences, and schemas), cross-check incremental per-commit replay against
+   * batch prefix replay and full-ledger as-recorded reconstruction for every
+   * prefix `0..headSequence`, and run `verifyHistoryLedger`.
    */
   readonly verify: () => Promise<LedgerFileVerification>
 }
