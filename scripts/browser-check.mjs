@@ -263,7 +263,7 @@ async function run(name) {
     const stops = []
     for (let i = 0; i < 150; i++) {
       await page.keyboard.press(TAB)
-      const stop = await page.evaluate(() => {
+      const look = () => page.evaluate(() => {
         const node = document.activeElement
         if (node === document.body || node === document.documentElement) return null
         const ring = node.querySelector(':scope > .gnode__ring')
@@ -276,6 +276,9 @@ async function run(name) {
           last: node.matches('footer a'),
         }
       })
+      let stop = await look()
+      // WebKit on Linux scrolls to the new stop a moment after the key. One that never arrives still fails.
+      for (const end = Date.now() + 1000; stop !== null && !stop.onScreen && Date.now() < end; stop = await look()) await settle(25)
       if (stop === null) break
       stops.push(stop)
       if (stop.last) break
