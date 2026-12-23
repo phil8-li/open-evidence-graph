@@ -13,7 +13,7 @@
     "node": ">=22.12.0"
   },
   "scripts": {
-    "test": "node index.test.js",
+    "test": "node --test index.test.js \"test/*.test.js\"",
     "example": "node example.mjs",
     "bench": "node bench.mjs"
   },
