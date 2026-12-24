@@ -1,9 +1,8 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { performance } from 'node:perf_hooks'
 import test from 'node:test'
 import {
   appendHistory,
@@ -1102,7 +1101,26 @@ test('EG-OPUS-06b: coverage evidence:null withdraws observed from a live node an
   assert.deepEqual(pt.impact.fresh, [])
 })
 
-test('EG-R1-04 / EG-OPUS-07: 2,000-node / 5,000-event appends stay under 250 ms across evicted cache, deserialized ledger, and ledger-file', async () => {
+test('EG-R1-04 / EG-OPUS-07: 2,000-node / 5,000-event appends reuse pinned head and verified prefix cache across evicted cache, deserialized ledger, and ledger-file', async () => {
+  const { _replayStats } = await import('../src/history.js')
+  const countJsonParses = async (fn) => {
+    const orig = JSON.parse
+    let count = 0
+    JSON.parse = function (...args) {
+      const parsed = orig.apply(this, args)
+      if (parsed !== null && typeof parsed === 'object' && (parsed.kind === 'baseline' || parsed.kind === 'commit')) {
+        count++
+      }
+      return parsed
+    }
+    try {
+      const value = await fn()
+      return { count, value }
+    } finally {
+      JSON.parse = orig
+    }
+  }
+
   const N = 2000
   const E = 5000
   const nodes = [alt('p0'), alt('p1')]
@@ -1126,47 +1144,45 @@ test('EG-R1-04 / EG-OPUS-07: 2,000-node / 5,000-event appends stay under 250 ms 
   }
 
   // 1. After reading 20 distinct historical revisions (rotating the 16-slot cache),
-  // appending to head must not lose head state or replay 5,000 events.
+  // appending to head must reuse the pinned head snapshot (0 prior events replayed).
   for (let r = 100; r <= 2000; r += 100) reconstructAsOf(ledger, r)
   const evAfterEvict = nextEv()
-  const tEvict0 = performance.now()
+  _replayStats.eventsReplayed = 0
   const afterEvict = appendHistory(ledger, [evAfterEvict])
-  const evictMs = performance.now() - tEvict0
   assert.equal(afterEvict.events.length, E + 1)
+  assert.equal(_replayStats.eventsReplayed, 0, 'pinned head snapshot must avoid replaying prior events after cache eviction')
 
-  // 2. Appending to a deserialized JSON ledger at 2k nodes / 5k events.
+  // 2. Appending to a deserialized JSON ledger skips writing intermediate checkpoints.
   const serialized = JSON.stringify(afterEvict)
   const parsed = JSON.parse(serialized)
   const evDeser = nextEv()
-  const tDeser0 = performance.now()
+  _replayStats.checkpointsStored = 0
   const afterDeser = appendHistory(parsed, [evDeser])
-  const deserMs = performance.now() - tDeser0
   assert.equal(afterDeser.events.length, E + 2)
+  assert.equal(_replayStats.checkpointsStored, 0, 'deserialized append must not serialize wasted intermediate checkpoints')
 
-  // 3. ledger-file handle.append on a 2k-node / 5k-event file, plus external
-  // concurrent append and external bit-flip detection.
+  // 3. ledger-file handle.append on a 2k-node / 5k-event file uses the verified
+  // prefix cache (0 records parsed on warm hit, 1 record parsed on external delta),
+  // and still catches external bit-flips immediately.
   const dir = mkdtempSync(join(tmpdir(), 'eg-r1-04-'))
-  let lfMedianMs
   try {
     const filePath = join(dir, 'perf.eglf')
     const h1 = await createLedgerFile(filePath, base)
     await h1.append(seedEvents, { expectedSequence: 0, commitId: 'seed' })
     let seq = 1
     let lfV = E + 1
-    const times = []
     for (let k = 0; k < 3; k++) {
       const ev = ch(upd('p0', String(lfV), String(lfV + 1)))
       lfV++
-      const t0 = performance.now()
-      const res = await h1.append([ev], { expectedSequence: seq, commitId: `c-${k}` })
-      times.push(performance.now() - t0)
+      const { count, value: res } = await countJsonParses(() =>
+        h1.append([ev], { expectedSequence: seq, commitId: `c-${k}` }),
+      )
       assert.equal(res.committed, true)
+      assert.equal(count, 0, `warm ledger-file append #${k} must reuse verified prefix cache (0 records parsed)`)
       seq = res.headSequence
     }
-    times.sort((a, b) => a - b)
-    lfMedianMs = times[1]
 
-    // External concurrent append via a second handle is seen incrementally by h1.
+    // External concurrent append via a second handle is seen incrementally by h1 (only 1 new record parsed).
     const h2 = await openLedgerFile(filePath)
     const extEv = ch(upd('p0', String(lfV), String(lfV + 1)))
     lfV++
@@ -1174,7 +1190,10 @@ test('EG-R1-04 / EG-OPUS-07: 2,000-node / 5,000-event appends stay under 250 ms 
     seq++
     const followEv = ch(upd('p0', String(lfV), String(lfV + 1)))
     lfV++
-    const resAfterExt = await h1.append([followEv], { expectedSequence: seq, commitId: 'after-ext' })
+    const { count: deltaParses, value: resAfterExt } = await countJsonParses(() =>
+      h1.append([followEv], { expectedSequence: seq, commitId: 'after-ext' }),
+    )
+    assert.equal(deltaParses, 1, 'incremental delta scan must parse only the 1 externally appended record')
     assert.equal(resAfterExt.headSequence, seq + 1)
     assert.equal(reconstructAsOf(resAfterExt.ledger, resAfterExt.headRevision).snapshot.nodes[0].version, String(lfV))
 
@@ -1189,10 +1208,291 @@ test('EG-R1-04 / EG-OPUS-07: 2,000-node / 5,000-event appends stay under 250 ms 
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
 
-  assert.ok(evictMs < 250, `cache-evicted append took ${evictMs.toFixed(1)} ms (limit 250 ms)`)
-  assert.ok(deserMs < 250, `deserialized append took ${deserMs.toFixed(1)} ms (limit 250 ms)`)
-  assert.ok(lfMedianMs < 250, `ledger-file append median took ${lfMedianMs.toFixed(1)} ms (limit 250 ms)`)
+test('EG-A1-05: integrity block alone detects accidental damage only; tail drop and stripped integrity require expectedDigest and expectedHead', () => {
+  let l = createHistoryLedger(graph([alt('page'), alt('approval', [all('page')])]), { integrity: true })
+  l = appendHistory(l, [ch(upd('page', '1', '2')), ch(upd('page', '2', '3'))])
+  const trustedDigest = computeLedgerDigest(l)
+  const trustedHead = l.events.length
+
+  // Documented limit 1: popping the last event together with its eventDigest and resetting headDigest
+  // passes self-consistency without external expectations, and is caught with expectedDigest/expectedHead.
+  const truncated = json(l)
+  truncated.events.pop()
+  truncated.integrity.eventDigests.pop()
+  truncated.integrity.headDigest = truncated.integrity.eventDigests.at(-1)
+  assert.deepEqual(verifyHistoryLedger(truncated).ok, true)
+  assert.deepEqual(verifyHistoryLedger(truncated).integrityOk, true)
+  const checkTrunc = verifyHistoryLedger(truncated, { expectedDigest: trustedDigest, expectedHead: trustedHead })
+  assert.equal(checkTrunc.ok, false)
+  assert.equal(checkTrunc.integrityOk, false)
+
+  // Documented limit 2: popping the last event and deleting the integrity block
+  // passes without external expectations, and is caught with expectedDigest/expectedHead.
+  const stripped = json(l)
+  stripped.events.pop()
+  delete stripped.integrity
+  assert.equal(verifyHistoryLedger(stripped).ok, true)
+  const checkStrip = verifyHistoryLedger(stripped, { expectedDigest: trustedDigest, expectedHead: trustedHead })
+  assert.equal(checkStrip.ok, false)
+  assert.equal(checkStrip.integrityOk, false)
+})
+
+test('EG-A1-07: single-group changed node with satisfied any-of group and stale alternative reports proposedChange without staleEdge in reasons', () => {
+  const g = graph([
+    alt('n0'),
+    alt('n1', [], { version: '2' }),
+    alt('n2', [any(edge('n1', '1'), edge('n0', '1'))], { version: '2' }),
+  ])
+  const res = evaluateAlternatives(g, [upd('n2', '2', '3')])
+  assert.equal(res.staleEdges.length, 1)
+  assert.equal(res.staleEdges[0].from, 'n1')
+  const n2 = res.affected.find((a) => a.id === 'n2')
+  assert.deepEqual(n2.reasons, ['proposedChange'])
+  assert.deepEqual(n2.unsatisfiedGroups, [])
+  assert.equal(n2.via, null)
+  assert.equal(n2.origin, null)
+})
+
+test('EG-A1-08: direct regression and countable cache tests covering every 0.4 behavior', async () => {
+  const { _cacheInfo, _replayStats } = await import('../src/history.js')
+
+  // 1. regainVisibility at another version lapses under strictApprovals (starting from unknown version).
+  {
+    const base = graph(
+      [alt('page', [], { version: null }), alt('approval', [all(edge('page', '1'))])],
+      { complete: false, strictApprovals: true },
+    )
+    const afterRegain = applyChanges(base, [regain('page', '2')])
+    assert.equal(afterRegain.nodes[1].groups[0].inputs[0].lapsed, true)
+    const ev = evaluateAlternatives({ ...afterRegain, complete: true })
+    assert.equal(ev.staleEdges[0].lapsed, true)
+    assert.equal(ev.affected[0].approvalInvalidated, true)
+  }
+
+  // 2. Versioned shape lapses through applyChanges (update, loseVisibility, regainVisibility).
+  {
+    let s = graph([ver('page'), ver('approval', ['page'])], { strictApprovals: true })
+    s = applyChanges(s, [upd('page', '1', '2')])
+    s = applyChanges(s, [upd('page', '2', '1')])
+    const res = validateSnapshot(s)
+    assert.equal(res.staleEdges[0].lapsed, true)
+    assert.equal(res.affected[0].approvalInvalidated, true)
+
+    let s2 = graph([ver('page', [], { version: null }), ver('approval', [edge('page', '1')])], {
+      complete: false,
+      strictApprovals: true,
+    })
+    s2 = applyChanges(s2, [regain('page', '2')])
+    assert.equal(s2.nodes[1].inputs[0].lapsed, true)
+  }
+
+  // 3. Recorded reverify clears `lapsed: true` in applyRecordedReverifyInPlace (both explicit approved and derived after correction).
+  {
+    let l = createHistoryLedger(graph([alt('page'), alt('other'), alt('approval', [all('page')])]), {
+      strictApprovals: true,
+    })
+    l = appendHistory(l, [
+      ch(upd('other', '1', '2')),
+      ch(upd('page', '1', '2')),
+      { type: 'reverify', id: 'approval', approved: [{ id: 'page', consumedVersion: '2', consumedGeneration: 0 }] },
+    ])
+    // Explicit recorded `approved` on replay from deserialized JSON clears lapsed.
+    const r3 = reconstructAsOf(json(l), 3)
+    assert.deepEqual(r3.impact.fresh, ['page', 'other', 'approval'])
+    assert.equal(r3.snapshot.nodes[2].groups[0].inputs[0].lapsed, undefined)
+    // Derived `approved` after an unrelated correction also clears lapsed.
+    const stripped = json(l)
+    delete stripped.events[2].approved
+    const c = appendHistory(stripped, [{ type: 'correction', corrects: 1, replacement: null }])
+    const r4 = reconstructAsOf(c, 4)
+    assert.deepEqual(r4.impact.fresh, ['page', 'other', 'approval'])
+    assert.equal(r4.snapshot.nodes[2].groups[0].inputs[0].lapsed, undefined)
+  }
+
+  // 4. Replacement reverify inside a correction locks in what it approved at that correction's timeline.
+  {
+    let l = createHistoryLedger(graph([alt('page'), alt('other'), alt('approval', [all('page')])]))
+    l = appendHistory(l, [
+      ch(upd('page', '1', '2')),
+      ch(upd('other', '1', '2')),
+      { type: 'correction', corrects: 2, replacement: { type: 'reverify', id: 'approval' } },
+    ])
+    assert.deepEqual(reconstructAsOf(l, 3).impact.fresh, ['page', 'other', 'approval'])
+    const l2 = appendHistory(l, [{ type: 'correction', corrects: 1, replacement: ch(upd('page', '1', '3')) }])
+    const p4 = reconstructAsOf(l2, 4)
+    assert.equal(p4.snapshot.nodes[2].groups[0].inputs[0].consumedVersion, '2')
+    assert.deepEqual(p4.impact.fresh, ['page', 'other'])
+    assert.deepEqual(p4.impact.possibleImpact, ['approval'])
+  }
+
+  // 5. `observed` drops when ONLY version changes (same generation, same groups).
+  {
+    let l = createHistoryLedger(graph([alt('page')], { complete: false }))
+    l = appendHistory(l, [
+      ch(upd('page', '1', '2')),
+      { type: 'coverage', complete: false, evidence: [{ id: 'page', evidence: 'observed' }] },
+    ])
+    assert.deepEqual(reconstructAsOf(l, 2).impact.fresh, ['page'])
+    const c = replayCorrections(l, [{ corrects: 1, replacement: ch(upd('page', '1', '3')) }])
+    const p3 = reconstructAsOf(c.ledger, 3)
+    assert.equal(p3.snapshot.nodes[0].version, '3')
+    assert.equal(p3.snapshot.nodes[0].evidence, undefined)
+    assert.deepEqual(p3.impact.fresh, [])
+  }
+
+  // 6. `observed` drops when ONLY generation changes (same version '1', same groups []).
+  {
+    let l = createHistoryLedger(graph([alt('page'), alt('other')], { complete: false }))
+    l = appendHistory(l, [
+      { type: 'rewire', id: 'other', groups: [] },
+      ch(del('page', '1', { evidence: 'confirmedAbsent' })),
+      ch(restore('page', '1')),
+      { type: 'coverage', complete: false, evidence: [{ id: 'page', evidence: 'observed' }] },
+    ])
+    assert.equal(reconstructAsOf(l, 4).snapshot.nodes[0].generation, 1)
+    assert.deepEqual(reconstructAsOf(l, 4).impact.fresh, ['page'])
+    // Correct r1 so `other` claims consumedGeneration 5 on `page`; restore now produces generation 6 with same v1 and groups [].
+    const c = replayCorrections(l, [
+      { corrects: 1, replacement: { type: 'rewire', id: 'other', groups: [all(edge('page', '1', { consumedGeneration: 5 }))] } },
+    ])
+    const p5 = reconstructAsOf(c.ledger, 5)
+    assert.equal(p5.snapshot.nodes[0].version, '1')
+    assert.equal(p5.snapshot.nodes[0].generation, 6)
+    assert.equal(p5.snapshot.nodes[0].evidence, undefined)
+    assert.deepEqual(p5.impact.fresh, [])
+  }
+
+  // 7. Unrecorded / legacy `observed` is dropped when correction changes node state OR when derivation fails.
+  {
+    const base = createHistoryLedger(graph([alt('page')], { complete: false }))
+    const crafted = json(base)
+    crafted.events = [
+      { revision: 1, type: 'change', changes: [upd('page', '99', '2')] },
+      { revision: 2, type: 'coverage', complete: false, evidence: [{ id: 'page', evidence: 'observed' }] },
+      { revision: 3, type: 'correction', corrects: 1, replacement: null },
+    ]
+    const p3 = reconstructAsOf(crafted, 3)
+    assert.equal(p3.snapshot.nodes[0].evidence, undefined)
+    assert.deepEqual(p3.impact.fresh, [])
+  }
+
+  // 8. compareHistoryPoints never reports a still-lapsed approval as approvalReverified.
+  {
+    let l = createHistoryLedger(
+      graph([alt('page'), alt('mirror'), alt('approval', [any('page', 'mirror')])]),
+      { strictApprovals: true },
+    )
+    l = appendHistory(l, [
+      ch(upd('page', '1', '2'), upd('mirror', '1', '2')),
+      { type: 'reverify', id: 'approval', inputs: ['mirror'] },
+    ])
+    // At r1 approval is invalidated on both page and mirror; at r2 mirror preserves approval,
+    // so approval leaves approvalInvalidated even though `page` is STILL lapsed.
+    const cmp = compareHistoryPoints(l, 1, 2)
+    assert.deepEqual(cmp.impact.approvalReverified, [])
+    assert.deepEqual(cmp.impact.approvalEvidenceRemoved, ['approval'])
+  }
+
+  // 9. Stored `approved` naming an input outside `event.inputs` is rejected as `invalid ledger`.
+  {
+    const base = createHistoryLedger(graph([alt('a'), alt('b'), alt('c', [all('a', 'b')])]))
+    const bad = json(base)
+    bad.events = [
+      {
+        revision: 1,
+        type: 'reverify',
+        id: 'c',
+        inputs: ['a'],
+        approved: [{ id: 'b', consumedVersion: '1', consumedGeneration: 0 }],
+      },
+    ]
+    assert.throws(() => reconstructAsOf(bad, 1), { message: 'invalid ledger' })
+  }
+
+  // 10. Tampering only `integrity.eventDigests[0]` while keeping baselineDigest and headDigest intact is caught.
+  {
+    let l = createHistoryLedger(graph([alt('page')]), { integrity: true })
+    l = appendHistory(l, [ch(upd('page', '1', '2')), ch(upd('page', '2', '3'))])
+    const bad = json(l)
+    bad.integrity.eventDigests[0] = '0'.repeat(64)
+    const res = verifyHistoryLedger(bad)
+    assert.equal(res.ok, false)
+    assert.equal(res.integrityOk, false)
+  }
+
+  // 11. Phase A2: a changed node with a direct dangling reference on a complete manifest gets danglingReference origin.
+  {
+    const g = graph([alt('X', [all('MISSING')])], { danglingReferences: 'report' })
+    const res = evaluateAlternatives(g, [upd('X', '1', '2')])
+    assert.equal(res.affected[0].provenInvalid, true)
+    assert.deepEqual(res.affected[0].origin, { kind: 'danglingReference', from: 'MISSING' })
+  }
+
+  // 12. Countable checkpoint cache checks: skipped intermediate checkpoints and MAX_CACHED_CHECKPOINTS = 16 bound.
+  {
+    let l = createHistoryLedger(graph([alt('p')]), { checkpointInterval: 10 })
+    const evs = []
+    for (let i = 1; i <= 300; i++) evs.push(ch(upd('p', String(i), String(i + 1))))
+    l = appendHistory(l, evs)
+    // Deserialized replay to rev 300 stores at most 16 checkpoints (skips earlier wasted ones).
+    const parsed = json(l)
+    _replayStats.checkpointsStored = 0
+    reconstructAsOf(parsed, 300)
+    assert.ok(_replayStats.checkpointsStored <= 16, `stored ${_replayStats.checkpointsStored} checkpoints (expected <= 16)`)
+    // Appending across 25 checkpoint boundaries keeps cache bounded at <= 16.
+    let g = createHistoryLedger(graph([alt('p')]), { checkpointInterval: 1 })
+    for (let i = 1; i <= 25; i++) {
+      g = appendHistory(g, [ch(upd('p', String(i), String(i + 1)))])
+    }
+    assert.ok(_cacheInfo(g).checkpointCount <= 16, `checkpointCount=${_cacheInfo(g).checkpointCount} exceeded 16`)
+  }
+
+  // 13. Countable ledger-file prefix cache checks: warm load (0 parses), cold verify (all records parsed), and inode replacement.
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'eg-a1-08-lf-'))
+    try {
+      const f1 = join(dir, 'one.eglf')
+      const f2 = join(dir, 'two.eglf')
+      const h = await createLedgerFile(f1, graph([alt('p')]))
+      for (let i = 1; i <= 10; i++) {
+        await h.append([ch(upd('p', String(i), String(i + 1)))], { expectedSequence: i - 1 })
+      }
+      const origParse = JSON.parse
+      let parses = 0
+      JSON.parse = function (...args) {
+        const parsed = origParse.apply(this, args)
+        if (parsed !== null && typeof parsed === 'object' && (parsed.kind === 'baseline' || parsed.kind === 'commit')) {
+          parses++
+        }
+        return parsed
+      }
+      try {
+        // Warm load hits verified prefix cache: 0 records parsed.
+        parses = 0
+        const warm = await h.load()
+        assert.equal(warm.sequence, 10)
+        assert.equal(parses, 0, 'warm load must parse 0 records')
+        // Explicit verify() bypasses cache and scans all 11 records (baseline + 10 commits).
+        parses = 0
+        const v = await h.verify()
+        assert.equal(v.ok, true)
+        assert.equal(parses, 11, `verify() must bypass prefix cache and parse all 11 records (got ${parses})`)
+      } finally {
+        JSON.parse = origParse
+      }
+      // Replacing the file at the same path with a different inode invalidates the handle cache.
+      const hOther = await createLedgerFile(f2, graph([alt('p', [], { version: '99' })]))
+      await hOther.append([ch(upd('p', '99', '100'))], { expectedSequence: 0 })
+      renameSync(f2, f1)
+      const reloaded = await h.load()
+      assert.equal(reloaded.sequence, 1)
+      assert.equal(reconstructAsOf(reloaded.ledger, 1).snapshot.nodes[0].version, '100')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
 })
 
 test('EG-R1-08: demo/preview preserves exact whitespace node IDs and problemOf matches perform on dangling formerGroups restore', () => {

@@ -63,6 +63,15 @@ const EVENT_KEYS = {
 // share later checkpoints.
 const caches = new WeakMap()
 
+// Internal diagnostic counters (not re-exported by index.js).
+export const _replayStats = { eventsReplayed: 0, checkpointsStored: 0 }
+export function _cacheInfo(ledger) {
+  const c = caches.get(ledger)
+  return c === undefined
+    ? null
+    : { checkpointCount: c.checkpoints.size, hasPinnedHead: c.head !== null, headRevision: c.head?.revision ?? null }
+}
+
 function deepFreeze(value) {
   if (value !== null && typeof value === 'object' && !Object.isFrozen(value)) {
     Object.freeze(value)
@@ -673,6 +682,7 @@ function storeCheckpoint(L, epoch, revision, ws) {
     checkpoints.set(key, existing)
     return
   }
+  _replayStats.checkpointsStored++
   checkpoints.set(key, deepFreeze(writeSnapshot(ws)))
   while (checkpoints.size > MAX_CACHED_CHECKPOINTS) {
     checkpoints.delete(checkpoints.keys().next().value)
@@ -729,6 +739,7 @@ function replay(L, view, ws, start, revision, useCache) {
   const minKeep = revision - MAX_CACHED_CHECKPOINTS * L.checkpointInterval
   const recState = { tracker: null }
   for (let r = start + 1; r <= revision; r++) {
+    _replayStats.eventsReplayed++
     const { event, sourceKnownAt } = effectiveEventInfo(L, view, r)
     if (event !== null) {
       const rules = r <= view.legacyThrough ? view.legacyRules : LINEAGE_RULES.current
