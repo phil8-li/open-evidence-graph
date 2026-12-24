@@ -629,3 +629,72 @@ test('EG-OPUS-04 / EG-R1-06: verifyHistoryLedger with integrity chain or expecte
   assert.throws(() => verifyHistoryLedger(plain, { expectedDigest: 'not-hex' }), { message: 'invalid options' })
   assert.throws(() => verifyHistoryLedger(plain, { expectedHead: -1 }), { message: 'invalid options' })
 })
+
+test('EG-OPUS-05: preserveConfirmedAbsences carries confirmed removals across coverage complete:false', () => {
+  const base = graph([
+    alt('gone'),
+    alt('dark'),
+    alt('c', [all('gone')], { evidence: 'observed' }),
+  ])
+  let l = createHistoryLedger(base)
+  l = appendHistory(l, [ch(del('gone'))])
+  assert.deepEqual(reconstructAsOf(l, 1).impact.provenInvalid, ['gone', 'c'])
+
+  // Turning coverage incomplete with preserveConfirmedAbsences: true keeps `gone` confirmed.
+  const preserved = appendHistory(l, [
+    { type: 'coverage', complete: false, preserveConfirmedAbsences: true },
+    ch(lose('dark')),
+  ])
+  const pt = reconstructAsOf(preserved, 3)
+  assert.equal(pt.snapshot.nodes[0].evidence, 'confirmedAbsent')
+  assert.deepEqual(pt.impact.provenInvalid, ['gone', 'c'])
+  assert.equal(evaluateAlternatives(pt.snapshot).tombstones[0].confirmed, true)
+
+  // Explicit withdrawal in the same coverage event overrides preserveConfirmedAbsences.
+  const withdrawn = appendHistory(l, [
+    {
+      type: 'coverage',
+      complete: false,
+      preserveConfirmedAbsences: true,
+      evidence: [{ id: 'gone', evidence: null }],
+    },
+  ])
+  assert.equal(reconstructAsOf(withdrawn, 2).snapshot.nodes[0].evidence, undefined)
+  assert.deepEqual(reconstructAsOf(withdrawn, 2).impact.provenInvalid, [])
+
+  // On an already-incomplete manifest, preserveConfirmedAbsences never promotes an unconfirmed tombstone.
+  let inc = createHistoryLedger(graph([tomb('unconf', { formerGroups: [] }), alt('d', [all('unconf')], { evidence: 'observed' })], { complete: false }))
+  inc = appendHistory(inc, [{ type: 'coverage', complete: false, preserveConfirmedAbsences: true }])
+  assert.equal(reconstructAsOf(inc, 1).snapshot.nodes[0].evidence, undefined)
+  assert.deepEqual(reconstructAsOf(inc, 1).impact.provenInvalid, [])
+
+  // Host recipe: putting evidence: 'confirmedAbsent' on delete under complete: true also survives plain coverage:false.
+  let recipe = createHistoryLedger(base)
+  recipe = appendHistory(recipe, [
+    ch(del('gone', '1', { evidence: 'confirmedAbsent' })),
+    { type: 'coverage', complete: false },
+  ])
+  assert.deepEqual(reconstructAsOf(recipe, 2).impact.provenInvalid, ['gone', 'c'])
+
+  // Bad preserveConfirmedAbsences rejected.
+  assert.throws(
+    () => appendHistory(l, [{ type: 'coverage', complete: false, preserveConfirmedAbsences: 'yes' }]),
+    { message: 'invalid event' },
+  )
+})
+
+test('EG-OPUS-06b: coverage evidence:null withdraws observed from a live node and ends freshness', () => {
+  const base = graph(
+    [
+      alt('a', [], { evidence: 'observed' }),
+      alt('b', [all('a')], { evidence: 'observed' }),
+    ],
+    { complete: false },
+  )
+  let l = createHistoryLedger(base)
+  assert.deepEqual(reconstructAsOf(l, 0).impact.fresh, ['a', 'b'])
+  l = appendHistory(l, [{ type: 'coverage', complete: false, evidence: [{ id: 'a', evidence: null }] }])
+  const pt = reconstructAsOf(l, 1)
+  assert.equal(pt.snapshot.nodes[0].evidence, undefined)
+  assert.deepEqual(pt.impact.fresh, [])
+})
