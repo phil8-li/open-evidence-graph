@@ -98,7 +98,7 @@ Repeated `reverify` size check (no `approved` bloat): 50 reverifies of a 500-inp
 
 ### Multi-correction workloads (interleaved `reverify` and corrections)
 
-macOS `darwin` `arm64`, Node.js `v24.22.3`, 2026-12-24 (shared machine, load average ~104 to 112; reported in CPU ms). Derived values for `(revision, sourceKnownAt)` are memoized across nested replays, correction probes, and call-local uncached verification, keeping repeated corrections polynomial (`O(E)` per correction append on a kept ledger, `O(E * (C + 1))` across `C` distinct epochs on a cold replay) instead of `O(2^C)`:
+macOS `darwin` `arm64`, Node.js `v24.22.3`, 2026-12-24 (shared machine; reported in CPU ms). Derived values for `(revision, sourceKnownAt)` are memoized across nested replays, correction probes, and one call-local scratch memo in `verifyHistoryLedger` (separate from `L.cache.derivedApprovals`), keeping repeated corrections polynomial (`O(E)` per correction append on a kept ledger, `O(E * (C + 1))` across `C` distinct epochs on a cold replay, and `O(R^2)` replay in `verifyHistoryLedger` regardless of `C`) instead of `O(2^C)` or `O(R^2 * (C + 1))`:
 
 | Workload | Result |
 | --- | --- |
@@ -106,6 +106,17 @@ macOS `darwin` `arm64`, Node.js `v24.22.3`, 2026-12-24 (shared machine, load ave
 | Stored 0.3 ledger with 40 interleaved corrections (`11,814` bytes, 121 events, no `approved`), cold `JSON.parse` + `reconstructAsOf` in 0.4 | `17 ms` CPU |
 | `open-evidence-graph/ledger-file`, 30 interleaved `(update, reverify, correction)` commits | `3 ms` CPU last append; `9 ms` CPU cold `openLedgerFile` |
 | Host-shaped graph (`2,000` nodes, `5,000` events, 10 corrections — one every 500 events, `approval` over all `V - 1` nodes, `--expose-gc`) | `66–133 ms` CPU per correction append (`69 ms` CPU at correction 10); `53–131 ms` CPU per corrected read (`68 ms` CPU at correction 10); `32 MB` heap after GC |
+| `verifyHistoryLedger` on cold JSON (`100` nodes, `1,000` base events + `C` corrections of event 1, `approval` reverified every 5th event) | `C = 0` (`1,000` events): `4,678 ms` CPU (`1,063,040` replays, `1.06 * R^2`); `C = 10` (`1,010` events): `3,422 ms` CPU (`1,291,688` replays, `1.27 * R^2`); `C = 50` (`1,050` events): `3,404 ms` CPU (`1,446,184` replays, `1.31 * R^2`); `C = 100` (`1,100` events): `3,724 ms` CPU (`1,682,896` replays, `1.39 * R^2`) |
+| `LedgerFileHandle.verify()` on 3 nodes (`C` rounds of 4 updates + `reverify` + correction of event 1) | `C = 20` (`121` events): `128 ms` CPU; `C = 40` (`241` events): `229 ms` CPU; `C = 60` (`361` events): `431 ms` CPU |
+
+Retained heap in the carried `derivedApprovals` memo on a kept ledger after one correction of event 1 (`2,000` nodes, `5,000` events, `approval` covering `1,999` nodes reverified every `P` events, Node.js `v24.22.3`, `--expose-gc`):
+
+| Reverify period `P` | Reverifies after event 1 | Heap before correction | Heap kept after correction | `nextAppend` CPU ms | Cold `reconstructAsOf` CPU ms |
+| --- | --- | --- | --- | --- | --- |
+| `P = 50` | 99 | `8 MB` | `21 MB` | `24 ms` | `217 ms` |
+| `P = 10` | 499 | `8 MB` | `68 MB` | `34 ms` | `722 ms` |
+| `P = 5` | 999 | `8 MB` | `128 MB` | `34 ms` | `1,319 ms` |
+| `P = 2` | 2,499 | `7 MB` | `307 MB` | `94 ms` | `3,791 ms` |
 
 ### Update-only workload including `ledger-file`
 
