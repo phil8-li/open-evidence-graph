@@ -415,7 +415,7 @@ test('EG-08 acceptance: data -> plot -> report; deleting data exposes both downs
     scope: S,
     complete: true,
     nodes: [
-      { scope: S, id: 'data', state: 'deleted', deletedFromVersion: '1', tombstoneAt: 'rev-7', inputs: [] },
+      { scope: S, id: 'data', state: 'deleted', deletedFromVersion: '1', tombstoneAt: 'rev-7', inputs: [], formerInputs: [] },
       { scope: S, id: 'plot', version: '1', inputs: ['data'] },
       { scope: S, id: 'report', version: '1', inputs: ['plot'] },
     ],
@@ -876,7 +876,15 @@ test('EG-08: applyDeletion keeps declaration order, drops the deleted node\'s ow
     complete: true,
     nodes: [
       { scope: S, id: 'src', version: '1', groups: [] },
-      { scope: S, id: 'mid', state: 'deleted', deletedFromVersion: '1', tombstoneAt: 't1', groups: [] },
+      {
+        scope: S,
+        id: 'mid',
+        state: 'deleted',
+        deletedFromVersion: '1',
+        tombstoneAt: 't1',
+        groups: [],
+        formerGroups: [{ mode: 'all-of', inputs: [{ id: 'src', consumedVersion: '1' }] }],
+      },
       {
         scope: S,
         id: 'leaf',

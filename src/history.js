@@ -9,23 +9,40 @@
 // Reconstruction replays events on a private working snapshot, in place, from
 // the nearest cached checkpoint. The cache is bounded and is not part of the
 // ledger: every result is identical with or without it.
+//
+// EG-14b: a ledger that 0.2 recorded (`history@1`) dropped the dependencies of a
+// deleted node and gave none back. `migrateHistoryLedger` appends one
+// `migration` event. A view that does not know about it replays the old events
+// by the old rule, so what 0.2 answered never changes. A view that does treats
+// every node that came back in them as having unresolved lineage.
 // Trust boundary: never include caller identifiers or input values in Error messages.
 
 import { evaluateAlternatives } from './alternatives.js'
+import {
+  canonicalJson,
+  computeBaselineDigest,
+  computeIntegrityChain,
+  isSha256Hex,
+  nextEventDigest,
+} from './digest.js'
 import { impact } from './impact.js'
 import {
+  LINEAGE_RULES,
   applyChangesInPlace,
+  applyRecordedReverifyInPlace,
   declareInPlace,
+  markReturnedWithoutDeps,
   readSnapshot,
   reverifyInPlace,
   rewireInPlace,
   setCoverageInPlace,
   writeSnapshot,
 } from './lifecycle.js'
-import { isBudgetInteger, isNonEmptyCode, isRecord } from './validation.js'
+import { isBudgetInteger, isNonEmptyCode, isRecord, parseDeps, parseGeneration, readArray } from './validation.js'
 import { validateSnapshot } from './versioned.js'
 
-const FORMAT = 'open-evidence-graph/history@1'
+const FORMAT = 'open-evidence-graph/history@2'
+const FORMAT_V1 = 'open-evidence-graph/history@1'
 const DEFAULT_CHECKPOINT_INTERVAL = 64
 // Hard bound on cached checkpoints per ledger lineage. Oldest are evicted first.
 const MAX_CACHED_CHECKPOINTS = 16
@@ -33,10 +50,10 @@ const MAX_CACHED_CHECKPOINTS = 16
 const SHAPES = new Set(['standard', 'versioned', 'alternatives'])
 const EVENT_KEYS = {
   change: new Set(['type', 'changes', 'label']),
-  reverify: new Set(['type', 'id', 'inputs', 'label']),
+  reverify: new Set(['type', 'id', 'inputs', 'approved', 'label']),
   declare: new Set(['type', 'nodes', 'label']),
   rewire: new Set(['type', 'id', 'inputs', 'groups', 'label']),
-  coverage: new Set(['type', 'complete', 'label']),
+  coverage: new Set(['type', 'complete', 'evidence', 'observed', 'preserveConfirmedAbsences', 'label']),
   correction: new Set(['type', 'corrects', 'replacement', 'reason', 'label']),
 }
 
@@ -46,10 +63,23 @@ const EVENT_KEYS = {
 // share later checkpoints.
 const caches = new WeakMap()
 
+// Internal diagnostic counters (not re-exported by index.js).
+export const _replayStats = { eventsReplayed: 0, checkpointsStored: 0 }
+export function _cacheInfo(ledger) {
+  const c = caches.get(ledger)
+  return c === undefined
+    ? null
+    : { checkpointCount: c.checkpoints.size, hasPinnedHead: c.head !== null, headRevision: c.head?.revision ?? null }
+}
+
 function deepFreeze(value) {
   if (value !== null && typeof value === 'object' && !Object.isFrozen(value)) {
     Object.freeze(value)
-    for (const key of Object.keys(value)) deepFreeze(value[key])
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i++) deepFreeze(value[i])
+    } else {
+      for (const key of Object.keys(value)) deepFreeze(value[key])
+    }
   }
   return value
 }
@@ -68,22 +98,30 @@ function cloneJson(value, message, depth = 0) {
     return value
   }
   if (Array.isArray(value)) {
-    const out = new Array(value.length)
-    for (let i = 0; i < value.length; i++) out[i] = cloneJson(value[i], message, depth + 1)
+    const { length } = value
+    const out = new Array(length)
+    for (let i = 0; i < length; i++) out[i] = cloneJson(value[i], message, depth + 1)
     return out
   }
   if (isRecord(value)) {
     const out = {}
-    for (const key of Object.keys(value)) {
+    const keys = Object.keys(value)
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i]
       const v = value[key]
       if (v === undefined) continue
+      const cloned = cloneJson(v, message, depth + 1)
       // `__proto__` as an own key must stay data, never become a prototype.
-      Object.defineProperty(out, key, {
-        value: cloneJson(v, message, depth + 1),
-        enumerable: true,
-        writable: true,
-        configurable: true,
-      })
+      if (key === '__proto__') {
+        Object.defineProperty(out, key, {
+          value: cloned,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        })
+      } else {
+        out[key] = cloned
+      }
     }
     return out
   }
@@ -96,9 +134,28 @@ function isOptionalLabel(value) {
 
 // Normalize one event into stored form. Shape is checked here; whether it
 // applies to the state at its revision is checked by replaying it.
-function normalizeEvent(input, allowCorrection) {
+// Every property is read once, so what is checked is what is stored.
+// When `alreadyCloned` is true (called from `readStoredEvent` on data already
+// copied by `cloneJson`), skips redundant deep cloning while keeping every check.
+function normalizeEvent(input, allowCorrection, alreadyCloned = false) {
   if (!isRecord(input)) throw new Error('invalid event')
-  const { type } = input
+  const {
+    type,
+    label,
+    changes,
+    id,
+    inputs,
+    approved,
+    groups,
+    nodes,
+    complete,
+    evidence,
+    observed,
+    preserveConfirmedAbsences,
+    corrects,
+    replacement: rawReplacement,
+    reason,
+  } = input
   const allowed = typeof type === 'string' ? EVENT_KEYS[type] : undefined
   if (allowed === undefined || !Object.prototype.hasOwnProperty.call(EVENT_KEYS, type)) {
     throw new Error('invalid event')
@@ -106,163 +163,565 @@ function normalizeEvent(input, allowCorrection) {
   for (const key of Object.keys(input)) {
     if (!allowed.has(key)) throw new Error('invalid event')
   }
-  if (!isOptionalLabel(input.label)) throw new Error('invalid event')
+  if (!isOptionalLabel(label)) throw new Error('invalid event')
+  const copy = (v) => (alreadyCloned ? v : cloneJson(v, 'invalid event'))
   const event = { type }
   if (type === 'change') {
-    if (!Array.isArray(input.changes)) throw new Error('invalid event')
-    event.changes = cloneJson(input.changes, 'invalid event')
+    if (!Array.isArray(changes)) throw new Error('invalid event')
+    event.changes = copy(changes)
   } else if (type === 'reverify') {
-    if (!isNonEmptyCode(input.id)) throw new Error('invalid event')
-    event.id = input.id
-    if (input.inputs !== undefined) {
-      if (!Array.isArray(input.inputs)) throw new Error('invalid event')
-      event.inputs = cloneJson(input.inputs, 'invalid event')
+    if (!isNonEmptyCode(id)) throw new Error('invalid event')
+    event.id = id
+    if (inputs !== undefined) {
+      if (!Array.isArray(inputs)) throw new Error('invalid event')
+      event.inputs = copy(inputs)
+    }
+    if (approved !== undefined) {
+      if (!Array.isArray(approved)) throw new Error('invalid event')
+      event.approved = copy(approved)
     }
   } else if (type === 'declare') {
-    if (!Array.isArray(input.nodes)) throw new Error('invalid event')
-    event.nodes = cloneJson(input.nodes, 'invalid event')
+    if (!Array.isArray(nodes)) throw new Error('invalid event')
+    event.nodes = copy(nodes)
   } else if (type === 'rewire') {
-    if (!isNonEmptyCode(input.id)) throw new Error('invalid event')
-    event.id = input.id
-    if (input.inputs !== undefined) event.inputs = cloneJson(input.inputs, 'invalid event')
-    if (input.groups !== undefined) event.groups = cloneJson(input.groups, 'invalid event')
+    if (!isNonEmptyCode(id)) throw new Error('invalid event')
+    event.id = id
+    if (inputs !== undefined) event.inputs = copy(inputs)
+    if (groups !== undefined) event.groups = copy(groups)
   } else if (type === 'coverage') {
-    if (typeof input.complete !== 'boolean') throw new Error('invalid event')
-    event.complete = input.complete
+    if (typeof complete !== 'boolean') throw new Error('invalid event')
+    event.complete = complete
+    if (evidence !== undefined) {
+      if (!Array.isArray(evidence)) throw new Error('invalid event')
+      event.evidence = copy(evidence)
+    }
+    if (observed !== undefined) {
+      if (!Array.isArray(observed)) throw new Error('invalid event')
+      event.observed = copy(observed)
+    }
+    if (preserveConfirmedAbsences !== undefined) {
+      if (typeof preserveConfirmedAbsences !== 'boolean') throw new Error('invalid event')
+      if (preserveConfirmedAbsences) event.preserveConfirmedAbsences = true
+    }
   } else {
-    if (!allowCorrection || !isBudgetInteger(input.corrects) || input.corrects < 1) {
+    if (!allowCorrection || !isBudgetInteger(corrects) || corrects < 1) {
       throw new Error('invalid correction')
     }
-    if (!isOptionalLabel(input.reason)) throw new Error('invalid correction')
-    event.corrects = input.corrects
+    if (!isOptionalLabel(reason)) throw new Error('invalid correction')
+    event.corrects = corrects
     // A correction replaces an ordinary event or voids it. It cannot hold
     // another correction.
-    if (input.replacement === null) {
+    if (rawReplacement === null) {
       event.replacement = null
-    } else if (input.replacement === undefined) {
+    } else if (rawReplacement === undefined) {
       throw new Error('invalid correction')
     } else {
       let replacement
       try {
-        replacement = normalizeEvent(input.replacement, false)
+        replacement = normalizeEvent(rawReplacement, false, alreadyCloned)
       } catch {
         throw new Error('invalid correction')
       }
       event.replacement = replacement
     }
-    if (input.reason !== undefined && input.reason !== null) event.reason = input.reason
+    if (reason !== undefined && reason !== null) event.reason = reason
   }
-  if (input.label !== undefined && input.label !== null) event.label = input.label
+  if (label !== undefined && label !== null) event.label = label
   return event
 }
 
-function applyEvent(ws, event) {
-  switch (event.type) {
-    case 'change':
-      applyChangesInPlace(ws, event.changes)
-      return
-    case 'reverify':
-      reverifyInPlace(ws, event.inputs === undefined ? { id: event.id } : { id: event.id, inputs: event.inputs })
-      return
-    case 'declare':
-      declareInPlace(ws, event.nodes)
-      return
-    case 'rewire':
-      rewireInPlace(ws, event.id, event.inputs, event.groups)
-      return
-    case 'coverage':
-      setCoverageInPlace(ws, event.complete)
-      return
-    default:
-      // A correction changes how earlier revisions are read, not the state.
-      return
+const MIGRATION_KEYS = new Set(['revision', 'type', 'from'])
+const APPROVED_ITEM_KEYS = new Set(['id', 'consumedVersion', 'consumedGeneration'])
+
+function validateStoredApproved(rawApproved, declaredInputs) {
+  if (!Array.isArray(rawApproved)) throw new Error('invalid ledger')
+  const allowed = declaredInputs === undefined ? null : new Set(declaredInputs)
+  const seen = new Set()
+  for (const item of rawApproved) {
+    if (!isRecord(item)) throw new Error('invalid ledger')
+    for (const key of Object.keys(item)) {
+      if (!APPROVED_ITEM_KEYS.has(key)) throw new Error('invalid ledger')
+    }
+    const { id, consumedVersion, consumedGeneration } = item
+    if (
+      !isNonEmptyCode(id) ||
+      !isNonEmptyCode(consumedVersion) ||
+      seen.has(id) ||
+      (allowed !== null && !allowed.has(id))
+    ) {
+      throw new Error('invalid ledger')
+    }
+    try {
+      parseGeneration(consumedGeneration, 'invalid ledger')
+    } catch {
+      throw new Error('invalid ledger')
+    }
+    if (consumedGeneration === undefined) throw new Error('invalid ledger')
+    seen.add(id)
   }
 }
 
-// Read a ledger that may have been built here or deserialized from JSON.
-function readLedger(ledger) {
-  if (!isRecord(ledger)) throw new Error('invalid ledger')
-  const { format, checkpointInterval, shape, baseline, events } = ledger
+function validateStoredObserved(rawObserved, evidence, shape) {
+  if (!Array.isArray(rawObserved)) throw new Error('invalid ledger')
+  const depKey = shape === 'alternatives' ? 'groups' : 'inputs'
+  const allowedKeys = new Set(['id', 'version', 'generation', depKey])
+  const observedIds = new Set()
+  for (const item of Array.isArray(evidence) ? evidence : []) {
+    if (isRecord(item) && item.evidence === 'observed' && typeof item.id === 'string') {
+      observedIds.add(item.id)
+    }
+  }
+  const seen = new Set()
+  for (const item of rawObserved) {
+    if (!isRecord(item)) throw new Error('invalid ledger')
+    for (const key of Object.keys(item)) {
+      if (!allowedKeys.has(key)) throw new Error('invalid ledger')
+    }
+    const { id, version, generation, inputs, groups } = item
+    if (!isNonEmptyCode(id) || !isNonEmptyCode(version) || seen.has(id) || !observedIds.has(id)) {
+      throw new Error('invalid ledger')
+    }
+    if (generation === undefined) throw new Error('invalid ledger')
+    try {
+      parseGeneration(generation, 'invalid ledger')
+      parseDeps(shape, inputs, groups)
+    } catch {
+      throw new Error('invalid ledger')
+    }
+    seen.add(id)
+  }
+}
+
+function validateStoredBody(body, allowCorrection, shape) {
+  if (!isRecord(body)) throw new Error('invalid ledger')
+  if (body.type === 'reverify' && Object.hasOwn(body, 'approved')) {
+    const { approved, ...rest } = body
+    try {
+      normalizeEvent(rest, false, true)
+    } catch {
+      throw new Error('invalid ledger')
+    }
+    validateStoredApproved(approved, rest.inputs)
+    return
+  }
+  if (body.type === 'coverage' && Object.hasOwn(body, 'observed')) {
+    const { observed, ...rest } = body
+    try {
+      normalizeEvent(rest, false, true)
+    } catch {
+      throw new Error('invalid ledger')
+    }
+    validateStoredObserved(observed, rest.evidence, shape)
+    return
+  }
+  if (body.type === 'correction' && allowCorrection && isRecord(body.replacement)) {
+    const { replacement, ...rest } = body
+    try {
+      normalizeEvent({ ...rest, replacement: null }, true, true)
+    } catch {
+      throw new Error('invalid ledger')
+    }
+    validateStoredBody(replacement, false, shape)
+    return
+  }
+  try {
+    normalizeEvent(body, allowCorrection, true)
+  } catch {
+    throw new Error('invalid ledger')
+  }
+}
+
+// Copy one stored event and check it by the rules of a new one, whether or not a
+// view replays it. An unknown type, an unknown key, or a correction that holds
+// anything but an ordinary event means that the ledger was altered.
+function readStoredEvent(raw, revision, shape) {
+  const event = cloneJson(raw, 'invalid ledger')
+  if (!isRecord(event) || event.revision !== revision) throw new Error('invalid ledger')
+  if (event.type === 'migration') {
+    for (const key of Object.keys(event)) {
+      if (!MIGRATION_KEYS.has(key)) throw new Error('invalid ledger')
+    }
+    if (event.from !== FORMAT_V1) throw new Error('invalid ledger')
+    return event
+  }
+  const { revision: ignored, ...input } = event
+  validateStoredBody(input, true, shape)
+  return event
+}
+
+// Keys that 0.2 did not know. It ignored them in what it stored, so reading them
+// now would change an answer that 0.2 gave.
+const KEYS_SINCE_V2 = [
+  'lineage',
+  'formerInputs',
+  'formerGroups',
+  'evidence',
+  'approved',
+  'observed',
+  'strictApprovals',
+  'preserveConfirmedAbsences',
+]
+
+function requireV1Items(items) {
+  for (const item of Array.isArray(items) ? items : []) {
+    if (isRecord(item) && KEYS_SINCE_V2.some((key) => Object.hasOwn(item, key))) {
+      throw new Error('invalid ledger')
+    }
+  }
+}
+
+// The baseline and the events of a ledger that 0.2 recorded.
+function requireRecordedByV1(baseline, events) {
+  requireV1Items([baseline])
+  requireV1Items(baseline.nodes)
+  for (const event of events) {
+    const recorded = event.type === 'correction' ? event.replacement : event
+    if (recorded === null) continue
+    requireV1Items([recorded])
+    requireV1Items(recorded.changes)
+    requireV1Items(recorded.nodes)
+  }
+}
+
+function applyEvent(ws, event, rules = LINEAGE_RULES.current, afterCorrection = false) {
+  switch (event.type) {
+    case 'change':
+      applyChangesInPlace(ws, event.changes, rules)
+      return null
+    case 'reverify':
+      if (event.approved !== undefined) {
+        applyRecordedReverifyInPlace(ws, event.id, event.approved)
+        return null
+      }
+      if (afterCorrection) {
+        // Fallback when as-recorded derivation was not supplied: lapse targeted
+        // edges so an older approval can never falsely match.
+        applyRecordedReverifyInPlace(ws, event.id, null, event.inputs)
+        return null
+      }
+      return {
+        approved: reverifyInPlace(
+          ws,
+          event.inputs === undefined ? { id: event.id } : { id: event.id, inputs: event.inputs },
+        ),
+      }
+    case 'declare': {
+      const added = declareInPlace(ws, event.nodes)
+      if (rules === LINEAGE_RULES.distrustV1) {
+        markReturnedWithoutDeps(ws, added.map((id) => ws.byId.get(id)))
+      }
+      return null
+    }
+    case 'rewire':
+      rewireInPlace(ws, event.id, event.inputs, event.groups)
+      return null
+    case 'coverage': {
+      const preserve = event.preserveConfirmedAbsences === true
+      if (event.observed !== undefined) {
+        setCoverageInPlace(ws, event.complete, event.evidence, {
+          observed: event.observed,
+          preserveConfirmedAbsences: preserve,
+        })
+        return null
+      }
+      if (afterCorrection) {
+        setCoverageInPlace(ws, event.complete, event.evidence, {
+          dropUnrecordedObserved: true,
+          preserveConfirmedAbsences: preserve,
+        })
+        return null
+      }
+      const observed = setCoverageInPlace(ws, event.complete, event.evidence, {
+        preserveConfirmedAbsences: preserve,
+      })
+      return observed.length > 0 ? { observed } : null
+    }
+    case 'correction':
+    case 'migration':
+      // These change how earlier revisions are read, not the state.
+      return null
+    default:
+      throw new Error('invalid ledger')
+  }
+}
+
+const LEDGER_KEYS = new Set(['format', 'checkpointInterval', 'shape', 'baseline', 'events', 'integrity'])
+const INTEGRITY_KEYS = new Set(['algorithm', 'baselineDigest', 'headDigest', 'eventDigests'])
+
+function readStoredIntegrity(raw) {
+  if (raw === undefined) return null
+  if (!isRecord(raw)) throw new Error('invalid ledger')
+  for (const key of Object.keys(raw)) {
+    if (!INTEGRITY_KEYS.has(key)) throw new Error('invalid ledger')
+  }
+  const { algorithm, baselineDigest, headDigest, eventDigests: rawDigests } = raw
+  if (algorithm !== 'sha256' || !isSha256Hex(baselineDigest) || !isSha256Hex(headDigest) || !Array.isArray(rawDigests)) {
+    throw new Error('invalid ledger')
+  }
+  const eventDigests = readArray(rawDigests)
+  for (let i = 0; i < eventDigests.length; i++) {
+    if (!isSha256Hex(eventDigests[i])) throw new Error('invalid ledger')
+  }
+  return { algorithm: 'sha256', baselineDigest, headDigest, eventDigests }
+}
+
+function readLedgerFields(fields, known) {
+  const {
+    format,
+    checkpointInterval,
+    shape,
+    baseline: rawBaseline,
+    events: rawEvents,
+    integrity: rawIntegrity,
+  } = fields
+  // Known, but recorded by a rule that lost dependencies. Refused until the
+  // caller migrates it, so nobody reads its answers as if 0.3 had given them.
+  if (format === FORMAT_V1) throw new Error('ledger needs migration')
   if (
     format !== FORMAT ||
     !isBudgetInteger(checkpointInterval) ||
     checkpointInterval < 1 ||
     !SHAPES.has(shape) ||
-    !isRecord(baseline) ||
-    !Array.isArray(events)
+    !isRecord(rawBaseline) ||
+    !Array.isArray(rawEvents)
   ) {
     throw new Error('invalid ledger')
   }
-  let cache = caches.get(ledger)
-  if (cache === undefined) {
-    cache = { checkpoints: new Map(), corrections: [], scanned: 0 }
-    // Only a deeply frozen ledger is guaranteed to keep matching its cache. A
-    // deserialized or hand-built ledger is re-read on every call.
-    if (Object.isFrozen(ledger) && Object.isFrozen(events)) caches.set(ledger, cache)
-  }
-  // Corrections in revision order. Events before `cache.scanned` are already indexed.
-  for (let i = cache.scanned; i < events.length; i++) {
-    const e = events[i]
-    if (!isRecord(e) || e.revision !== i + 1) throw new Error('invalid ledger')
-    if (e.type === 'correction') {
-      if (!isBudgetInteger(e.corrects) || e.corrects < 1 || e.corrects >= e.revision) {
-        throw new Error('invalid ledger')
-      }
-      const target = events[e.corrects - 1]
-      if (!isRecord(target) || target.type === 'correction') throw new Error('invalid ledger')
-      cache.corrections.push({ revision: e.revision, corrects: e.corrects, replacement: e.replacement })
+  if (known !== undefined) {
+    return {
+      checkpointInterval,
+      shape,
+      baseline: rawBaseline,
+      events: rawEvents,
+      integrity: rawIntegrity ?? null,
+      head: rawEvents.length,
+      cache: known,
     }
   }
-  cache.scanned = events.length
-  return { checkpointInterval, shape, baseline, events, head: events.length, cache }
+  const baseline = cloneJson(rawBaseline, 'invalid ledger')
+  const events = readArray(rawEvents).map((e, i) => readStoredEvent(e, i + 1, shape))
+  const integrity = readStoredIntegrity(rawIntegrity)
+  const cache = {
+    checkpoints: new Map(),
+    corrections: [],
+    migratedAt: null,
+    head: null,
+    derivedApprovals: new Map(),
+    integrityVerified: false,
+  }
+  // Corrections in revision order.
+  for (const e of events) {
+    if (e.type === 'correction') {
+      if (e.corrects >= e.revision) throw new Error('invalid ledger')
+      const target = events[e.corrects - 1]
+      if (target.type === 'correction' || target.type === 'migration') throw new Error('invalid ledger')
+      cache.corrections.push({ revision: e.revision, corrects: e.corrects, replacement: e.replacement })
+    } else if (e.type === 'migration') {
+      if (cache.migratedAt !== null) throw new Error('invalid ledger')
+      requireRecordedByV1(baseline, events.slice(0, e.revision - 1))
+      cache.migratedAt = e.revision
+    }
+  }
+  return { checkpointInterval, shape, baseline, events, integrity, head: events.length, cache }
+}
+
+// Apply a newly appended event to `ws`.
+// Stored `reverify` and `coverage` events omit `approved`/`observed` by default
+// (keeping event size O(1) even for wide approval nodes) and derive exact
+// as-recorded values during corrected replays. If the caller explicitly
+// supplied `approved` or `observed` (e.g., when re-appending stored events
+// after stripping `revision`), it must match the live state at append time;
+// forged or mismatched values are rejected with `invalid event`.
+function recordAppendedEvent(ws, event, rules = LINEAGE_RULES.current) {
+  if (event.type === 'reverify') {
+    const actual = reverifyInPlace(
+      ws,
+      event.inputs === undefined ? { id: event.id } : { id: event.id, inputs: event.inputs },
+    )
+    if (event.approved !== undefined) {
+      if (canonicalJson(event.approved) !== canonicalJson(actual)) {
+        throw new Error('invalid event')
+      }
+      return { ...event, approved: actual }
+    }
+    return event
+  }
+  if (event.type === 'coverage') {
+    const actual = setCoverageInPlace(ws, event.complete, event.evidence, {
+      preserveConfirmedAbsences: event.preserveConfirmedAbsences === true,
+    })
+    if (event.observed !== undefined) {
+      if (actual.length === 0 || canonicalJson(event.observed) !== canonicalJson(actual)) {
+        throw new Error('invalid event')
+      }
+      return { ...event, observed: actual }
+    }
+    return event
+  }
+  applyEvent(ws, event, rules, false)
+  return event
+}
+
+// Read a ledger that may have been built here or deserialized from JSON. One that
+// was built here is deeply frozen plain data and was checked when it was built.
+// Any other is copied and checked on every call, so nothing in it is read twice.
+function readLedger(ledger) {
+  if (!isRecord(ledger)) throw new Error('invalid ledger')
+  const known = caches.get(ledger)
+  if (known === undefined) {
+    for (const key of Object.keys(ledger)) {
+      if (!LEDGER_KEYS.has(key)) throw new Error('invalid ledger')
+    }
+  }
+  const { format, checkpointInterval, shape, baseline, events, integrity } = ledger
+  return readLedgerFields({ format, checkpointInterval, shape, baseline, events, integrity }, known)
 }
 
 // The view (revision, knownAt) sees corrections recorded at or before `knownAt`.
-// `epoch` counts them; views with the same epoch read the same timeline.
+// `epoch` counts them, and a migration known by then; views with the same epoch
+// read the same timeline. `legacyThrough` is the last revision that 0.2
+// recorded, and `legacyRules` says how this view reads those revisions.
 function viewOf(L, knownAt) {
   const overlay = new Map()
   const applied = []
   let epoch = 0
   let firstCorrected = Infinity
+  let firstCorrectionTarget = Infinity
   for (const c of L.cache.corrections) {
     if (c.revision > knownAt) break
     epoch++
     overlay.set(c.corrects, c)
     if (c.corrects < firstCorrected) firstCorrected = c.corrects
+    if (c.corrects < firstCorrectionTarget) firstCorrectionTarget = c.corrects
   }
   for (const c of overlay.values()) {
     applied.push({ revision: c.revision, corrects: c.corrects, voided: c.replacement === null })
   }
   applied.sort((a, b) => a.corrects - b.corrects)
-  return { overlay, epoch, firstCorrected, applied }
+  const { migratedAt } = L.cache
+  const legacyThrough = migratedAt === null ? -1 : migratedAt - 1
+  const migrated = migratedAt !== null && migratedAt <= knownAt
+  if (migrated) {
+    // The baseline itself reads differently once the migration is known.
+    epoch++
+    firstCorrected = 0
+  }
+  const legacyRules = migrated ? LINEAGE_RULES.distrustV1 : LINEAGE_RULES.recordedV1
+  return { knownAt, overlay, epoch, firstCorrected, firstCorrectionTarget, applied, legacyThrough, legacyRules }
 }
 
-function effectiveEvent(L, view, revision) {
+function effectiveEventInfo(L, view, revision) {
   const correction = view.overlay.get(revision)
-  if (correction === undefined) return L.events[revision - 1]
-  return correction.replacement
+  if (correction === undefined) {
+    return { event: L.events[revision - 1], sourceKnownAt: revision }
+  }
+  return { event: correction.replacement, sourceKnownAt: correction.revision }
+}
+
+// True when a correction recorded after `sourceKnownAt` (and visible in `view`)
+// altered some revision strictly before `revision`.
+function hasLaterCorrectionBefore(L, view, revision, sourceKnownAt) {
+  if (sourceKnownAt >= view.knownAt) return false
+  for (const c of L.cache.corrections) {
+    if (c.revision <= sourceKnownAt) continue
+    if (c.revision > view.knownAt) break
+    if (c.corrects < revision) return true
+  }
+  return false
+}
+
+// Derive what an unrecorded `reverify` or `coverage` event approved/observed
+// from its own as-recorded timeline `(revision - 1, sourceKnownAt)`. Uses a
+// lockstep `recState` tracker (one O(E) pass per correction epoch) plus a
+// `derivedMemo` keyed by `(revision, sourceKnownAt)` shared across the entire
+// top-level operation — including nested replays, correction probes, and
+// uncached verification (where the memo is call-local) — so interleaved
+// corrections stay polynomial (O(E * (C + 1)) across C distinct epochs, never
+// exponential O(2^C)). Returns `null` when derivation is not possible.
+function deriveAsRecordedEvent(L, recState, revision, sourceKnownAt, event, derivedMemo) {
+  const key = `${revision}:${sourceKnownAt}`
+  if (derivedMemo.has(key)) {
+    return derivedMemo.get(key)
+  }
+  let derived = null
+  try {
+    const recView = viewOf(L, sourceKnownAt)
+    let recWs
+    if (
+      recState.tracker !== null &&
+      recState.tracker.epoch === recView.epoch &&
+      recState.tracker.rev <= revision - 1
+    ) {
+      recWs = recState.tracker.ws
+      replay(L, recView, recWs, recState.tracker.rev, revision - 1, false, derivedMemo)
+    } else {
+      recWs = stateAt(L, recView, revision - 1, false, derivedMemo)
+      recState.tracker = { epoch: recView.epoch, rev: revision - 1, ws: recWs }
+    }
+    if (event.type === 'reverify') {
+      derived = reverifyInPlace(
+        recWs,
+        event.inputs === undefined ? { id: event.id } : { id: event.id, inputs: event.inputs },
+      )
+    } else {
+      derived = setCoverageInPlace(recWs, event.complete, event.evidence, {
+        preserveConfirmedAbsences: event.preserveConfirmedAbsences === true,
+      })
+    }
+    recState.tracker.rev = revision
+  } catch {
+    recState.tracker = null
+    derived = null
+  }
+  derivedMemo.set(key, derived)
+  return derived
 }
 
 function storeCheckpoint(L, epoch, revision, ws) {
   const key = `${epoch}:${revision}`
   const { checkpoints } = L.cache
-  if (checkpoints.has(key)) return
+  if (checkpoints.has(key)) {
+    const existing = checkpoints.get(key)
+    checkpoints.delete(key)
+    checkpoints.set(key, existing)
+    return
+  }
+  _replayStats.checkpointsStored++
   checkpoints.set(key, deepFreeze(writeSnapshot(ws)))
   while (checkpoints.size > MAX_CACHED_CHECKPOINTS) {
     checkpoints.delete(checkpoints.keys().next().value)
   }
 }
 
-// Nearest cached state at or before `revision` for this view. A checkpoint from
-// the uncorrected timeline is still valid below the first corrected revision.
+function touchCheckpoint(checkpoints, key, snapshot) {
+  checkpoints.delete(key)
+  checkpoints.set(key, snapshot)
+  return snapshot
+}
+
+// Nearest cached state at or before `revision` for this view. Checks the pinned
+// head snapshot first (so historical reads never evict head), then LRU
+// checkpoints. A checkpoint from the uncorrected timeline is still valid below
+// the first corrected revision.
 function nearestCheckpoint(L, view, revision) {
+  const { head } = L.cache
+  if (
+    head !== null &&
+    head.revision <= revision &&
+    (head.epoch === view.epoch || (head.epoch === 0 && head.revision < view.firstCorrected))
+  ) {
+    return { revision: head.revision, snapshot: head.snapshot }
+  }
   const interval = L.checkpointInterval
+  const { checkpoints } = L.cache
   for (let r = revision - (revision % interval); r > 0; r -= interval) {
-    const own = L.cache.checkpoints.get(`${view.epoch}:${r}`)
-    if (own !== undefined) return { revision: r, snapshot: own }
+    const ownKey = `${view.epoch}:${r}`
+    const ownSnap = checkpoints.get(ownKey)
+    if (ownSnap !== undefined) return { revision: r, snapshot: touchCheckpoint(checkpoints, ownKey, ownSnap) }
     if (r < view.firstCorrected) {
-      const recorded = L.cache.checkpoints.get(`0:${r}`)
-      if (recorded !== undefined) return { revision: r, snapshot: recorded }
+      const recKey = `0:${r}`
+      const recorded = checkpoints.get(recKey)
+      if (recorded !== undefined) return { revision: r, snapshot: touchCheckpoint(checkpoints, recKey, recorded) }
     }
   }
   return { revision: 0, snapshot: L.baseline }
@@ -277,26 +736,61 @@ function openSnapshot(L, snapshot) {
 }
 
 // Replay events (start, revision] of a view onto a working snapshot.
-function replay(L, view, ws, start, revision, useCache) {
+// Only checkpoints within the last MAX_CACHED_CHECKPOINTS intervals before
+// `revision` are serialized, avoiding wasted snapshots that would be evicted
+// before the same replay completes.
+function replay(L, view, ws, start, revision, useCache, derivedMemo = useCache ? L.cache.derivedApprovals : new Map()) {
+  const minKeep = revision - MAX_CACHED_CHECKPOINTS * L.checkpointInterval
+  const recState = { tracker: null }
   for (let r = start + 1; r <= revision; r++) {
-    const event = effectiveEvent(L, view, r)
+    _replayStats.eventsReplayed++
+    const { event, sourceKnownAt } = effectiveEventInfo(L, view, r)
     if (event !== null) {
+      const rules = r <= view.legacyThrough ? view.legacyRules : LINEAGE_RULES.current
+      const afterCorrection =
+        rules !== LINEAGE_RULES.recordedV1 && hasLaterCorrectionBefore(L, view, r, sourceKnownAt)
       try {
-        applyEvent(ws, event)
+        if (event.type === 'reverify' && event.approved === undefined && afterCorrection) {
+          const derived = deriveAsRecordedEvent(L, recState, r, sourceKnownAt, event, derivedMemo)
+          applyRecordedReverifyInPlace(ws, event.id, derived, event.inputs)
+        } else if (
+          event.type === 'coverage' &&
+          event.observed === undefined &&
+          afterCorrection &&
+          Array.isArray(event.evidence) &&
+          event.evidence.some((item) => item.evidence === 'observed')
+        ) {
+          const derived = deriveAsRecordedEvent(L, recState, r, sourceKnownAt, event, derivedMemo)
+          const preserve = event.preserveConfirmedAbsences === true
+          setCoverageInPlace(
+            ws,
+            event.complete,
+            event.evidence,
+            derived !== null
+              ? { observed: derived, preserveConfirmedAbsences: preserve }
+              : { dropUnrecordedObserved: true, preserveConfirmedAbsences: preserve },
+          )
+        } else {
+          applyEvent(ws, event, rules, afterCorrection)
+        }
       } catch {
         // Every stored event was validated when it was appended, so a failure
         // here means the ledger was altered after the fact.
         throw new Error('invalid ledger')
       }
     }
-    if (useCache && r % L.checkpointInterval === 0) storeCheckpoint(L, view.epoch, r, ws)
+    if (useCache && r > minKeep && r % L.checkpointInterval === 0) storeCheckpoint(L, view.epoch, r, ws)
   }
   return ws
 }
 
-function stateAt(L, view, revision, useCache) {
+function stateAt(L, view, revision, useCache, derivedMemo = useCache ? L.cache.derivedApprovals : new Map()) {
   const from = useCache ? nearestCheckpoint(L, view, revision) : { revision: 0, snapshot: L.baseline }
-  return replay(L, view, openSnapshot(L, from.snapshot), from.revision, revision, useCache)
+  const ws = openSnapshot(L, from.snapshot)
+  if (from.revision === 0 && view.legacyThrough >= 0 && view.legacyRules === LINEAGE_RULES.distrustV1) {
+    markReturnedWithoutDeps(ws)
+  }
+  return replay(L, view, ws, from.revision, revision, useCache, derivedMemo)
 }
 
 function inDeclaredOrder(snapshot, set) {
@@ -306,7 +800,15 @@ function inDeclaredOrder(snapshot, set) {
 }
 
 // One normalized impact summary for any snapshot shape.
+// EG-14b: `unresolvedLineage` is present only when a node has one.
 function summarize(shape, snapshot) {
+  const summary = summarizeShape(shape, snapshot)
+  const unresolved = snapshot.nodes.filter((n) => n.lineage === 'unresolved').map((n) => n.id)
+  if (unresolved.length > 0) summary.unresolvedLineage = unresolved
+  return summary
+}
+
+function summarizeShape(shape, snapshot) {
   const graph = { ...snapshot, lifecycle: true }
   const tombstones = snapshot.nodes.filter((n) => n.state === 'deleted').map((n) => n.id)
   if (shape === 'alternatives') {
@@ -393,16 +895,16 @@ function parseView(L, ref, options) {
   return { revision, knownAt }
 }
 
-function pointAt(L, revision, knownAt, useCache) {
+function pointAt(L, revision, knownAt, useCache, derivedMemo = undefined) {
   const view = viewOf(L, knownAt)
-  const snapshot = writeSnapshot(stateAt(L, view, revision, useCache))
+  const snapshot = writeSnapshot(stateAt(L, view, revision, useCache, derivedMemo))
   let summary
   try {
     summary = summarize(L.shape, snapshot)
   } catch {
     throw new Error('invalid ledger')
   }
-  return {
+  const point = {
     revision,
     knownAt,
     head: L.head,
@@ -410,27 +912,45 @@ function pointAt(L, revision, knownAt, useCache) {
     impact: summary,
     appliedCorrections: view.applied.filter((c) => c.corrects <= revision),
   }
+  // The answer 0.2 gave, by the rule 0.2 used. Say so: under it, a node that came
+  // back can be listed as fresh although its dependencies were lost.
+  if (knownAt <= view.legacyThrough) point.recordedUnder = FORMAT_V1
+  return point
 }
 
-const LEDGER_OPTION_KEYS = new Set(['checkpointInterval', 'shape'])
+const LEDGER_OPTION_KEYS = new Set(['checkpointInterval', 'shape', 'strictApprovals', 'integrity'])
 
 export function createHistoryLedger(baseline, options) {
   let checkpointInterval = DEFAULT_CHECKPOINT_INTERVAL
   let shapeHint
+  let strictApprovals
+  let withIntegrity = false
   if (options !== undefined) {
     if (!isRecord(options)) throw new Error('invalid options')
     for (const key of Object.keys(options)) {
       if (!LEDGER_OPTION_KEYS.has(key)) throw new Error('invalid options')
     }
-    if (options.checkpointInterval !== undefined) {
-      if (!isBudgetInteger(options.checkpointInterval) || options.checkpointInterval < 1) {
-        throw new Error('invalid options')
-      }
-      checkpointInterval = options.checkpointInterval
+    const {
+      checkpointInterval: rawInterval,
+      shape,
+      strictApprovals: rawStrict,
+      integrity: rawIntegrity,
+    } = options
+    if (rawInterval !== undefined) {
+      if (!isBudgetInteger(rawInterval) || rawInterval < 1) throw new Error('invalid options')
+      checkpointInterval = rawInterval
     }
-    if (options.shape !== undefined) {
-      if (!SHAPES.has(options.shape)) throw new Error('invalid options')
-      shapeHint = options.shape
+    if (shape !== undefined) {
+      if (!SHAPES.has(shape)) throw new Error('invalid options')
+      shapeHint = shape
+    }
+    if (rawStrict !== undefined) {
+      if (typeof rawStrict !== 'boolean') throw new Error('invalid options')
+      strictApprovals = rawStrict
+    }
+    if (rawIntegrity !== undefined) {
+      if (typeof rawIntegrity !== 'boolean') throw new Error('invalid options')
+      withIntegrity = rawIntegrity
     }
   }
   const ws = readSnapshot(
@@ -439,74 +959,232 @@ export function createHistoryLedger(baseline, options) {
     'invalid graph',
     shapeHint === undefined ? { strict: true } : { strict: true, shapeHint },
   )
+  if (strictApprovals === true) ws.strictApprovals = true
   const snapshot = writeSnapshot(ws)
   // Fail now, with the evaluator's own fixed error, if the baseline cannot be analysed.
   summarize(ws.shape, snapshot)
-  return deepFreeze({ format: FORMAT, checkpointInterval, shape: ws.shape, baseline: snapshot, events: [] })
+  const record = { format: FORMAT, checkpointInterval, shape: ws.shape, baseline: snapshot, events: [] }
+  if (withIntegrity) {
+    const baselineDigest = computeBaselineDigest(FORMAT, checkpointInterval, ws.shape, snapshot)
+    record.integrity = {
+      algorithm: 'sha256',
+      baselineDigest,
+      headDigest: baselineDigest,
+      eventDigests: [],
+    }
+  }
+  return own(record, {
+    checkpoints: new Map(),
+    corrections: [],
+    migratedAt: null,
+    head: null,
+    derivedApprovals: new Map(),
+    integrityVerified: withIntegrity,
+  })
+}
+
+// Freeze a ledger that this module built from checked data, and remember it.
+function own(
+  ledger,
+  cache = {
+    checkpoints: new Map(),
+    corrections: [],
+    migratedAt: null,
+    head: null,
+    derivedApprovals: new Map(),
+    integrityVerified: false,
+  },
+) {
+  deepFreeze(ledger)
+  caches.set(ledger, cache)
+  return ledger
+}
+
+// Fast path for `appendTo` on an already-owned parent: `baseline` and prior
+// `events[0..priorLen-1]` are already deeply frozen, so only new events and the
+// outer arrays/records need freezing (O(batch) instead of O(totalEvents)).
+function ownAppended(ledger, priorLen, cache) {
+  if (!Object.isFrozen(ledger.baseline)) deepFreeze(ledger.baseline)
+  const { events } = ledger
+  for (let i = priorLen; i < events.length; i++) deepFreeze(events[i])
+  if (priorLen > 0 && !Object.isFrozen(events[0])) {
+    for (let i = 0; i < priorLen; i++) deepFreeze(events[i])
+  }
+  Object.freeze(events)
+  if (ledger.integrity !== undefined) deepFreeze(ledger.integrity)
+  Object.freeze(ledger)
+  caches.set(ledger, cache)
+  return ledger
+}
+
+function ownFromRead(L) {
+  const record = {
+    format: FORMAT,
+    checkpointInterval: L.checkpointInterval,
+    shape: L.shape,
+    baseline: L.baseline,
+    events: L.events,
+  }
+  if (L.integrity !== null) record.integrity = L.integrity
+  return own(record, L.cache)
 }
 
 // Append events and return a new ledger. Either every event is appended or
 // none is: an event that does not apply to the state before it throws.
 export function appendHistory(ledger, events) {
-  const L = readLedger(ledger)
-  if (!Array.isArray(events)) throw new Error('invalid event')
-  const normalized = events.map((e) => normalizeEvent(e, true))
-  if (normalized.length === 0) return ledger
+  return appendTo(readLedger(ledger), ledger, events)
+}
 
-  // A ledger this module built is frozen and can be shared. Anything else
-  // (deserialized, hand-built) is copied first, so the caller's objects are
-  // neither frozen in place nor aliased into the result.
-  const ours = caches.has(ledger)
-  const baseline = ours ? L.baseline : cloneJson(L.baseline, 'invalid ledger')
-  const stored = ours ? L.events.slice() : cloneJson(L.events, 'invalid ledger')
+// `L` is what `readLedger(ledger)` returned.
+function appendTo(L, ledger, events) {
+  if (!Array.isArray(events)) throw new Error('invalid event')
+  const normalized = readArray(events).map((e) => normalizeEvent(e, true))
+  if (normalized.length === 0) return caches.has(ledger) ? ledger : ownFromRead(L)
+
+  // A ledger this module built is frozen and can be shared. Of anything else,
+  // `L` holds a copy, so the caller's objects are neither frozen in place nor
+  // aliased into the result.
+  const isOwnedParent = caches.has(ledger)
+  const stored = L.events.slice()
   const corrections = L.cache.corrections.slice()
+  let derivedApprovals = new Map(L.cache.derivedApprovals)
   let ws = null
   for (const event of normalized) {
     const revision = stored.length + 1
     if (event.type === 'correction') {
-      if (event.corrects >= revision || stored[event.corrects - 1].type === 'correction') {
+      const target = event.corrects < revision ? stored[event.corrects - 1].type : 'correction'
+      if (target === 'correction' || target === 'migration') {
         throw new Error('invalid correction')
       }
-      corrections.push({ revision, corrects: event.corrects, replacement: event.replacement })
-      stored.push({ revision, ...event })
+      const corrRecord = { revision, corrects: event.corrects, replacement: event.replacement }
+      corrections.push(corrRecord)
+      const storedCorr = { revision, ...event }
+      stored.push(storedCorr)
       // The corrected timeline must replay cleanly up to this point.
+      const probeDerived = new Map(derivedApprovals)
       const probe = {
         ...L,
         events: stored,
         head: stored.length,
-        cache: { checkpoints: new Map(), corrections, scanned: stored.length },
+        cache: {
+          checkpoints: new Map(),
+          corrections,
+          migratedAt: L.cache.migratedAt,
+          head: null,
+          derivedApprovals: probeDerived,
+          integrityVerified: false,
+        },
       }
       try {
-        ws = stateAt(probe, viewOf(probe, revision), revision, false)
+        const probeView = viewOf(probe, revision)
+        if (event.replacement !== null && (event.replacement.type === 'reverify' || event.replacement.type === 'coverage')) {
+          ws = stateAt(probe, probeView, event.corrects - 1, false, probeDerived)
+          const enriched = recordAppendedEvent(
+            ws,
+            event.replacement,
+            event.corrects <= probeView.legacyThrough ? probeView.legacyRules : LINEAGE_RULES.current,
+          )
+          corrRecord.replacement = enriched
+          storedCorr.replacement = enriched
+          replay(probe, probeView, ws, event.corrects, revision, false, probeDerived)
+        } else {
+          ws = stateAt(probe, probeView, revision, false, probeDerived)
+        }
         summarize(L.shape, writeSnapshot(ws))
       } catch {
         throw new Error('invalid correction')
       }
+      derivedApprovals = probeDerived
       continue
     }
     if (ws === null) {
       const view = viewOf(L, L.head)
-      ws = stateAt(L, view, L.head, true)
+      // On a deserialized ledger, skip writing 16 intermediate checkpoints just
+      // to reach head; we immediately pin the new head snapshot below.
+      ws = stateAt(L, view, L.head, isOwnedParent, derivedApprovals)
     }
-    applyEvent(ws, event)
-    stored.push({ revision, ...event })
+    const recordedEvent = recordAppendedEvent(ws, event)
+    stored.push({ revision, ...recordedEvent })
   }
   // Every revision of a ledger must be analysable.
-  summarize(L.shape, writeSnapshot(ws))
+  const headSnapshot = writeSnapshot(ws)
+  summarize(L.shape, headSnapshot)
+  deepFreeze(headSnapshot)
 
-  const next = deepFreeze({
+  const nextRecord = {
     format: FORMAT,
     checkpointInterval: L.checkpointInterval,
     shape: L.shape,
-    baseline,
+    baseline: L.baseline,
     events: stored,
-  })
-  caches.set(next, {
-    checkpoints: new Map(L.cache.checkpoints),
+  }
+  if (L.integrity !== null) {
+    const eventDigests = L.integrity.eventDigests.slice()
+    let headDigest = L.integrity.headDigest
+    for (let i = L.events.length; i < stored.length; i++) {
+      headDigest = nextEventDigest(headDigest, stored[i])
+      eventDigests.push(headDigest)
+    }
+    nextRecord.integrity = {
+      algorithm: 'sha256',
+      baselineDigest: L.integrity.baselineDigest,
+      headDigest,
+      eventDigests,
+    }
+  }
+  const headEpoch = corrections.length + (L.cache.migratedAt !== null ? 1 : 0)
+  const nextCheckpoints = new Map(L.cache.checkpoints)
+  if (stored.length % L.checkpointInterval === 0) {
+    nextCheckpoints.set(`${headEpoch}:${stored.length}`, headSnapshot)
+    while (nextCheckpoints.size > MAX_CACHED_CHECKPOINTS) {
+      nextCheckpoints.delete(nextCheckpoints.keys().next().value)
+    }
+  }
+  const nextCache = {
+    checkpoints: nextCheckpoints,
     corrections,
-    scanned: stored.length,
-  })
-  return next
+    migratedAt: L.cache.migratedAt,
+    head: { epoch: headEpoch, revision: stored.length, snapshot: headSnapshot },
+    derivedApprovals,
+    integrityVerified: isOwnedParent && L.cache.integrityVerified && L.integrity !== null,
+  }
+  return ownAppended(nextRecord, isOwnedParent ? L.events.length : 0, nextCache)
+}
+
+// EG-14b. Upgrade a ledger that 0.2 recorded. Nothing in it is edited: one
+// `migration` event is appended. Every view up to the old head still gives the
+// answer 0.2 gave, marked `recordedUnder`. From the migration on, and in any
+// later-known view of the old revisions, a node that came back has unresolved
+// lineage until it is rewired. A current ledger is returned as it is.
+export function migrateHistoryLedger(ledger) {
+  if (!isRecord(ledger)) throw new Error('invalid ledger')
+  const known = caches.get(ledger)
+  if (known === undefined) {
+    for (const key of Object.keys(ledger)) {
+      if (!LEDGER_KEYS.has(key)) throw new Error('invalid ledger')
+    }
+  }
+  const { format, checkpointInterval, shape, baseline, events: rawEvents, integrity } = ledger
+  if (format !== FORMAT_V1) {
+    const L = readLedgerFields({ format, checkpointInterval, shape, baseline, events: rawEvents, integrity }, known)
+    return known !== undefined ? ledger : ownFromRead(L)
+  }
+  if (integrity !== undefined || !Array.isArray(rawEvents)) throw new Error('invalid ledger')
+  const events = readArray(rawEvents)
+  const head = events.length
+  events.push({ revision: head + 1, type: 'migration', from: FORMAT_V1 })
+  // The copy that `readLedgerFields` makes and checks is what gets stored. A
+  // migration event that was already there is refused as a second one.
+  const L = readLedgerFields({ format: FORMAT, checkpointInterval, shape, baseline, events }, undefined)
+  // Every timeline that a view can read must replay before the caller gets the
+  // ledger. A correction starts a new one, so each has to be read up to the event
+  // before the next correction: an event that a later correction voided is still
+  // part of the earlier answers. The last one is the migrated reading.
+  const scratchMemo = new Map()
+  for (const { revision } of L.cache.corrections) pointAt(L, revision - 1, revision - 1, false, scratchMemo)
+  pointAt(L, head, head, false, scratchMemo)
+  pointAt(L, head + 1, head + 1, false, scratchMemo)
+  return ownFromRead(L)
 }
 
 export function reconstructAsOf(ledger, revision, options) {
@@ -534,7 +1212,7 @@ function invalidatedApprovals(snapshot) {
       if (typeof edge === 'string') continue
       const input = byId.get(edge.id)
       if (input === undefined || input.state === 'deleted') continue
-      if ((edge.consumedGeneration ?? 0) === (input.generation ?? 0)) continue
+      if ((edge.consumedGeneration ?? 0) === (input.generation ?? 0) && edge.lapsed !== true) continue
       if (!out.has(node.id)) out.set(node.id, new Set())
       out.get(node.id).add(edge.id)
     }
@@ -544,10 +1222,10 @@ function invalidatedApprovals(snapshot) {
 
 // True only when every approval that was invalid at the `from` point now
 // stands against the input's current incarnation: the consumer and the input
-// are both still live, the edge is still declared, the generations match, and
-// the incarnation is the one that was flagged or a later one. The last
-// condition keeps a backwards comparison (to a point before the deletion) from
-// reading as a re-verification.
+// are both still live, the edge is still declared, the generations match, the
+// edge is not lapsed, and the incarnation is the one that was flagged or a
+// later one. The last condition keeps a backwards comparison (to a point
+// before the deletion) from reading as a re-verification.
 function wasReverified(id, inputs, beforeNodes, afterNodes) {
   const node = afterNodes.get(id)
   if (node === undefined || node.state === 'deleted') return false
@@ -558,13 +1236,14 @@ function wasReverified(id, inputs, beforeNodes, afterNodes) {
     const edge = edges.find((e) => typeof e !== 'string' && e.id === inputId)
     if (edge === undefined) return false
     if ((edge.consumedGeneration ?? 0) !== (input.generation ?? 0)) return false
+    if (edge.lapsed === true) return false
     if ((input.generation ?? 0) < (beforeNodes.get(inputId)?.generation ?? 0)) return false
   }
   return true
 }
 
 function dependencyKey(node) {
-  return JSON.stringify(node.groups ?? node.inputs ?? [])
+  return JSON.stringify([node.groups ?? node.inputs ?? [], node.lineage ?? null])
 }
 
 export function compareHistoryPoints(ledger, from, to) {
@@ -622,8 +1301,11 @@ export function compareHistoryPoints(ledger, from, to) {
   const approvalEvidenceRemoved = []
   for (const id of diff(x.approvalInvalidated, y.approvalInvalidated)) {
     const inputs = invalidBefore.get(id) ?? new Set()
-    if (inputs.size > 0 && wasReverified(id, inputs, beforeNodes, afterNodes)) approvalReverified.push(id)
-    else approvalEvidenceRemoved.push(id)
+    if (b.revision >= a.revision && inputs.size > 0 && wasReverified(id, inputs, beforeNodes, afterNodes)) {
+      approvalReverified.push(id)
+    } else {
+      approvalEvidenceRemoved.push(id)
+    }
   }
   return {
     from: a,
@@ -650,15 +1332,16 @@ const CORRECTION_INPUT_KEYS = new Set(['corrects', 'replacement', 'reason', 'lab
 export function replayCorrections(ledger, corrections) {
   const L = readLedger(ledger)
   if (!Array.isArray(corrections)) throw new Error('invalid correction')
-  const events = corrections.map((c) => {
+  const events = readArray(corrections).map((c) => {
     if (!isRecord(c)) throw new Error('invalid correction')
     for (const key of Object.keys(c)) {
       if (!CORRECTION_INPUT_KEYS.has(key)) throw new Error('invalid correction')
     }
     return { ...c, type: 'correction' }
   })
-  const next = appendHistory(ledger, events)
-  const N = readLedger(next)
+  const next = appendTo(L, ledger, events)
+  // With nothing to append, `next` is the caller's own ledger, which was read above.
+  const N = next === ledger ? L : readLedger(next)
   const appended = []
   let first = null
   for (let r = L.head + 1; r <= N.head; r++) {
@@ -682,19 +1365,76 @@ export function replayCorrections(ledger, corrections) {
   return { ledger: next, appended, firstCorrectedRevision: first, revisions }
 }
 
+const VERIFY_OPTION_KEYS = new Set(['expectedDigest', 'expectedHead'])
+
+// Compute the deterministic, browser-safe chained SHA-256 head digest over a
+// ledger's baseline and every stored event in revision order. A host can store
+// `(head, digest)` apart and pass it to `verifyHistoryLedger` on reload.
+export function computeLedgerDigest(ledger) {
+  const L = readLedger(ledger)
+  if (caches.has(ledger) && L.cache.integrityVerified && L.integrity !== null) {
+    return L.integrity.headDigest
+  }
+  return computeIntegrityChain(FORMAT, L.checkpointInterval, L.shape, L.baseline, L.events).headDigest
+}
+
 // Compare the checkpointed reconstruction of every revision, as recorded and
 // as corrected today, with a full replay from the baseline that uses no cache.
-export function verifyHistoryLedger(ledger) {
+// When the ledger carries an opt-in `integrity` chain or the caller supplies
+// `{ expectedDigest, expectedHead }`, also verify the chained SHA-256 digest so
+// changed events, removed events, swapped pairs and baseline edits are caught.
+export function verifyHistoryLedger(ledger, options) {
   const L = readLedger(ledger)
+  let expectedDigest
+  let expectedHead
+  if (options !== undefined) {
+    if (!isRecord(options)) throw new Error('invalid options')
+    for (const key of Object.keys(options)) {
+      if (!VERIFY_OPTION_KEYS.has(key)) throw new Error('invalid options')
+    }
+    const { expectedDigest: rawDigest, expectedHead: rawHead } = options
+    if (rawDigest !== undefined) {
+      if (!isSha256Hex(rawDigest)) throw new Error('invalid options')
+      expectedDigest = rawDigest
+    }
+    if (rawHead !== undefined) {
+      if (!isBudgetInteger(rawHead)) throw new Error('invalid options')
+      expectedHead = rawHead
+    }
+  }
   const mismatches = []
   let checked = 0
+  // Keep one call-local memo for scratch replays across the whole verify call,
+  // separate from `L.cache.derivedApprovals` so cached-vs-scratch checks stay independent.
+  const scratchMemo = new Map()
   for (let r = 0; r <= L.head; r++) {
     for (const knownAt of r === L.head ? [r] : [r, L.head]) {
       const cached = pointAt(L, r, knownAt, true)
-      const scratch = pointAt(L, r, knownAt, false)
+      const scratch = pointAt(L, r, knownAt, false, scratchMemo)
       checked++
       if (JSON.stringify(cached) !== JSON.stringify(scratch)) mismatches.push({ revision: r, knownAt })
     }
   }
-  return { ok: mismatches.length === 0, checked, mismatches }
+  if (L.integrity === null && options === undefined) {
+    return { ok: mismatches.length === 0, checked, mismatches }
+  }
+  const actual = computeIntegrityChain(FORMAT, L.checkpointInterval, L.shape, L.baseline, L.events)
+  let chainMatches = true
+  if (L.integrity !== null) {
+    chainMatches =
+      L.integrity.baselineDigest === actual.baselineDigest &&
+      L.integrity.headDigest === actual.headDigest &&
+      L.integrity.eventDigests.length === actual.eventDigests.length &&
+      L.integrity.eventDigests.every((h, i) => h === actual.eventDigests[i])
+  }
+  const digestMatches = expectedDigest === undefined || actual.headDigest === expectedDigest
+  const headMatches = expectedHead === undefined || L.head === expectedHead
+  const integrityOk = chainMatches && digestMatches && headMatches
+  return {
+    ok: mismatches.length === 0 && integrityOk,
+    checked,
+    mismatches,
+    digest: actual.headDigest,
+    integrityOk,
+  }
 }

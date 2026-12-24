@@ -1,8 +1,12 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import {
   appendHistory,
   applyChanges,
   applyDeletion,
   compareHistoryPoints,
+  computeLedgerDigest,
   createHistoryLedger,
   evaluateAlternatives,
   explainImpact,
@@ -11,8 +15,11 @@ import {
   reconstructAsOf,
   replayCorrections,
   reverifyInputs,
+  rewireInputs,
   validateSnapshot,
+  verifyHistoryLedger,
 } from './index.js'
+import { createLedgerFile, inspectLedgerFile, openLedgerFile } from './ledger-file.js'
 
 // 1. Core impact propagation (EG-01..EG-04)
 const node = (id, inputs = []) => ({ id, inputs, scope: 'demo', version: '1' })
@@ -156,3 +163,112 @@ const replay = replayCorrections(ledger, [
 ])
 console.log('revision 2 as recorded:', reconstructAsOf(replay.ledger, 2).impact.provenInvalid)
 console.log('revision 2 as corrected:', reconstructAsOf(replay.ledger, 2, { knownAt: 5 }).impact.provenInvalid)
+
+// 8. A derived node that comes back is never a source (EG-14b)
+const lab = {
+  scope: 'lab',
+  complete: true,
+  nodes: [
+    { scope: 'lab', id: 'data', version: '1', inputs: [] },
+    { scope: 'lab', id: 'plot', version: '1', inputs: [{ id: 'data', consumedVersion: '1' }] },
+    { scope: 'lab', id: 'report', version: '1', inputs: [{ id: 'plot', consumedVersion: '1' }] },
+  ],
+}
+const plotDeleted = applyChanges(lab, [{ scope: 'lab', id: 'plot', kind: 'delete', from: '1' }])
+console.log('tombstone of plot:', plotDeleted.nodes[1])
+// The deleted version comes back with the edges it was approved with.
+const plotRestored = applyChanges(plotDeleted, [{ scope: 'lab', id: 'plot', kind: 'restore', to: '1' }])
+console.log(
+  'an edit of data reaches:',
+  validateSnapshot(plotRestored, [{ scope: 'lab', id: 'data', from: '1', to: '2' }]).affected.map((a) => a.id),
+)
+// Something else under the same id: its dependencies are not known, so it needs
+// review until someone declares them.
+const plotReappeared = applyChanges(plotDeleted, [{ scope: 'lab', id: 'plot', kind: 'reappear', to: '1' }])
+console.log('unresolved lineage:', validateSnapshot(plotReappeared).unresolvedLineageNodes)
+const plotRewired = rewireInputs(plotReappeared, { id: 'plot', inputs: [{ id: 'data', consumedVersion: '1' }] })
+console.log('after rewireInputs:', validateSnapshot(plotRewired).affected.map((a) => [a.id, a.causes]))
+
+// 9. A confirmed removal next to a part that nobody could read (EG-14)
+// The manifest is incomplete. Three facts were still checked one by one.
+const feed = (id, extra) => ({ scope: 'lab', id, version: '1', groups: [], ...extra })
+const needs = (id, mode, inputs, extra) => ({
+  scope: 'lab',
+  id,
+  version: '1',
+  groups: [{ mode, inputs: inputs.map((i) => ({ id: i, consumedVersion: '1' })) }],
+  ...extra,
+})
+const mixedSnapshot = {
+  scope: 'lab',
+  complete: false,
+  nodes: [
+    // The owner of the feed confirmed that it was removed.
+    { scope: 'lab', id: 'retiredFeed', state: 'deleted', deletedFromVersion: '1', evidence: 'confirmedAbsent' },
+    // This partition could not be read. It may have changed, moved or gone.
+    feed('darkFeed', { version: null, evidence: 'unobserved' }),
+    feed('mirrorFeed', { evidence: 'observed' }),
+    needs('oldReport', 'all-of', ['retiredFeed'], { evidence: 'observed' }),
+    needs('dashboard', 'any-of', ['retiredFeed', 'mirrorFeed'], { evidence: 'observed' }),
+    needs('darkReport', 'all-of', ['darkFeed'], { evidence: 'observed' }),
+    // Declared, but nobody said that its dependency list was seen in full.
+    needs('footnote', 'all-of', ['mirrorFeed']),
+  ],
+}
+const mixedResult = evaluateAlternatives(mixedSnapshot)
+console.log('mixed evidence:', {
+  confirmed: mixedResult.tombstones.map((t) => [t.id, t.confirmed]),
+  provenInvalid: mixedResult.provenInvalidNodes,
+  fresh: mixedResult.fresh,
+  preserved: mixedResult.preserved.map((p) => p.id),
+  possibleImpact: mixedResult.possibleImpactNodes,
+  uncertified: mixedResult.uncertifiedNodes,
+})
+// Losing sight of a node is still not a removal.
+try {
+  applyChanges(mixedSnapshot, [{ scope: 'lab', id: 'mirrorFeed', kind: 'delete', from: '1' }])
+} catch (err) {
+  console.log('deletion without evidence:', err.message)
+}
+
+// 10. Optional append-only ledger file adapter (EG-15)
+const tmpDir = mkdtempSync(join(tmpdir(), 'open-evidence-graph-example-'))
+try {
+  const filePath = join(tmpDir, 'lab.eglf')
+  const fileHandle = await createLedgerFile(filePath, lab)
+  const c1 = await fileHandle.append(
+    [{ type: 'change', changes: [{ scope: 'lab', id: 'data', from: '1', to: '2' }] }],
+    { expectedSequence: 0, commitId: 'example-commit-1' },
+  )
+  const retry = await fileHandle.append(
+    [{ type: 'change', changes: [{ scope: 'lab', id: 'data', from: '1', to: '2' }] }],
+    { expectedSequence: 0, commitId: 'example-commit-1' },
+  )
+  const reopened = await openLedgerFile(filePath)
+  const inspection = await inspectLedgerFile(filePath)
+  const verification = await reopened.verify()
+  console.log('ledger-file:', {
+    sequence: c1.sequence,
+    retryDuplicate: retry.duplicate,
+    status: inspection.status,
+    prefixesChecked: verification.prefixesChecked,
+  })
+} finally {
+  rmSync(tmpDir, { recursive: true, force: true })
+}
+
+// 11. Long-lived host hardening (0.4.0): strictApprovals, browser-safe SHA-256
+// ledger integrity, and preserveConfirmedAbsences on incomplete coverage.
+let hardLedger = createHistoryLedger(strictGraph, { strictApprovals: true, integrity: true })
+hardLedger = appendHistory(hardLedger, [
+  { type: 'change', changes: [{ scope: 'demo', id: 'primaryFeed', from: '1', to: '2' }] },
+  { type: 'change', changes: [{ scope: 'demo', id: 'primaryFeed', from: '2', to: '1' }] },
+])
+const trustedDigest = computeLedgerDigest(hardLedger)
+console.log('strictApprovals + integrity:', {
+  approvalInvalidatedAfterReversion: reconstructAsOf(hardLedger, 2).impact.approvalInvalidated,
+  digestOk: verifyHistoryLedger(JSON.parse(JSON.stringify(hardLedger)), {
+    expectedDigest: trustedDigest,
+    expectedHead: 2,
+  }).ok,
+})

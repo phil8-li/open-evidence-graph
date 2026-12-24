@@ -5,6 +5,17 @@ export function isRecord(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+// Copy a caller's array so that each element is read once. A hole becomes
+// `undefined` and is then rejected like any other bad element. Anything that is
+// not an array is returned as it is, for the caller to reject.
+export function readArray(value) {
+  if (!Array.isArray(value)) return value
+  const { length } = value
+  const out = []
+  for (let i = 0; i < length; i++) out.push(value[i])
+  return out
+}
+
 export function isNonEmptyCode(value) {
   return typeof value === 'string' && value.trim().length > 0
 }
@@ -46,9 +57,140 @@ export function parseRestoration(value, generation) {
   return value
 }
 
+export function parseEdge(inp) {
+  if (!isRecord(inp)) throw new Error('invalid edge')
+  const { id, consumedVersion, consumedGeneration, lapsed } = inp
+  if (!isNonEmptyCode(id) || !isOptionalVersion(consumedVersion)) throw new Error('invalid edge')
+  if (lapsed !== undefined && typeof lapsed !== 'boolean') throw new Error('invalid edge')
+  return {
+    id,
+    consumedVersion: normalizeOptionalVersion(consumedVersion),
+    consumedGeneration: parseGeneration(consumedGeneration, 'invalid edge'),
+    lapsed: lapsed === true,
+  }
+}
+
+// Dependencies of one live node, validated to the same rules as the evaluators.
+export function parseDeps(shape, rawInputs, rawGroups) {
+  if (shape === 'alternatives') {
+    if (!Array.isArray(rawGroups)) throw new Error('invalid node')
+    const consumedByInput = new Map()
+    return readArray(rawGroups).map((g) => {
+      if (!isRecord(g)) throw new Error('invalid group')
+      const { mode, inputs: rawMembers } = g
+      const inputs = readArray(rawMembers)
+      if ((mode !== 'all-of' && mode !== 'any-of') || !Array.isArray(inputs) || inputs.length === 0) {
+        throw new Error('invalid group')
+      }
+      const seen = new Set()
+      return {
+        mode,
+        inputs: inputs.map((inp) => {
+          const edge = parseEdge(inp)
+          if (seen.has(edge.id)) throw new Error('invalid group')
+          seen.add(edge.id)
+          const prior = consumedByInput.get(edge.id)
+          if (prior === undefined) {
+            consumedByInput.set(edge.id, edge)
+          } else if (
+            prior.consumedVersion !== edge.consumedVersion ||
+            prior.consumedGeneration !== edge.consumedGeneration ||
+            prior.lapsed !== edge.lapsed
+          ) {
+            throw new Error('invalid group')
+          }
+          return edge
+        }),
+      }
+    })
+  }
+  if (!Array.isArray(rawInputs)) throw new Error('invalid node')
+  const seen = new Set()
+  return readArray(rawInputs).map((inp) => {
+    if (shape === 'standard') {
+      if (!isNonEmptyCode(inp)) throw new Error('invalid edge')
+      if (seen.has(inp)) throw new Error('invalid node')
+      seen.add(inp)
+      return inp
+    }
+    const edge = parseEdge(inp)
+    if (seen.has(edge.id)) throw new Error('invalid node')
+    seen.add(edge.id)
+    return edge
+  })
+}
+
+// EG-14b: what a tombstone remembers about the dependencies of the version that
+// was deleted. `null` means nothing was recorded, which is not the same as an
+// empty record: an empty record says the deleted node was a source.
+// A restoration turns the record into live edges, so it must have the shape of
+// the snapshot: `formerGroups` with `groups`, `formerInputs` with `inputs`, and
+// the same kind of element. An empty record under the wrong key is refused too.
+function parseFormerDeps(shape, formerInputs, formerGroups) {
+  if (formerInputs === undefined && formerGroups === undefined) return null
+  if (shape === 'alternatives') {
+    if (formerInputs !== undefined) throw new Error('invalid node')
+    return { shape, deps: parseDeps(shape, undefined, formerGroups) }
+  }
+  const inputs = readArray(formerInputs)
+  if (formerGroups !== undefined || !Array.isArray(inputs)) throw new Error('invalid node')
+  if (inputs.length > 0 && (typeof inputs[0] === 'string') !== (shape === 'standard')) {
+    throw new Error('invalid node')
+  }
+  return { shape, deps: parseDeps(shape, inputs, undefined) }
+}
+
+// Every approval a tombstone remembers. The standard shape records none.
+export function forEachFormerEdge(tombstone, visit) {
+  const { former } = tombstone
+  if (former === null) return
+  if (former.shape === 'versioned') former.deps.forEach(visit)
+  else if (former.shape === 'alternatives') for (const g of former.deps) g.inputs.forEach(visit)
+}
+
+// EG-14b: `lineage: 'unresolved'` on a live node says its dependencies are not
+// known. Such a node declares none, and is never read as a source. Returns
+// `true` when unresolved.
+export function parseLineage(node, inputs, groups) {
+  const { lineage, formerInputs, formerGroups } = node
+  // Former dependencies belong to a tombstone. On a live node they would be a
+  // second, contradicting dependency list.
+  if (formerInputs !== undefined || formerGroups !== undefined) throw new Error('invalid node')
+  if (lineage === undefined) return false
+  if (lineage !== 'unresolved' || !isAbsentOrEmptyArray(inputs) || !isAbsentOrEmptyArray(groups)) {
+    throw new Error('invalid node')
+  }
+  return true
+}
+
+// EG-14: what a node states about itself, whatever the manifest as a whole says.
+//   'observed'        a live node: its version and its full dependency list were
+//                     seen.
+//   'unobserved'      a live node: nothing about it was seen, not even whether it
+//                     still exists.
+//   'confirmedAbsent' a tombstone: the removal was confirmed independently.
+// Absent (`null` here) means no statement: only the manifest's `complete` counts.
+// A statement that contradicts the node or the manifest is rejected.
+export function parseEvidence(value, { isTombstone, version, unresolved, complete }) {
+  if (value === undefined) return null
+  const known = version !== undefined && version !== null
+  const holds = isTombstone
+    ? value === 'confirmedAbsent'
+    : value === 'observed'
+      ? known && !unresolved
+      : value === 'unobserved' && !known && !complete
+  if (!holds) throw new Error('invalid node')
+  return value
+}
+
+// A removal is confirmed by a complete manifest or by the tombstone's own evidence.
+export function isConfirmedAbsent(tombstone, complete) {
+  return complete || tombstone.evidence === 'confirmedAbsent'
+}
+
 export function validateGraphShell(graph, changes, invalidChangesMessage = 'invalid change') {
   if (!isRecord(graph)) throw new Error('invalid graph')
-  const { scope, nodes, complete, danglingReferences, lifecycle } = graph
+  const { scope, nodes, complete, danglingReferences, lifecycle, strictApprovals } = graph
   if (!isNonEmptyCode(scope) || typeof complete !== 'boolean' || !Array.isArray(nodes)) {
     throw new Error('invalid graph')
   }
@@ -66,6 +208,9 @@ export function validateGraphShell(graph, changes, invalidChangesMessage = 'inva
   if (lifecycle !== undefined && typeof lifecycle !== 'boolean') {
     throw new Error('invalid graph')
   }
+  if (strictApprovals !== undefined && typeof strictApprovals !== 'boolean') {
+    throw new Error('invalid graph')
+  }
   if (!Array.isArray(changes)) {
     throw new Error(invalidChangesMessage)
   }
@@ -75,6 +220,7 @@ export function validateGraphShell(graph, changes, invalidChangesMessage = 'inva
     complete,
     reportDangling: danglingReferences === 'report',
     lifecycleOptIn: lifecycle === true,
+    strictApprovals: strictApprovals === true,
   }
 }
 
@@ -91,10 +237,23 @@ function isAbsentOrEmptyArray(value) {
 }
 
 // A tombstone records that a node existed and was removed. It carries no
-// current version and no dependencies of its own.
-export function parseTombstone(scope, fields) {
-  const { nodeScope, id, version, inputs, groups, deletedFromVersion, tombstoneAt, generation } =
-    fields
+// current version and no live dependencies. What it depended on may be recorded
+// apart, as `formerInputs` or `formerGroups` (EG-14b), in the snapshot's `shape`.
+export function parseTombstone(scope, shape, fields) {
+  const {
+    nodeScope,
+    id,
+    version,
+    inputs,
+    groups,
+    deletedFromVersion,
+    tombstoneAt,
+    generation,
+    lineage,
+    formerInputs,
+    formerGroups,
+    evidence,
+  } = fields
   if (
     nodeScope !== scope ||
     !isNonEmptyCode(id) ||
@@ -102,7 +261,8 @@ export function parseTombstone(scope, fields) {
     !isOptionalVersion(deletedFromVersion) ||
     !isOptionalVersion(tombstoneAt) ||
     !isAbsentOrEmptyArray(inputs) ||
-    !isAbsentOrEmptyArray(groups)
+    !isAbsentOrEmptyArray(groups) ||
+    lineage !== undefined
   ) {
     throw new Error('invalid node')
   }
@@ -111,6 +271,8 @@ export function parseTombstone(scope, fields) {
     deletedFromVersion: normalizeOptionalVersion(deletedFromVersion),
     tombstoneAt: normalizeOptionalVersion(tombstoneAt),
     generation: parseGeneration(generation, 'invalid node'),
+    former: parseFormerDeps(shape, formerInputs, formerGroups),
+    evidence: parseEvidence(evidence, { isTombstone: true }),
   }
 }
 
@@ -120,7 +282,10 @@ export function parseTombstone(scope, fields) {
 //
 // Update: { scope, id, from, to } (0.1 contract; `kind: 'update'` is optional).
 // Delete: { scope, id, kind: 'delete', from } with no `to` (EG-08). A deletion
-//   asserts confirmed removal, so it is refused on an incomplete manifest.
+//   asserts confirmed removal, so it is refused on an incomplete manifest unless
+//   the change itself says how it is known: `evidence: 'confirmedAbsent'`
+//   (EG-14). With that evidence `from` may be `null`, for a node whose version
+//   was not known when it was removed.
 // Restore / reappear: { scope, id, kind, to } with no `from` (EG-09). The target
 //   must be a tombstone.
 // Regain visibility: { scope, id, kind: 'regainVisibility', to }. The target
@@ -150,8 +315,13 @@ export function validateChanges(
   let unconfirmedDeletion = false
   for (const c of changes) {
     if (!isRecord(c)) throw new Error('invalid change')
-    const { scope: cScope, id, kind, from, to, tombstoneAt } = c
+    const { scope: cScope, id, kind, from, to, tombstoneAt, evidence } = c
     if (kind !== undefined && !CHANGE_KINDS.has(kind)) throw new Error('invalid change')
+    // Only a removal carries evidence, and only one kind of it. A partition that
+    // was not read, an unknown version or a possible move is none.
+    if (evidence !== undefined && (kind !== 'delete' || evidence !== 'confirmedAbsent')) {
+      throw new Error('invalid change')
+    }
     if (cScope !== scope || !versions.has(id) || seen.has(id)) throw new Error('invalid change')
     const currentVersion = versions.get(id)
 
@@ -180,8 +350,10 @@ export function validateChanges(
 
     const isDelete = kind === 'delete'
     const isLose = kind === 'loseVisibility'
+    // The one change that may name an unknown version: a confirmed removal.
+    const fromUnknown = from === null && currentVersion === null && evidence !== undefined
     if (
-      !isNonEmptyCode(from) ||
+      (!fromUnknown && !isNonEmptyCode(from)) ||
       (isDelete
         ? to !== undefined || !isOptionalVersion(tombstoneAt)
         : isLose
@@ -190,20 +362,22 @@ export function validateChanges(
     ) {
       throw new Error('invalid change')
     }
-    if (currentVersion === null || currentVersion !== from) {
+    if (!fromUnknown && (currentVersion === null || currentVersion !== from)) {
       throw new Error('invalid change')
     }
     seen.add(id)
     if (kind !== undefined) usesKinds = true
     if (isDelete) {
-      if (!complete) unconfirmedDeletion = true
-      effectiveChanges.push({
+      if (!complete && evidence === undefined) unconfirmedDeletion = true
+      const change = {
         scope: cScope,
         id,
         kind: 'delete',
         from,
         tombstoneAt: normalizeOptionalVersion(tombstoneAt),
-      })
+      }
+      if (evidence !== undefined) change.evidence = evidence
+      effectiveChanges.push(change)
     } else if (isLose) {
       effectiveChanges.push({ scope: cScope, id, kind, from })
     } else if (to !== from) {

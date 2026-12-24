@@ -39,4 +39,5 @@
   <symbol id="icon-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m4.5 4.5 15 15M19.5 4.5l-15 15"></path></symbol>
   <!-- Original to open-evidence-graph (MIT) -->
   <symbol id="icon-status-unknown" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9" stroke-dasharray="2.6 4.47"></circle><path d="M8.5 12h7"></path></symbol>
+  <symbol id="icon-eye-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 9.5c2.3 3.7 5.5 5.5 9.5 5.5s7.2-1.8 9.5-5.5"></path><path d="M5.5 14 4 16.5"></path><path d="M12 15v3.5"></path><path d="M18.5 14l1.5 2.5"></path></symbol>
 </svg>

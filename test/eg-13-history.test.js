@@ -66,32 +66,94 @@ const pipeline = () =>
 
 function effectiveEvents(ledger, revision, knownAt) {
   const overlay = new Map()
+  const corrections = []
   for (const e of ledger.events) {
-    if (e.type === 'correction' && e.revision <= knownAt) overlay.set(e.corrects, e.replacement)
+    if (e.revision > knownAt) break
+    if (e.type === 'correction') {
+      overlay.set(e.corrects, { event: e.replacement, sourceKnownAt: e.revision })
+      corrections.push(e)
+    }
   }
   const out = []
   for (const e of ledger.events) {
     if (e.revision > revision) break
     if (e.type === 'correction') continue
-    out.push(overlay.has(e.revision) ? overlay.get(e.revision) : e)
+    const entry = overlay.has(e.revision) ? overlay.get(e.revision) : { event: e, sourceKnownAt: e.revision }
+    const afterCorrection = corrections.some(
+      (c) => c.revision > entry.sourceKnownAt && c.revision <= knownAt && c.corrects < e.revision,
+    )
+    out.push({ rev: e.revision, event: entry.event, sourceKnownAt: entry.sourceKnownAt, afterCorrection })
   }
   return out
 }
 
 function fromScratch(ledger, revision, knownAt = revision) {
   let g = JSON.parse(JSON.stringify(ledger.baseline))
-  for (const e of effectiveEvents(ledger, revision, knownAt)) {
+  for (const { rev, event: e, sourceKnownAt, afterCorrection } of effectiveEvents(ledger, revision, knownAt)) {
     if (e === null) continue
     if (e.type === 'change') {
       g = applyChanges(g, e.changes)
     } else if (e.type === 'reverify') {
-      g = reverifyInputs(g, e.inputs === undefined ? { id: e.id } : { id: e.id, inputs: e.inputs })
+      let approved = e.approved
+      if (approved === undefined && afterCorrection) {
+        const recSnap = fromScratch(ledger, rev - 1, sourceKnownAt)
+        const updated = reverifyInputs(recSnap, e.inputs === undefined ? { id: e.id } : { id: e.id, inputs: e.inputs })
+        const node = updated.nodes.find((n) => n.id === e.id)
+        const edges = node.groups !== undefined ? node.groups.flatMap((gr) => gr.inputs) : node.inputs
+        const filter = e.inputs === undefined ? null : new Set(e.inputs)
+        const seen = new Set()
+        approved = []
+        for (const edge of edges) {
+          if (seen.has(edge.id) || (filter !== null && !filter.has(edge.id))) continue
+          const target = recSnap.nodes.find((n) => n.id === edge.id)
+          if (target === undefined || target.state === 'deleted' || target.version === null) continue
+          seen.add(edge.id)
+          approved.push({
+            id: edge.id,
+            consumedVersion: edge.consumedVersion,
+            consumedGeneration: edge.consumedGeneration ?? 0,
+          })
+        }
+      }
+      if (approved !== undefined) {
+        const byInput = new Map(approved.map((a) => [a.id, a]))
+        const updateEdge = (edge) => {
+          const rec = byInput.get(edge.id)
+          if (rec === undefined) return edge
+          const out = { id: edge.id, consumedVersion: rec.consumedVersion }
+          if (rec.consumedGeneration > 0) out.consumedGeneration = rec.consumedGeneration
+          return out
+        }
+        g = applyChanges(
+          {
+            ...g,
+            nodes: g.nodes.map((n) => {
+              if (n.id !== e.id) return n
+              if (n.groups !== undefined) {
+                return { ...n, groups: n.groups.map((gr) => ({ ...gr, inputs: gr.inputs.map(updateEdge) })) }
+              }
+              return { ...n, inputs: n.inputs.map(updateEdge) }
+            }),
+          },
+          [],
+        )
+      } else {
+        g = reverifyInputs(g, e.inputs === undefined ? { id: e.id } : { id: e.id, inputs: e.inputs })
+      }
     } else if (e.type === 'declare') {
       g = applyChanges({ ...g, nodes: [...g.nodes, ...e.nodes] }, [])
     } else if (e.type === 'rewire') {
       const key = e.groups !== undefined ? 'groups' : 'inputs'
       g = applyChanges(
-        { ...g, nodes: g.nodes.map((n) => (n.id === e.id ? { ...n, [key]: e[key] } : n)) },
+        {
+          ...g,
+          // Declaring the dependencies again also resolves an unresolved lineage (EG-14b).
+          nodes: g.nodes.map((n) => {
+            if (n.id !== e.id) return n
+            const { lineage, ...rest } = n
+            return { ...rest, [key]: e[key] }
+          }),
+        },
         [],
       )
     } else if (e.type === 'coverage') {
@@ -116,7 +178,7 @@ function assertBitForBit(ledger, label) {
 
 test('EG-13: a ledger reconstructs the snapshot and impact as of any revision', () => {
   let ledger = createHistoryLedger(pipeline())
-  assert.equal(ledger.format, 'open-evidence-graph/history@1')
+  assert.equal(ledger.format, 'open-evidence-graph/history@2')
   assert.equal(ledger.shape, 'alternatives')
   assert.deepEqual(ledger.events, [])
   ledger = appendHistory(ledger, [
@@ -525,7 +587,7 @@ test('EG-13: invalid events are refused and a failed batch appends nothing', () 
   }
 })
 
-test('EG-13: a ledger survives a JSON round trip, and tampering is detected, never trusted', () => {
+test('EG-13: a ledger survives a JSON round trip, and malformed or unreplayable ledgers are rejected', () => {
   let ledger = createHistoryLedger(pipeline(), { checkpointInterval: 2 })
   ledger = appendHistory(ledger, [
     change(del('primary')),

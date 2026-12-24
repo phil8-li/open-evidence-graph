@@ -68,6 +68,8 @@ export type StaleEdge = {
   readonly consumedVersion: string
   readonly currentVersion: string
   readonly status: 'stale'
+  /** Present and `true` when an earlier approval lapsed under `strictApprovals`. */
+  readonly lapsed?: true
 }
 
 export type UnknownVersionEdge = {
@@ -291,10 +293,10 @@ export function explainImpact(
 //
 // Every 0.1 call keeps its 0.1 types and returns a deep-equal 0.1 result. A call
 // is lifecycle-aware when the snapshot holds a tombstone, uses `generation`,
-// `restoration` or `consumedGeneration`, sets `lifecycle: true` or
-// `danglingReferences: 'report'`, or any change carries `kind`. Only
-// lifecycle-aware calls return the optional fields declared below, and only they
-// can report `provenInvalid: true`.
+// `restoration`, `consumedGeneration`, `lineage` or `evidence`, sets
+// `lifecycle: true` or `danglingReferences: 'report'`, or any change carries
+// `kind`. Only lifecycle-aware calls return the optional fields declared below,
+// and only they can report `provenInvalid: true`.
 
 /**
  * 0.1 behaviour: an edge to an undeclared node fails the call with
@@ -303,6 +305,7 @@ export function explainImpact(
 export type LegacySnapshotPolicy = {
   readonly danglingReferences?: 'reject' | undefined
   readonly lifecycle?: false | undefined
+  readonly strictApprovals?: false | undefined
   /** A node that carries a lifecycle field makes the call lifecycle-aware. */
   readonly nodes: readonly LegacyNodeShape[]
 }
@@ -313,9 +316,25 @@ export type LegacyNodeShape = {
   readonly state?: undefined
   readonly generation?: undefined
   readonly restoration?: undefined
+  readonly lineage?: undefined
+  readonly evidence?: undefined
 }
 
 export type DanglingReferencePolicy = 'reject' | 'report'
+
+/**
+ * EG-14: what one node states about itself, whatever `complete` says about the
+ * manifest as a whole. A statement that contradicts the node or the manifest is
+ * rejected with `invalid node`. No field means no statement.
+ *
+ * `observed`: this live node's version and its full dependency list were seen.
+ * `unobserved`: nothing about this live node was seen, not even whether it still
+ * exists. It has no version, and the manifest is incomplete.
+ */
+export type NodeEvidence = 'observed' | 'unobserved'
+
+/** EG-14: the removal of this node was confirmed independently of the manifest. */
+export type AbsenceEvidence = 'confirmedAbsent'
 
 /** A confirmed removal. `from` is the version being removed. A deletion has no `to`. */
 export type DeleteChange = {
@@ -324,6 +343,22 @@ export type DeleteChange = {
   readonly kind: 'delete'
   readonly from: string
   /** Opaque caller label for when the removal happened. Never interpreted. */
+  readonly tombstoneAt?: string | null | undefined
+  /** EG-14: needed on an incomplete manifest, which cannot confirm a removal by itself. */
+  readonly evidence?: AbsenceEvidence | undefined
+  readonly to?: never
+}
+
+/**
+ * EG-14: a confirmed removal of a node whose version was not known at the time.
+ * `from` must be an explicit `null`.
+ */
+export type ConfirmedAbsenceChange = {
+  readonly scope: string
+  readonly id: string
+  readonly kind: 'delete'
+  readonly from: null
+  readonly evidence: AbsenceEvidence
   readonly tombstoneAt?: string | null | undefined
   readonly to?: never
 }
@@ -340,6 +375,7 @@ export type GraphChange =
   | Change
   | UpdateChange
   | DeleteChange
+  | ConfirmedAbsenceChange
   | RestoreChange
   | ReappearChange
   | RegainVisibilityChange
@@ -350,8 +386,11 @@ export type EffectiveDeleteChange = {
   readonly scope: string
   readonly id: string
   readonly kind: 'delete'
-  readonly from: string
+  /** `null` only for a `ConfirmedAbsenceChange`. */
+  readonly from: string | null
   readonly tombstoneAt: string | null
+  /** EG-14: present only when the change carried it. */
+  readonly evidence?: AbsenceEvidence
 }
 
 export type EffectiveChange =
@@ -361,8 +400,11 @@ export type EffectiveChange =
   | EffectiveVisibilityChange
 
 /**
- * A node that existed and was removed. It has no current version and no
- * dependencies. The same tombstone is valid in all three snapshot shapes.
+ * A node that existed and was removed. It has no current version and no live
+ * dependencies. A tombstone without a dependency record is valid in all three
+ * snapshot shapes. One with a record is valid only in the shape of that record,
+ * even when the record is empty; every function refuses it elsewhere with
+ * `invalid node`.
  */
 export type Tombstone = {
   readonly scope: string
@@ -375,6 +417,19 @@ export type Tombstone = {
   readonly version?: null | undefined
   readonly inputs?: readonly [] | undefined
   readonly groups?: readonly [] | undefined
+  /**
+   * EG-14b: what the deleted version depended on, as it was approved. Written by
+   * `applyDeletion`, `applyChanges` and ledger events; never traversed. An empty
+   * list says that the node was a source. Absent means that nobody recorded it.
+   * A removal of a node whose version was not known records nothing.
+   * Standard snapshots take ids, versioned snapshots take edges.
+   */
+  readonly formerInputs?: readonly (string | VersionedLifecycleInput)[] | undefined
+  /** EG-14b: `formerInputs` in the alternatives shape. A tombstone has at most one of the two. */
+  readonly formerGroups?: readonly LifecycleDependencyGroup[] | undefined
+  readonly lineage?: undefined
+  /** EG-14: the removal was confirmed independently of the manifest. */
+  readonly evidence?: AbsenceEvidence | undefined
   /** EG-09: generation of the incarnation that was deleted. Absent means 0. */
   readonly generation?: number | undefined
 }
@@ -385,6 +440,14 @@ export type LiveNodeState = {
   readonly generation?: number | undefined
   /** EG-09: how the current incarnation came back. Requires `generation >= 1`. */
   readonly restoration?: RestorationKind | undefined
+  /**
+   * EG-14b: `'unresolved'` says that this node's dependencies are not known. It
+   * declares none, always needs review, and never grounds anything. Only
+   * `rewireInputs` (or a ledger `rewire` event) resolves it.
+   */
+  readonly lineage?: 'unresolved' | undefined
+  /** EG-14: what this node states about itself. */
+  readonly evidence?: NodeEvidence | undefined
 }
 
 export type LifecycleGraph = {
@@ -393,6 +456,8 @@ export type LifecycleGraph = {
   readonly danglingReferences?: DanglingReferencePolicy | undefined
   /** `true` asks for lifecycle-aware results even with no tombstone present. */
   readonly lifecycle?: boolean | undefined
+  /** `true` lapses earlier approvals on updates, stale `loseVisibility`, or mismatched `regainVisibility` until `reverifyInputs` or `rewireInputs`. */
+  readonly strictApprovals?: boolean | undefined
   readonly nodes: readonly ((GraphNode & LiveNodeState) | Tombstone)[]
 }
 
@@ -410,6 +475,8 @@ export type LifecycleVersionedGraph = {
   readonly danglingReferences?: DanglingReferencePolicy | undefined
   /** `true` asks for lifecycle-aware results even with no tombstone present. */
   readonly lifecycle?: boolean | undefined
+  /** `true` lapses earlier approvals on updates, stale `loseVisibility`, or mismatched `regainVisibility` until `reverifyInputs` or `rewireInputs`. */
+  readonly strictApprovals?: boolean | undefined
   readonly nodes: readonly (LifecycleVersionedGraphNode | Tombstone)[]
 }
 
@@ -431,10 +498,12 @@ export type LifecycleAlternativeGraph = {
   readonly danglingReferences?: DanglingReferencePolicy | undefined
   /** `true` asks for lifecycle-aware results even with no tombstone present. */
   readonly lifecycle?: boolean | undefined
+  /** `true` lapses earlier approvals on updates, stale `loseVisibility`, or mismatched `regainVisibility` until `reverifyInputs` or `rewireInputs`. */
+  readonly strictApprovals?: boolean | undefined
   readonly nodes: readonly (LifecycleAlternativeGraphNode | Tombstone)[]
 }
 
-/** `confirmed` is `false` whenever the manifest is incomplete. */
+/** `confirmed`: the manifest is complete, or the tombstone carries `evidence: 'confirmedAbsent'`. */
 export type TombstoneRecord = {
   readonly id: string
   readonly deletedFromVersion: string | null
@@ -489,6 +558,7 @@ export type LifecycleImpactCause =
   | RestorationCause
   | 'proposedChange'
   | 'danglingReference'
+  | 'unresolvedLineage'
   | 'transitive'
 
 export type LifecycleAffectedNode = {
@@ -505,6 +575,8 @@ export type LifecycleImpactResult = {
   readonly danglingReferences?: DanglingEdge[]
   /** EG-09: present only when the call proposes a restoration or reappearance. */
   readonly restorations?: RestorationRecord[]
+  /** EG-14b: present only when the snapshot holds a node whose dependencies are not known. */
+  readonly unresolvedLineageNodes?: string[]
 }
 
 export type LifecycleImpactCauseKind =
@@ -512,6 +584,7 @@ export type LifecycleImpactCauseKind =
   | DeletionCause
   | 'danglingReference'
   | 'restoredNode'
+  | 'unresolvedLineage'
   | 'restoredInput'
   | 'regainedVisibility'
   | 'lostVisibility'
@@ -528,7 +601,9 @@ export type LifecycleVersionedImpactNode = {
   readonly origin: LifecycleSnapshotSeedOrigin | null
   /**
    * `provenInvalid`: a mandatory prerequisite is confirmed absent (deleted, or
-   * missing from a complete manifest). Version changes stay `possibleImpact`.
+   * missing from a complete manifest). Version changes stay `possibleImpact`. On
+   * an incomplete manifest only an `observed` node can be proven invalid, by a
+   * chain of observed nodes from a removal with its own evidence.
    */
   readonly assessment: 'possibleImpact' | 'provenInvalid'
   readonly provenInvalid: boolean
@@ -558,6 +633,8 @@ export type LifecycleSnapshotValidationResult = {
   /** EG-09: edges into a node that came back. Disjoint from every other edge list. */
   readonly restoredInputEdges?: RestoredInputEdge[]
   readonly hasRestoredInputs?: boolean
+  /** EG-14b: present only when the snapshot holds a node whose dependencies are not known. */
+  readonly unresolvedLineageNodes?: string[]
   readonly snapshotImpact: LifecycleVersionedImpactNode[]
   readonly proposedChanges: EffectiveChange[]
   readonly affected: LifecycleVersionedImpactNode[]
@@ -568,6 +645,7 @@ export type LifecycleAlternativeImpactReason =
   | DeletionCause
   | 'danglingReference'
   | 'restoredNode'
+  | 'unresolvedLineage'
   | 'restoredInput'
   | 'regainedVisibility'
   | 'lostVisibility'
@@ -608,7 +686,11 @@ export type LifecycleAlternativeEvaluationResult = {
   readonly tombstones?: TombstoneRecord[]
   readonly affected: LifecycleAlternativeAffectedNode[]
   readonly preserved: PreservedNode[]
-  /** Never contains a tombstone. Always empty when `complete` is `false`. */
+  /**
+   * Never contains a tombstone. When `complete` is `false`, holds only `observed`
+   * nodes that are grounded through `observed` nodes, so it is empty when no node
+   * carries evidence.
+   */
   readonly fresh: string[]
   readonly unresolvedCycleNodes: string[]
   readonly provenInvalidNodes?: string[]
@@ -629,6 +711,8 @@ export type LifecycleAlternativeEvaluationResult = {
    * with no dependencies in finitely many steps, so a cycle never supports itself.
    */
   readonly grounding?: GroundingStep[]
+  /** EG-14b: present only when the snapshot holds a node whose dependencies are not known. */
+  readonly unresolvedLineageNodes?: string[]
 }
 
 export type LifecycleCausalPath = CausalPath & {
@@ -672,19 +756,20 @@ export type LifecycleExplainImpactResult = {
 /**
  * Replace each deleted node with a tombstone, in place in declaration order.
  * Consumers keep their declared edges. Returns a new normalized snapshot.
- * Throws `unconfirmed deletion` when `complete` is `false`.
+ * Throws `unconfirmed deletion` when `complete` is `false` and a change carries
+ * no `evidence`.
  */
 export function applyDeletion(
   graph: LifecycleAlternativeGraph,
-  changes: readonly DeleteChange[],
+  changes: readonly (DeleteChange | ConfirmedAbsenceChange)[],
 ): LifecycleAlternativeGraph
 export function applyDeletion(
   graph: LifecycleVersionedGraph,
-  changes: readonly DeleteChange[],
+  changes: readonly (DeleteChange | ConfirmedAbsenceChange)[],
 ): LifecycleVersionedGraph
 export function applyDeletion(
   graph: LifecycleGraph,
-  changes: readonly DeleteChange[],
+  changes: readonly (DeleteChange | ConfirmedAbsenceChange)[],
 ): LifecycleGraph
 
 export type TombstoneMigrationOptions = {
@@ -698,6 +783,12 @@ export type TombstoneMigrationOptions = {
     | undefined
   /** Fake version labels that earlier callers stored on deleted nodes. */
   readonly sentinelVersions?: readonly string[] | undefined
+  /**
+   * EG-14b: mark every node that came back and declares no dependencies as
+   * `lineage: 'unresolved'`. For snapshots written by 0.2, which dropped the
+   * dependencies of a deleted node. Default `false`.
+   */
+  readonly unresolvedRestorations?: boolean | undefined
 }
 
 export type MigratedTombstone = {
@@ -746,7 +837,12 @@ export type RestorationKind = 'restore' | 'reappear'
 /** `restoredNode`: the node itself came back. `restoredInput`: a direct input did. */
 export type RestorationCause = 'restoredNode' | 'restoredInput' | 'restoredUpstream'
 
-/** The deleted node is brought back as the same thing (for example from a backup). */
+/**
+ * The deleted node is brought back as the same thing (for example from a backup).
+ * When `to` is the deleted version and the tombstone records its dependencies,
+ * they come back exactly as they were approved. Otherwise the node comes back
+ * with `lineage: 'unresolved'` (EG-14b).
+ */
 export type RestoreChange = {
   readonly scope: string
   readonly id: string
@@ -755,7 +851,10 @@ export type RestoreChange = {
   readonly from?: never
 }
 
-/** Something appears again under the id of a deleted node. No continuity is claimed. */
+/**
+ * Something appears again under the id of a deleted node. No continuity is
+ * claimed, so it always comes back with `lineage: 'unresolved'` (EG-14b).
+ */
 export type ReappearChange = {
   readonly scope: string
   readonly id: string
@@ -826,6 +925,8 @@ export type RestoredInputEdge = {
 export type VersionedLifecycleInput = VersionedInput & {
   /** Generation of the input this edge was approved against. Absent means 0. */
   readonly consumedGeneration?: number | undefined
+  /** `true` when an earlier approval lapsed under `strictApprovals` and has not yet been re-verified. */
+  readonly lapsed?: boolean | undefined
 }
 
 /**
@@ -864,19 +965,68 @@ export function reverifyInputs(
   request: ReverifyRequest,
 ): LifecycleVersionedGraph
 
+// EG-14b: Dependencies of a node that came back
+
+export type RewireRequest = {
+  /** The live node whose dependencies are declared. */
+  readonly id: string
+  /** Standard and versioned snapshots. An empty list says that the node is a source. */
+  readonly inputs?: readonly (string | VersionedLifecycleInput)[] | undefined
+  /** Alternatives snapshots. An empty list says that the node is a source. */
+  readonly groups?: readonly LifecycleDependencyGroup[] | undefined
+}
+
+/**
+ * State what a live node depends on, replacing what it declared before. This is
+ * the only way to resolve `lineage: 'unresolved'`. Each edge is an approval of
+ * the version and generation it names.
+ */
+export function rewireInputs(
+  graph: LifecycleAlternativeGraph,
+  request: RewireRequest,
+): LifecycleAlternativeGraph
+export function rewireInputs(
+  graph: LifecycleVersionedGraph,
+  request: RewireRequest,
+): LifecycleVersionedGraph
+export function rewireInputs(graph: LifecycleGraph, request: RewireRequest): LifecycleGraph
+
 // EG-13: Append-only history ledger and as-of reconstruction
 
 export type HistorySnapshot = LifecycleGraph | LifecycleVersionedGraph | LifecycleAlternativeGraph
+
+/** One input approval recorded on a stored `reverify` event at append time. */
+export type RecordedApproval = {
+  readonly id: string
+  readonly consumedVersion: string
+  readonly consumedGeneration: number
+}
+
+/** One node state recorded on a stored `coverage` event for an `'observed'` statement. */
+export type RecordedObservation = {
+  readonly id: string
+  readonly version: string
+  readonly generation: number
+  readonly inputs?: readonly (string | VersionedLifecycleInput)[] | undefined
+  readonly groups?: readonly LifecycleDependencyGroup[] | undefined
+}
 
 /** An event that changes the state of the snapshot. */
 export type HistoryStateEventInput =
   /** Apply changes to node versions and lifecycle state. */
   | { readonly type: 'change'; readonly changes: readonly GraphChange[]; readonly label?: string | undefined }
-  /** A consumer was re-verified against its current inputs. */
+  /**
+   * A consumer was re-verified against its current inputs. When an earlier
+   * revision is later corrected, replay derives the exact approvals from this
+   * event's as-recorded timeline (omitting `approved` by default to keep events
+   * compact). Caller-supplied `approved` is validated against live state at
+   * append time.
+   */
   | {
       readonly type: 'reverify'
       readonly id: string
       readonly inputs?: readonly string[] | undefined
+      readonly approved?: readonly RecordedApproval[] | undefined
       readonly label?: string | undefined
     }
   /** New nodes were declared. Their ids must be unused. */
@@ -885,7 +1035,7 @@ export type HistoryStateEventInput =
       readonly nodes: HistorySnapshot['nodes']
       readonly label?: string | undefined
     }
-  /** A live node's dependencies were replaced. */
+  /** A live node's dependencies were replaced. Also resolves an unresolved lineage. */
   | {
       readonly type: 'rewire'
       readonly id: string
@@ -893,8 +1043,24 @@ export type HistoryStateEventInput =
       readonly groups?: readonly LifecycleDependencyGroup[] | undefined
       readonly label?: string | undefined
     }
-  /** The manifest became complete or incomplete. */
-  | { readonly type: 'coverage'; readonly complete: boolean; readonly label?: string | undefined }
+  /**
+   * The manifest became complete or incomplete, or single nodes were observed,
+   * lost, or confirmed absent (EG-14). `evidence: null` withdraws a statement.
+   * An item takes no other key than `id` and `evidence`. Set
+   * `preserveConfirmedAbsences: true` when transitioning from `complete: true`
+   * to `complete: false` to carry `evidence: 'confirmedAbsent'` onto existing
+   * confirmed tombstones.
+   */
+  | {
+      readonly type: 'coverage'
+      readonly complete: boolean
+      readonly evidence?:
+        | readonly { readonly id: string; readonly evidence: NodeEvidence | AbsenceEvidence | null }[]
+        | undefined
+      readonly observed?: readonly RecordedObservation[] | undefined
+      readonly preserveConfirmedAbsences?: boolean | undefined
+      readonly label?: string | undefined
+    }
 
 /**
  * A correction never edits the event it corrects. It is appended, and applies
@@ -913,22 +1079,61 @@ export type HistoryCorrectionInput = {
 
 export type HistoryEventInput = HistoryStateEventInput | HistoryCorrectionInput
 
-export type HistoryEvent = HistoryEventInput & { readonly revision: number }
+/** Written by `migrateHistoryLedger` only. Revisions before it were recorded by 0.2. */
+export type HistoryMigrationEvent = {
+  readonly type: 'migration'
+  readonly from: 'open-evidence-graph/history@1'
+}
+
+export type HistoryEvent = (HistoryEventInput | HistoryMigrationEvent) & { readonly revision: number }
+
+/** Opt-in chained SHA-256 digests over baseline and every stored event. */
+export type HistoryIntegrity = {
+  readonly algorithm: 'sha256'
+  readonly baselineDigest: string
+  readonly headDigest: string
+  readonly eventDigests: readonly string[]
+}
 
 /** Plain frozen JSON. Revision 0 is the baseline; event `n` produces revision `n`. */
 export type HistoryLedger = {
-  readonly format: 'open-evidence-graph/history@1'
+  readonly format: 'open-evidence-graph/history@2'
   readonly checkpointInterval: number
   readonly shape: 'standard' | 'versioned' | 'alternatives'
   readonly baseline: HistorySnapshot
   readonly events: readonly HistoryEvent[]
+  /** Present when created with `{ integrity: true }`. Verified by `verifyHistoryLedger`. */
+  readonly integrity?: HistoryIntegrity | undefined
 }
+
+/** A ledger stored by 0.2. Every history function but `migrateHistoryLedger` refuses it. */
+export type HistoryLedgerV1 = {
+  readonly format: 'open-evidence-graph/history@1'
+  readonly checkpointInterval: number
+  readonly shape: 'standard' | 'versioned' | 'alternatives'
+  readonly baseline: HistorySnapshot
+  readonly events: readonly (HistoryEventInput & { readonly revision: number })[]
+}
+
+/**
+ * EG-14b: upgrade a ledger that 0.2 recorded, by appending one `migration`
+ * event. Views up to the old head still give the answer 0.2 gave, marked
+ * `recordedUnder`. In every later view a node that came back has unresolved
+ * lineage until it is rewired. A current ledger is returned unchanged. A ledger
+ * with a view that does not replay, or with an event that 0.2 could not have
+ * recorded, throws `invalid ledger`.
+ */
+export function migrateHistoryLedger(ledger: HistoryLedger | HistoryLedgerV1): HistoryLedger
 
 export type HistoryLedgerOptions = {
   /** Revisions between cached checkpoints. Default 64. */
   readonly checkpointInterval?: number | undefined
   /** Needed only when the baseline declares no edge yet. Default then: `versioned`. */
   readonly shape?: 'standard' | 'versioned' | 'alternatives' | undefined
+  /** When `true`, sets `strictApprovals: true` on the baseline so version reversions never silently reinstate lapsed approvals. */
+  readonly strictApprovals?: boolean | undefined
+  /** When `true`, maintains a browser-safe chained SHA-256 `integrity` record verified by `verifyHistoryLedger`. */
+  readonly integrity?: boolean | undefined
 }
 
 export function createHistoryLedger(
@@ -968,6 +1173,8 @@ export type HistoryImpactSummary = {
   readonly fresh: string[] | null
   readonly tombstones: string[]
   readonly approvalInvalidated: string[]
+  /** EG-14b: nodes whose dependencies are not known. Present only when there are any. */
+  readonly unresolvedLineage?: string[]
 }
 
 export type AppliedCorrection = {
@@ -984,6 +1191,11 @@ export type HistoryPoint = {
   readonly snapshot: HistorySnapshot
   readonly impact: HistoryImpactSummary
   readonly appliedCorrections: AppliedCorrection[]
+  /**
+   * EG-14b: this answer was recorded by 0.2 and is repeated as it was. 0.2 lost
+   * the dependencies of a node that came back and could call it fresh.
+   */
+  readonly recordedUnder?: 'open-evidence-graph/history@1'
 }
 
 export function reconstructAsOf(
@@ -1003,6 +1215,7 @@ export type HistoryComparison = {
     /** Came back between the two points, by restoration or reappearance. */
     readonly restored: string[]
     readonly versionChanged: { readonly id: string; readonly from: string | null; readonly to: string | null }[]
+    /** Live at both points, with other dependencies or a lineage that became known or unknown. */
     readonly dependenciesChanged: string[]
   }
   readonly impact: {
@@ -1058,16 +1271,44 @@ export function replayCorrections(
   corrections: readonly Omit<HistoryCorrectionInput, 'type'>[],
 ): CorrectionReplay
 
+export type HistoryVerificationOptions = {
+  /** Trusted head digest previously obtained from `computeLedgerDigest(ledger)`. */
+  readonly expectedDigest?: string | undefined
+  /** Trusted head revision count stored apart from the ledger JSON. */
+  readonly expectedHead?: number | undefined
+}
+
 export type HistoryVerification = {
   readonly ok: boolean
   /** Number of (revision, knownAt) views compared. */
   readonly checked: number
   readonly mismatches: { readonly revision: number; readonly knownAt: number }[]
+  /** Computed chained SHA-256 head digest. Present when `ledger.integrity` or verification options are used. */
+  readonly digest?: string
+  /** `true` when the integrity chain and any supplied expected digest/head match. Present with `digest`. */
+  readonly integrityOk?: boolean
 }
 
 /**
- * Compare the checkpointed reconstruction of every revision, as recorded and
- * as corrected, with a full replay from the baseline. Equality is exact:
- * the serialized snapshots must be identical.
+ * Compute the deterministic, browser-safe chained SHA-256 head digest over a
+ * ledger's baseline and every stored event in revision order. Store
+ * `(head, digest)` apart and pass it to `verifyHistoryLedger` on reload to
+ * detect changed events, removed events, swapped pairs, or baseline edits.
  */
-export function verifyHistoryLedger(ledger: HistoryLedger): HistoryVerification
+export function computeLedgerDigest(ledger: HistoryLedger): string
+
+/**
+ * Compare the checkpointed reconstruction of every revision, as recorded and
+ * as corrected, with a full replay from the baseline. Without `ledger.integrity`
+ * or `options`, this checks schema, event validity, and cache-vs-scratch
+ * reconstruction consistency only. An embedded `{ integrity: true }` block
+ * detects accidental damage (in-place edits without updating the chain) only;
+ * it does not detect a dropped tail whose digests were removed or a stripped
+ * `integrity` block. To detect removed events or deliberate edits on a
+ * deserialized ledger, store `{ expectedDigest, expectedHead }` apart and pass
+ * both here.
+ */
+export function verifyHistoryLedger(
+  ledger: HistoryLedger,
+  options?: HistoryVerificationOptions | undefined,
+): HistoryVerification

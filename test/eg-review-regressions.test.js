@@ -12,6 +12,7 @@ import {
   migrateToTombstoneSnapshot,
   reconstructAsOf,
   reverifyInputs,
+  rewireInputs,
   validateSnapshot,
 } from '../index.js'
 
@@ -51,18 +52,22 @@ test('F1 (high): an edge that claims a later incarnation than the tombstone cann
   // The new incarnation is above everything any edge claims.
   assert.equal(applied.nodes[0].generation, 2)
   const res = evaluateAlternatives(applied)
-  assert.deepEqual(res.fresh, ['x'])
+  // EG-14b: the hand-written tombstone does not say that `x` was a source.
+  assert.deepEqual(res.fresh, [])
+  assert.deepEqual(res.unresolvedLineageNodes, ['x'])
   assert.deepEqual(res.restoredInputEdges.map((e) => [e.consumedGeneration, e.currentGeneration]), [[1, 2]])
-  assert.equal(res.affected[0].approvalInvalidated, true)
+  assert.deepEqual(res.affected.map((a) => [a.id, a.approvalInvalidated]), [['x', false], ['c', true]])
   // The proposal reports the generation the node will really get.
   const v = {
     ...g,
     nodes: [g.nodes[0], { scope: S, id: 'c', version: '1', inputs: [{ id: 'x', consumedVersion: '1', consumedGeneration: 1 }] }],
   }
   assert.equal(validateSnapshot(v, [restore('x')]).affected[1].restoredInputs[0].currentGeneration, 2)
-  assert.equal(validateSnapshot(applyChanges(v, [restore('x')])).affected[0].approvalInvalidated, true)
+  assert.equal(validateSnapshot(applyChanges(v, [restore('x')])).affected[1].approvalInvalidated, true)
   // Only an explicit re-verification clears it.
-  assert.deepEqual(evaluateAlternatives(reverifyInputs(applied, { id: 'c' })).fresh, ['x', 'c'])
+  const declared = rewireInputs(applied, { id: 'x', groups: [] })
+  assert.deepEqual(evaluateAlternatives(declared).fresh, ['x'])
+  assert.deepEqual(evaluateAlternatives(reverifyInputs(declared, { id: 'c' })).fresh, ['x', 'c'])
 })
 
 test('F1b (high): the same hole through library helpers only (restore, re-verify, omit, migrate, restore)', () => {
@@ -82,8 +87,9 @@ test('F1b (high): the same hole through library helpers only (restore, re-verify
   const migrated = migrateToTombstoneSnapshot(stored, { deleted: [{ id: 'x' }] }).graph
   const back = applyChanges(migrated, [restore('x')])
   const res = evaluateAlternatives(back)
-  assert.deepEqual(res.fresh, ['x'])
-  assert.deepEqual(res.affected.map((a) => [a.id, a.approvalInvalidated]), [['c', true]])
+  // EG-14b: migration records no lineage, so `x` is not a source either.
+  assert.deepEqual(res.fresh, [])
+  assert.deepEqual(res.affected.map((a) => [a.id, a.approvalInvalidated]), [['c', true], ['x', false]])
 })
 
 test('F3 (low): a snapshot whose only nodes are tombstones keeps its shape through applyChanges', () => {
@@ -157,16 +163,17 @@ test('F8 (low): a generation that cannot be incremented is refused at the bounda
   assert.equal(applyChanges(ok, [restore('x')]).nodes[0].generation, Number.MAX_SAFE_INTEGER)
 })
 
-test('F2, F4 (documented limits): what the standard shape and a restored derived node cannot carry', () => {
+test('F2 (documented limit), F4 (fixed by EG-14b): the standard shape and a restored derived node', () => {
   // F2: the standard shape records no approvals. A proposed restoration flags the
-  // consumer; once applied, nothing in the snapshot can remember it.
-  const std = { scope: S, complete: true, nodes: [{ scope: S, id: 'x', state: 'deleted' }, { scope: S, id: 'c', version: '1', inputs: ['x'] }] }
+  // consumer; once applied, nothing in the snapshot can remember it. (The tombstone
+  // says that `x` was a source. Without that, EG-14b flags `x` itself.)
+  const std = { scope: S, complete: true, nodes: [{ scope: S, id: 'x', state: 'deleted', deletedFromVersion: '1', formerInputs: [] }, { scope: S, id: 'c', version: '1', inputs: ['x'] }] }
   assert.deepEqual(impact(std, [restore('x')]).affected.map((a) => a.cause), ['restoredNode', 'restoredInput'])
   assert.deepEqual(impact(applyChanges(std, [restore('x')]), []).affected, [])
   assert.equal(messageOf(() => reverifyInputs(applyChanges(std, [restore('x')]), { id: 'c' })), 'invalid options')
 
-  // F4: a restored node comes back with no dependencies. Until they are declared
-  // again it is a source, even if it was a stale derived node before.
+  // F4: a restored node used to come back with no dependencies, so a stale derived
+  // node was a fresh source afterwards. It now comes back with the edge it had.
   const g = {
     scope: S,
     complete: true,
@@ -178,11 +185,11 @@ test('F2, F4 (documented limits): what the standard shape and a restored derived
   assert.deepEqual(evaluateAlternatives({ ...g, lifecycle: true }).fresh, ['y'])
   let ledger = createHistoryLedger(g)
   ledger = appendHistory(ledger, [{ type: 'change', changes: [del('x')] }, { type: 'change', changes: [restore('x')] }])
-  assert.deepEqual(reconstructAsOf(ledger, 2).impact.fresh, ['y', 'x'])
-  // Declaring the dependencies again brings the stale edge back.
+  assert.deepEqual(reconstructAsOf(ledger, 2).impact.fresh, ['y'])
+  // Declaring the same dependencies again changes nothing.
   ledger = appendHistory(ledger, [{ type: 'rewire', id: 'x', groups: [allOf('y')] }])
   assert.deepEqual(reconstructAsOf(ledger, 3).impact.fresh, ['y'])
-  assert.deepEqual(compareHistoryPoints(ledger, 2, 3).nodes.dependenciesChanged, ['x'])
+  assert.deepEqual(compareHistoryPoints(ledger, 2, 3).nodes.dependenciesChanged, [])
 })
 
 test('Audit (high): only a real re-verification is reported as approvalReverified', () => {

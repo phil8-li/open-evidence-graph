@@ -42,6 +42,12 @@ jobs:
           npm pack --pack-destination "$WORK_DIR"
           TARBALL="$(ls "$WORK_DIR"/open-evidence-graph-*.tgz)"
 
+          # Verify packed files include the optional ledger-file subpath and core stays browser-safe.
+          # List first: grep -q stops reading early, and GNU tar then fails with a write error.
+          tar -tzf "$TARBALL" > "$WORK_DIR/files.txt"
+          grep -q '^package/ledger-file\.js$' "$WORK_DIR/files.txt"
+          grep -q '^package/ledger-file\.d\.ts$' "$WORK_DIR/files.txt"
+
           CONSUMER="$WORK_DIR/consumer"
           mkdir -p "$CONSUMER"
           cd "$CONSUMER"
@@ -56,27 +62,43 @@ jobs:
 
           npm install --no-audit --no-fund "$TARBALL"
 
+          # Main entry and src/ must not import node:* built-ins.
+          if grep -rnE "['\"]node:" node_modules/open-evidence-graph/index.js node_modules/open-evidence-graph/src; then exit 1; fi
+
           cat > smoke.mjs <<'EOF'
           import assert from 'node:assert/strict'
-          import { writeFileSync } from 'node:fs'
+          import { mkdtempSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs'
+          import { tmpdir } from 'node:os'
+          import { join } from 'node:path'
           import {
             DEFAULT_EXPLAIN_LIMITS,
             appendHistory,
             applyChanges,
             applyDeletion,
             compareHistoryPoints,
+            computeLedgerDigest,
             createHistoryLedger,
             evaluateAlternatives,
             explainImpact,
             impact,
             iterateCausalPaths,
+            migrateHistoryLedger,
             migrateToTombstoneSnapshot,
             reconstructAsOf,
             replayCorrections,
             reverifyInputs,
+            rewireInputs,
             validateSnapshot,
             verifyHistoryLedger,
           } from 'open-evidence-graph'
+          import {
+            LEDGER_FILE_FORMAT,
+            clearStaleLedgerLock,
+            createLedgerFile,
+            inspectLedgerFile,
+            openLedgerFile,
+            recoverLedgerFile,
+          } from 'open-evidence-graph/ledger-file'
 
           const node = (id, inputs = []) => ({ id, inputs, scope: 'demo', version: '1' })
           const graph = {
@@ -229,6 +251,140 @@ jobs:
           const verification = verifyHistoryLedger(replay.ledger)
           assert.equal(verification.ok, true)
 
+          // 0.4.0: strictApprovals, chained SHA-256 integrity, preserveConfirmedAbsences, correction-safe reverify.
+          let strictLedger = createHistoryLedger(agraph, { strictApprovals: true, integrity: true })
+          strictLedger = appendHistory(strictLedger, [
+            { type: 'change', changes: [{ scope: 'demo', id: 'p', from: '1', to: '2' }] },
+            { type: 'change', changes: [{ scope: 'demo', id: 'p', from: '2', to: '1' }] },
+          ])
+          assert.equal(evaluateAlternatives(reconstructAsOf(strictLedger, 2).snapshot).staleEdges[0].lapsed, true)
+          const strictDigest = computeLedgerDigest(strictLedger)
+          const strictVerify = verifyHistoryLedger(JSON.parse(JSON.stringify(strictLedger)), {
+            expectedDigest: strictDigest,
+            expectedHead: 2,
+          })
+          assert.equal(strictVerify.ok, true)
+          assert.equal(strictVerify.integrityOk, true)
+          strictLedger = appendHistory(strictLedger, [
+            { type: 'change', changes: [{ scope: 'demo', id: 'p', kind: 'delete', from: '1' }] },
+            { type: 'coverage', complete: false, preserveConfirmedAbsences: true },
+          ])
+          assert.equal(reconstructAsOf(strictLedger, 4).snapshot.nodes[0].evidence, 'confirmedAbsent')
+
+          // EG-14b: a derived node that comes back is never a source.
+          const stored = JSON.stringify(applyChanges(vgraph, [{ scope: 'demo', id: 'plot', kind: 'delete', from: '1' }]))
+          const again = applyChanges(JSON.parse(stored), [{ scope: 'demo', id: 'plot', kind: 'restore', to: '1' }])
+          assert.deepEqual(again.nodes[1].inputs, [{ id: 'data', consumedVersion: '1' }])
+          const edited = validateSnapshot(again, [{ scope: 'demo', id: 'data', from: '1', to: '2' }])
+          assert.deepEqual(edited.affected.map((a) => a.id).sort(), ['data', 'plot', 'report'])
+          const lost = applyChanges(JSON.parse(stored), [{ scope: 'demo', id: 'plot', kind: 'reappear', to: '1' }])
+          const l6 = validateSnapshot(lost)
+          assert.deepEqual(l6.unresolvedLineageNodes, ['plot'])
+          const resolved = rewireInputs(lost, { id: 'plot', inputs: [{ id: 'data', consumedVersion: '1' }] })
+          assert.equal('unresolvedLineageNodes' in validateSnapshot(resolved), false)
+          const old = {
+            format: 'open-evidence-graph/history@1',
+            checkpointInterval: 64,
+            shape: 'versioned',
+            baseline: vgraph,
+            events: [
+              { revision: 1, type: 'change', changes: [{ scope: 'demo', id: 'plot', kind: 'delete', from: '1' }] },
+              { revision: 2, type: 'change', changes: [{ scope: 'demo', id: 'plot', kind: 'restore', to: '1' }] },
+            ],
+          }
+          assert.throws(() => reconstructAsOf(old, 2), { message: 'ledger needs migration' })
+          const migratedLedger = migrateHistoryLedger(old)
+          const oldPoint = reconstructAsOf(migratedLedger, 2)
+          assert.equal(oldPoint.recordedUnder, 'open-evidence-graph/history@1')
+          assert.deepEqual(oldPoint.impact.affected, ['report'])
+          assert.deepEqual(reconstructAsOf(migratedLedger, 3).impact.unresolvedLineage, ['plot'])
+
+          // EG-14: a confirmed removal, an unseen part and a certified alternative
+          // in one incomplete snapshot.
+          const mixed = {
+            scope: 'demo',
+            complete: false,
+            nodes: [
+              { scope: 'demo', id: 'gone', state: 'deleted', deletedFromVersion: '1', evidence: 'confirmedAbsent' },
+              { ...alt('dark'), version: null, evidence: 'unobserved' },
+              { ...alt('src'), evidence: 'observed' },
+              { ...alt('strict', [anyOf('gone')]), evidence: 'observed' },
+              { ...alt('dash', [anyOf('gone', 'src')]), evidence: 'observed' },
+              { ...alt('blind', [{ mode: 'any-of', inputs: [{ id: 'dark', consumedVersion: '1' }] }]), evidence: 'observed' },
+            ],
+          }
+          const l7 = evaluateAlternatives(mixed)
+          assert.equal(l7.tombstones[0].confirmed, true)
+          assert.deepEqual(l7.provenInvalidNodes, ['gone', 'strict'])
+          assert.deepEqual(l7.fresh, ['src', 'dash'])
+          assert.deepEqual(l7.preserved.map((p) => p.id), ['dash'])
+          assert.deepEqual(l7.possibleImpactNodes, ['blind'])
+          assert.deepEqual(l7.uncertifiedNodes, ['dark'])
+          const partial = { ...vgraph, complete: false }
+          const unconfirmed = [{ scope: 'demo', id: 'data', kind: 'delete', from: '1' }]
+          assert.throws(() => applyChanges(partial, unconfirmed), { message: 'unconfirmed deletion' })
+          const confirmed = applyChanges(partial, [{ ...unconfirmed[0], evidence: 'confirmedAbsent' }])
+          assert.equal(validateSnapshot(confirmed).tombstones[0].confirmed, true)
+          // A removal of an unknown version records no dependencies, and a record
+          // in the shape of another snapshot is refused.
+          const unseen = applyChanges(mixed, [{ scope: 'demo', id: 'dark', kind: 'delete', from: null, evidence: 'confirmedAbsent' }])
+          assert.equal('formerGroups' in unseen.nodes[1], false)
+          const misplaced = { ...vgraph, nodes: [...vgraph.nodes, { scope: 'demo', id: 'x', state: 'deleted', formerGroups: [] }] }
+          assert.throws(() => validateSnapshot(misplaced), { message: 'invalid node' })
+          const altered = JSON.parse(JSON.stringify(migratedLedger))
+          altered.events[0].type = 'unknown'
+          assert.throws(() => reconstructAsOf(altered, 3), { message: 'invalid ledger' })
+
+          // EG-15: optional append-only ledger file adapter.
+          const lfDir = mkdtempSync(join(tmpdir(), 'eg-15-smoke-'))
+          let lfState
+          let lfCommit
+          let lfDup
+          let lfRecords
+          let lfInspectOk
+          let lfInspectTorn
+          let lfRecover
+          let lfVerify
+          let lfClearLock
+          try {
+            const lfPath = join(lfDir, 'smoke.eglf')
+            const handle = await createLedgerFile(lfPath, vgraph)
+            assert.equal(LEDGER_FILE_FORMAT, 'open-evidence-graph/ledger-file@1')
+            lfCommit = await handle.append(
+              [{ type: 'change', changes: [{ scope: 'demo', id: 'data', from: '1', to: '2' }] }],
+              { expectedSequence: 0, commitId: 'smoke-c1' },
+            )
+            assert.equal(lfCommit.committed, true)
+            assert.equal(lfCommit.sequence, 1)
+            lfDup = await handle.append(
+              [{ type: 'change', changes: [{ scope: 'demo', id: 'data', from: '1', to: '2' }] }],
+              { expectedSequence: 0, commitId: 'smoke-c1' },
+            )
+            assert.equal(lfDup.duplicate, true)
+            await assert.rejects(
+              () => handle.append([{ type: 'reverify', id: 'plot' }], { expectedSequence: 0, commitId: 'smoke-c2' }),
+              { message: 'sequence conflict' },
+            )
+            const reopened = await openLedgerFile(lfPath)
+            lfState = await reopened.load()
+            lfRecords = await reopened.readRecords()
+            lfInspectOk = await inspectLedgerFile(lfPath)
+            lfVerify = await reopened.verify()
+            assert.equal(lfVerify.ok, true)
+            // Torn final record refused on open and recovered explicitly.
+            truncateSync(lfPath, statSync(lfPath).size - 5)
+            await assert.rejects(() => openLedgerFile(lfPath), { message: 'torn ledger tail' })
+            lfInspectTorn = await inspectLedgerFile(lfPath)
+            assert.equal(lfInspectTorn.status, 'tornTail')
+            lfRecover = await recoverLedgerFile(lfPath, { mode: 'truncate' })
+            assert.equal(lfRecover.recovered, true)
+            assert.equal(lfRecover.sequence, 0)
+            lfClearLock = await clearStaleLedgerLock(lfPath)
+            assert.equal(lfClearLock.cleared, false)
+          } finally {
+            rmSync(lfDir, { recursive: true, force: true })
+          }
+
           // Emit actual runtime JSON outputs as TypeScript object literals so tsc
           // performs non-tautological excess-property and missing-property checks.
           writeFileSync(
@@ -244,12 +400,22 @@ jobs:
               "  HistoryVerification,",
               "  ImpactResult,",
               "  LifecycleAlternativeEvaluationResult,",
+              "  LifecycleAlternativeGraph,",
               "  LifecycleExplainImpactResult,",
               "  LifecycleImpactResult,",
               "  LifecycleSnapshotValidationResult,",
               "  LifecycleVersionedGraph,",
               "  SnapshotValidationResult,",
               "} from 'open-evidence-graph'",
+              "import type {",
+              "  ClearStaleLockResult,",
+              "  LedgerCommitResult,",
+              "  LedgerFileInspection,",
+              "  LedgerFileState,",
+              "  LedgerFileVerification,",
+              "  LedgerRecordInfo,",
+              "  LedgerRecoveryResult,",
+              "} from 'open-evidence-graph/ledger-file'",
               `export const rt1: ImpactResult = ${JSON.stringify(r1)}`,
               `export const rt2: SnapshotValidationResult = ${JSON.stringify(r2)}`,
               `export const rt3: AlternativeEvaluationResult = ${JSON.stringify(r3)}`,
@@ -260,17 +426,70 @@ jobs:
               `export const lt4: LifecycleAlternativeEvaluationResult = ${JSON.stringify(l4)}`,
               `export const lt5: LifecycleExplainImpactResult = ${JSON.stringify(l5)}`,
               `export const lt6: LifecycleVersionedGraph = ${JSON.stringify(restored)}`,
+              `export const lt7: LifecycleVersionedGraph = ${stored}`,
+              `export const lt8: LifecycleVersionedGraph = ${JSON.stringify(lost)}`,
+              `export const lt9: LifecycleSnapshotValidationResult = ${JSON.stringify(l6)}`,
+              `export const lt10: LifecycleAlternativeEvaluationResult = ${JSON.stringify(l7)}`,
+              `export const lt11: LifecycleAlternativeGraph = ${JSON.stringify(mixed)}`,
+              `export const lt12: LifecycleVersionedGraph = ${JSON.stringify(confirmed)}`,
+              `export const ht0: HistoryLedger = ${JSON.stringify(migratedLedger)}`,
+              `export const ht0b: HistoryPoint = ${JSON.stringify(oldPoint)}`,
               `export const ht1: HistoryLedger = ${JSON.stringify(ledger)}`,
               `export const ht2: HistoryPoint = ${JSON.stringify(point)}`,
               `export const ht3: HistoryComparison = ${JSON.stringify(comparison)}`,
               `export const ht4: CorrectionReplay = ${JSON.stringify(replay)}`,
               `export const ht5: HistoryVerification = ${JSON.stringify(verification)}`,
+              `export const ht6: HistoryLedger = ${JSON.stringify(strictLedger)}`,
+              `export const ht7: HistoryVerification = ${JSON.stringify(strictVerify)}`,
+              `export const lft1: LedgerFileState = ${JSON.stringify(lfState)}`,
+              `export const lft2: LedgerCommitResult = ${JSON.stringify(lfCommit)}`,
+              `export const lft3: LedgerCommitResult = ${JSON.stringify(lfDup)}`,
+              `export const lft4: readonly LedgerRecordInfo[] = ${JSON.stringify(lfRecords)}`,
+              `export const lft5: LedgerFileInspection = ${JSON.stringify(lfInspectOk)}`,
+              `export const lft6: LedgerFileInspection = ${JSON.stringify(lfInspectTorn)}`,
+              `export const lft7: LedgerRecoveryResult = ${JSON.stringify(lfRecover)}`,
+              `export const lft8: LedgerFileVerification = ${JSON.stringify(lfVerify)}`,
+              `export const lft9: ClearStaleLockResult = ${JSON.stringify(lfClearLock)}`,
               '',
             ].join('\n'),
           )
           EOF
 
           node smoke.mjs
+
+          # EG-16: the packed explorer carries its preview and runs from the installed package.
+          cat > explorer.mjs <<'EOF'
+          import assert from 'node:assert/strict'
+          import { spawn } from 'node:child_process'
+          import { evaluateAlternatives } from 'open-evidence-graph'
+          import { createSession } from './node_modules/open-evidence-graph/demo/model.js'
+          import { applyEdit, createPreview, exportCopy, undoEdit } from './node_modules/open-evidence-graph/demo/preview.js'
+
+          const session = createSession('evidence')
+          const recorded = JSON.stringify(session.ledger)
+          const start = createPreview(session, {})
+          const { preview, problem } = applyEdit(start, { type: 'version', id: 'partner-feed', value: '1' })
+          assert.equal(problem, null)
+          const { note, snapshot } = JSON.parse(exportCopy(preview).text)
+          assert.match(note, /^Edited preview copy/)
+          assert.equal(snapshot.nodes[1].version, '1')
+          assert.deepEqual(evaluateAlternatives(snapshot).unknownVersionEdges, [])
+          assert.deepEqual(undoEdit(preview).present, start.present)
+          assert.equal(JSON.stringify(session.ledger), recorded)
+
+          const server = spawn(process.execPath, ['node_modules/open-evidence-graph/demo/serve.mjs', '0'])
+          try {
+            const url = await new Promise((done, fail) => {
+              server.stdout.on('data', (data) => done(String(data).match(/http:\S+/)[0]))
+              server.on('exit', () => fail(new Error('server exited')))
+            })
+            for (const name of ['', 'app.js', 'dom.js', 'edit-panel.js', 'preview.js']) assert.equal((await fetch(url + name)).status, 200, name)
+          } finally {
+            server.kill()
+          }
+          EOF
+
+          node explorer.mjs
 
           npm install --no-audit --no-fund --save-dev typescript@~5.8.0
           cat > tsconfig.json <<'EOF'
@@ -295,21 +514,25 @@ jobs:
             applyChanges,
             applyDeletion,
             compareHistoryPoints,
+            computeLedgerDigest,
             createHistoryLedger,
             evaluateAlternatives,
             explainImpact,
             impact,
             iterateCausalPaths,
+            migrateHistoryLedger,
             migrateToTombstoneSnapshot,
             reconstructAsOf,
             replayCorrections,
             reverifyInputs,
+            rewireInputs,
             validateSnapshot,
             verifyHistoryLedger,
             type AlternativeEvaluationResult,
             type AlternativeGraph,
             type CausalPath,
             type Change,
+            type ConfirmedAbsenceChange,
             type DeleteChange,
             type ExplainImpactResult,
             type Graph,
@@ -317,6 +540,7 @@ jobs:
             type GraphNode,
             type HistoryEventInput,
             type HistoryLedger,
+            type HistoryLedgerV1,
             type ImpactResult,
             type LifecycleAlternativeEvaluationResult,
             type LifecycleAlternativeGraph,
@@ -328,6 +552,22 @@ jobs:
             type Tombstone,
             type VersionedGraph,
           } from 'open-evidence-graph'
+          import {
+            LEDGER_FILE_FORMAT,
+            clearStaleLedgerLock,
+            createLedgerFile,
+            inspectLedgerFile,
+            openLedgerFile,
+            recoverLedgerFile,
+            type ClearStaleLockResult,
+            type LedgerCommitResult,
+            type LedgerFileHandle,
+            type LedgerFileInspection,
+            type LedgerFileState,
+            type LedgerFileVerification,
+            type LedgerRecordInfo,
+            type LedgerRecoveryResult,
+          } from 'open-evidence-graph/ledger-file'
 
           // 0.1.0 baseline consumer compatibility (mutable baseline types)
           const nodes: GraphNode[] = [
@@ -457,11 +697,74 @@ jobs:
             { type: 'coverage', complete: false },
             { type: 'correction', corrects: 1, replacement: null, reason: 'mistake' },
           ]
-          const ledger: HistoryLedger = appendHistory(createHistoryLedger(lag, { checkpointInterval: 8, shape: undefined }), events)
+          const ledger: HistoryLedger = appendHistory(createHistoryLedger(lag, { checkpointInterval: 8, shape: undefined, strictApprovals: true, integrity: true }), events)
           const fresh: string[] | null = reconstructAsOf(ledger, 0, { knownAt: undefined }).impact.fresh
           const restoredIds: string[] = compareHistoryPoints(ledger, 0, { revision: 1, knownAt: 1 }).nodes.restored
           const changed: boolean | undefined = replayCorrections(ledger, [{ corrects: 1, replacement: null }]).revisions[0]?.changed
-          const ok: boolean = verifyHistoryLedger(ledger).ok
+          const digest: string = computeLedgerDigest(ledger)
+          const ok: boolean = verifyHistoryLedger(ledger, { expectedDigest: digest, expectedHead: undefined }).ok
+          // EG-14b types
+          const remembered: Tombstone = { scope: 'demo', id: 'gone', state: 'deleted', deletedFromVersion: '1', formerInputs: [{ id: 'a', consumedVersion: '1' }], formerGroups: undefined }
+          // @ts-expect-error a tombstone has no lineage state: a missing record says it
+          const badTombstone: Tombstone = { scope: 'demo', id: 'gone', state: 'deleted', lineage: 'unresolved' }
+          const unresolvedGraph: LifecycleVersionedGraph = { scope: 'demo', complete: true, nodes: [remembered, { scope: 'demo', id: 'b', version: '1', lineage: 'unresolved', inputs: [] }] }
+          const unresolvedIds: string[] | undefined = validateSnapshot(unresolvedGraph).unresolvedLineageNodes
+          const rewired: LifecycleVersionedGraph = rewireInputs(unresolvedGraph, { id: 'b', inputs: [] })
+          const rewiredAlt: LifecycleAlternativeGraph = rewireInputs(lag, { id: 'b', groups: [] })
+          const v1: HistoryLedgerV1 = { format: 'open-evidence-graph/history@1', checkpointInterval: 64, shape: 'alternatives', baseline: lag, events: [] }
+          // @ts-expect-error a ledger that 0.2 recorded must be migrated first
+          const notMigrated: HistoryLedger = v1
+          const upgraded: HistoryLedger = migrateHistoryLedger(v1)
+          // EG-14 types
+          const absent: ConfirmedAbsenceChange = { scope: 'demo', id: 'b', kind: 'delete', from: null, evidence: 'confirmedAbsent' }
+          // @ts-expect-error a removal of an unknown version needs its own evidence
+          const unproven: GraphChange = { scope: 'demo', id: 'b', kind: 'delete', from: null }
+          // @ts-expect-error a live node is not confirmed absent
+          const contradiction: LifecycleVersionedGraph = { scope: 'demo', complete: false, nodes: [{ scope: 'demo', id: 'b', version: '1', evidence: 'confirmedAbsent', inputs: [] }] }
+          const seen: LifecycleVersionedGraph = { scope: 'demo', complete: false, nodes: [{ scope: 'demo', id: 'b', version: '1', evidence: 'observed', inputs: [] }, { scope: 'demo', id: 'c', version: null, evidence: 'unobserved', inputs: [] }] }
+          const seenProven: boolean | undefined = validateSnapshot(seen, [absent]).affected[0]?.provenInvalid
+          const coverage: HistoryEventInput = { type: 'coverage', complete: false, evidence: [{ id: 'b', evidence: 'observed' }, { id: 'c', evidence: null }] }
+          // An un-annotated snapshot with evidence does not resolve to the 0.1 overload.
+          const inferredSeen = { scope: 'demo', complete: false, nodes: [{ scope: 'demo', id: 'b', version: '1', evidence: 'observed' as const, inputs: [{ id: 'gone', consumedVersion: '1' }] }] }
+          // @ts-expect-error the runtime value can be `true` here
+          const inferredSeenLie: false | undefined = validateSnapshot(inferredSeen).affected[0]?.provenInvalid
+          void [unproven, contradiction, seenProven, coverage, inferredSeenLie]
+          void [badTombstone, unresolvedIds, rewired, rewiredAlt, notMigrated, upgraded]
+          // EG-15 types (including exactOptionalPropertyTypes undefined values)
+          const lfFormat: 'open-evidence-graph/ledger-file@1' = LEDGER_FILE_FORMAT
+          const checkLedgerFileTypes = async (): Promise<void> => {
+            const h: LedgerFileHandle = await createLedgerFile('x.eglf', lag, {
+              checkpointInterval: undefined,
+              shape: undefined,
+              lockTimeoutMs: undefined,
+            })
+            const h2: LedgerFileHandle = await openLedgerFile('x.eglf', { lockTimeoutMs: undefined })
+            const s: LedgerFileState = await h.load()
+            const c: LedgerCommitResult = await h2.append(events, {
+              expectedSequence: undefined,
+              commitId: undefined,
+              lockTimeoutMs: undefined,
+            })
+            const p: LedgerFileState = await h.replayPrefix(0)
+            const recs: readonly LedgerRecordInfo[] = await h.readRecords()
+            const ver: LedgerFileVerification = await h.verify()
+            const insp: LedgerFileInspection = await inspectLedgerFile('x.eglf')
+            const rec: LedgerRecoveryResult = await recoverLedgerFile('x.eglf', {
+              mode: undefined,
+              breakStaleLock: undefined,
+              staleAfterMs: undefined,
+              lockTimeoutMs: undefined,
+            })
+            const clr: ClearStaleLockResult = await clearStaleLedgerLock('x.eglf', {
+              staleAfterMs: undefined,
+              clearRecoveryLock: undefined,
+              force: undefined,
+            })
+            // @ts-expect-error invalid recovery mode
+            await recoverLedgerFile('x.eglf', { mode: 'repair' })
+            void [lfFormat, s, c, p, recs, ver, insp, rec, clr]
+          }
+          void checkLedgerFileTypes
           void r1
           void r2
           void r3

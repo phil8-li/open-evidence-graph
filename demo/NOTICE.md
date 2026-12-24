@@ -46,11 +46,11 @@ Vendored symbols (`icon-<name>`):
 `loader-circle`, `moon`, `plus`, `refresh-cw`, `rotate-ccw`, `search`,
 `sliders-horizontal`, `trash-2`, `triangle-alert`, `x`.
 
-One further symbol in the same file, `icon-status-unknown` (a dashed circle
-with a bar), is original to this repository and is not part of Open Icon
-Library.
+Two further symbols in the same file, `icon-status-unknown` (a dashed circle
+with a bar) and `icon-eye-off` (a closed eye), are original to this repository
+and are not part of Open Icon Library.
 
-`index.html` carries an inline copy of the same 27 symbols, so that an icon
+`index.html` carries an inline copy of the same 28 symbols, so that an icon
 renders in the same frame as the element that uses it. The copy is under the
 same licences as `icons/sprite.svg`.
 

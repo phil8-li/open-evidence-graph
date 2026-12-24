@@ -272,9 +272,22 @@ function oracleAlternatives(graph, changes) {
     }
     affected = downstreamOf(d, dist, seeds)
   }
-  // A tombstone is listed only while it explains an affected consumer.
+  // A tombstone is listed only while it causally explains an affected consumer
+  // (belongs to an unsatisfied group of that consumer).
+  const isGroupFresh = (id, g) => {
+    const usable = (inp) => d.edgeStatus(id, inp) === 'fresh' && fresh.has(inp.id)
+    return g.mode === 'all-of' ? g.inputs.every(usable) : g.inputs.some(usable)
+  }
   for (const id of d.tombstones) {
-    if (d.consumersOf(id).some((c) => affected.has(c))) affected.add(id)
+    if (
+      d.consumersOf(id).some((c) => {
+        if (!affected.has(c)) return false
+        const node = d.byId.get(c)
+        return node.groups.some((g) => !isGroupFresh(c, g) && g.inputs.some((inp) => inp.id === id))
+      })
+    ) {
+      affected.add(id)
+    }
   }
   const invalid = graph.complete ? leastFixedPoint(d, invalidStep) : new Set()
   const preserved = d.order.filter((id) => {
@@ -426,15 +439,24 @@ function checkAlternatives(graph, changes, label) {
     assert.equal(a.assessment, a.provenInvalid ? 'provenInvalid' : 'possibleImpact')
     assert.equal(a.reasons.includes('deletedNode'), d.deleted.has(a.id), `${label}: deletedNode`)
     const node = d.byId.get(a.id)
-    const inputs = node.state === 'deleted' ? [] : uniqueInputs(node)
+    // Only inputs in unsatisfied groups (or all inputs on an incomplete
+    // manifest when no group is unsatisfied) explain why the node is affected.
+    const causalInputs =
+      node.state === 'deleted'
+        ? []
+        : a.unsatisfiedGroups.length > 0
+          ? a.unsatisfiedGroups.flatMap((gi) => node.groups[gi].inputs)
+          : !graph.complete && !d.updates.includes(a.id) && !d.deleted.has(a.id)
+            ? uniqueInputs(node)
+            : []
     assert.equal(
       a.reasons.includes('deletedInput'),
-      inputs.some((inp) => d.deleted.has(inp.id)),
+      causalInputs.some((inp) => d.deleted.has(inp.id)),
       `${label}: deletedInput`,
     )
     assert.equal(
       a.reasons.includes('danglingReference'),
-      inputs.some((inp) => !d.byId.has(inp.id)),
+      causalInputs.some((inp) => !d.byId.has(inp.id)),
       `${label}: danglingReference`,
     )
     const chain = followVia(res.affected, a.id)

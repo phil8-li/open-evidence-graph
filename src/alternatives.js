@@ -5,17 +5,25 @@
 // of being grounded needs a confirmed absent node is provenInvalid.
 // EG-09: An edge approved against an earlier incarnation of its input is never
 // fresh, even when the version strings are identical.
+// EG-14b: A node whose dependencies are not known (`lineage: 'unresolved'`) is
+// never a source, so it is never fresh and never grounds anything.
+// EG-14: On an incomplete manifest a node can still be certified or proven invalid
+// when it and everything the conclusion rests on carry their own evidence.
 // EG-10: Every fresh node carries a grounded support that ends at a node with
 // no dependencies, so a cycle can never support itself.
 
 import {
+  forEachFormerEdge,
+  isConfirmedAbsent,
   isNonEmptyCode,
   isOptionalVersion,
   isRecord,
   isTombstoneState,
   nextGeneration,
   normalizeOptionalVersion,
+  parseEvidence,
   parseGeneration,
+  parseLineage,
   parseRestoration,
   parseTombstone,
   validateChanges,
@@ -36,7 +44,7 @@ function pushTo(map, id, record) {
   else list.push(record)
 }
 
-function classifyVersionedEdge(from, to, consumedVersion, currentVersion) {
+function classifyVersionedEdge(from, to, consumedVersion, currentVersion, lapsed = false) {
   if (consumedVersion === null || currentVersion === null) {
     let reason
     if (consumedVersion === null && currentVersion === null) {
@@ -58,16 +66,18 @@ function classifyVersionedEdge(from, to, consumedVersion, currentVersion) {
       },
     }
   }
-  if (consumedVersion !== currentVersion) {
+  if (consumedVersion !== currentVersion || lapsed) {
+    const record = {
+      from,
+      to,
+      consumedVersion,
+      currentVersion,
+      status: 'stale',
+    }
+    if (lapsed) record.lapsed = true
     return {
       status: 'stale',
-      record: {
-        from,
-        to,
-        consumedVersion,
-        currentVersion,
-        status: 'stale',
-      },
+      record,
     }
   }
   return { status: 'fresh', record: null }
@@ -78,7 +88,7 @@ function computeLocalLfp(
   nodeGroups,
   versions,
   edgeStatusByNode,
-  changedSet,
+  blockedSet,
   grounding = null,
 ) {
   const freshSet = new Set()
@@ -92,7 +102,7 @@ function computeLocalLfp(
   }
 
   for (const id of nodeOrder) {
-    if (changedSet.has(id) || versions.get(id) === null) continue
+    if (blockedSet.has(id) || versions.get(id) === null) continue
     const groups = nodeGroups.get(id)
     if (groups.length === 0) {
       freshSet.add(id)
@@ -177,7 +187,7 @@ function computeLocalLfp(
   return freshSet
 }
 
-function computeLocalGfp(nodeOrder, nodeGroups, versions, edgeStatusByNode, changedSet) {
+function computeLocalGfp(nodeOrder, nodeGroups, versions, edgeStatusByNode, blockedSet) {
   const inGfp = new Set(nodeOrder)
   const removeQueue = []
   const listeners = new Map()
@@ -188,7 +198,7 @@ function computeLocalGfp(nodeOrder, nodeGroups, versions, edgeStatusByNode, chan
   }
 
   for (const id of nodeOrder) {
-    if (changedSet.has(id) || versions.get(id) === null) {
+    if (blockedSet.has(id) || versions.get(id) === null) {
       inGfp.delete(id)
       removeQueue.push(id)
       continue
@@ -271,7 +281,10 @@ function computeLocalGfp(nodeOrder, nodeGroups, versions, edgeStatusByNode, chan
 // An all-of group fails when one input is absent or proven invalid; an any-of
 // group fails only when every alternative is. A cycle cannot prove itself invalid,
 // just as it cannot prove itself fresh.
-function computeProvenInvalid(nodeOrder, nodeGroups, edgeStatusByNode, deletedSet) {
+// EG-14: `provableSet` is `null` on a complete manifest. On an incomplete one it
+// holds the observed nodes: nothing is proven about any other node, and an
+// undeclared input is not missing, only not seen.
+function computeProvenInvalid(nodeOrder, nodeGroups, edgeStatusByNode, deletedSet, provableSet) {
   const invalid = new Set()
   const queue = []
   const listeners = new Map()
@@ -285,6 +298,7 @@ function computeProvenInvalid(nodeOrder, nodeGroups, edgeStatusByNode, deletedSe
       queue.push(id)
       continue
     }
+    if (provableSet !== null && !provableSet.has(id)) continue
     const groups = nodeGroups.get(id)
     const edgeStatuses = edgeStatusByNode.get(id)
     const remaining = new Array(groups.length)
@@ -293,7 +307,7 @@ function computeProvenInvalid(nodeOrder, nodeGroups, edgeStatusByNode, deletedSe
       const g = groups[gi]
       let missing = 0
       for (const inp of g.inputs) {
-        if (edgeStatuses.get(inp.id) === 'dangling') missing++
+        if (provableSet === null && edgeStatuses.get(inp.id) === 'dangling') missing++
       }
       if (g.mode === 'all-of') {
         remaining[gi] = 1
@@ -337,7 +351,7 @@ export function tombstoneRecord(tombstone, complete) {
     id: tombstone.id,
     deletedFromVersion: tombstone.deletedFromVersion,
     tombstoneAt: tombstone.tombstoneAt,
-    confirmed: complete,
+    confirmed: isConfirmedAbsent(tombstone, complete),
   }
   if (tombstone.generation > 0) record.generation = tombstone.generation
   return record
@@ -361,7 +375,7 @@ function isGroupSatisfied(group, edgeStatuses, freshSet) {
 }
 
 export function evaluateAlternatives(graph, changes = []) {
-  const { scope, nodes, complete, reportDangling, lifecycleOptIn } = validateGraphShell(
+  const { scope, nodes, complete, reportDangling, lifecycleOptIn, strictApprovals } = validateGraphShell(
     graph,
     changes,
     'invalid change',
@@ -380,7 +394,13 @@ export function evaluateAlternatives(graph, changes = []) {
   const tombstones = new Map()
   const generations = new Map()
   const restorationKinds = new Map()
+  // EG-14b: live nodes whose dependencies are not known, in declaration order.
+  const unresolvedSet = new Set()
   let usesGenerations = false
+  // EG-14: live nodes whose version and full dependency list were seen.
+  const observedSet = new Set()
+  let usesEvidence = false
+  let usesLapsed = false
 
   for (const n of nodes) {
     if (!isRecord(n)) throw new Error('invalid node')
@@ -395,10 +415,15 @@ export function evaluateAlternatives(graph, changes = []) {
       tombstoneAt,
       generation: rawGeneration,
       restoration: rawRestoration,
+      lineage,
+      formerInputs,
+      formerGroups,
+      evidence: rawEvidence,
     } = n
     if (rawGeneration !== undefined || rawRestoration !== undefined) usesGenerations = true
+    if (rawEvidence !== undefined) usesEvidence = true
     if (isTombstoneState(state)) {
-      const tombstone = parseTombstone(scope, {
+      const tombstone = parseTombstone(scope, 'alternatives', {
         nodeScope,
         id,
         version,
@@ -407,6 +432,10 @@ export function evaluateAlternatives(graph, changes = []) {
         deletedFromVersion,
         tombstoneAt,
         generation: rawGeneration,
+        lineage,
+        formerInputs,
+        formerGroups,
+        evidence: rawEvidence,
       })
       if (versions.has(id) || rawRestoration !== undefined) throw new Error('invalid node')
       if (tombstone.generation !== 0) generations.set(id, tombstone.generation)
@@ -437,10 +466,16 @@ export function evaluateAlternatives(graph, changes = []) {
     }
     const generation = parseGeneration(rawGeneration, 'invalid node')
     const restoration = parseRestoration(rawRestoration, generation)
+    if (parseLineage({ lineage, formerInputs, formerGroups }, inputs, rawGroups)) unresolvedSet.add(id)
+    const unresolved = unresolvedSet.has(id)
+    if (parseEvidence(rawEvidence, { isTombstone: false, version, unresolved, complete }) === 'observed') {
+      observedSet.add(id)
+    }
 
     const inputVersionForNode = new Map()
     // Allocated only when an edge names a generation, so 0.1 snapshots pay nothing.
     let inputGenerationForNode = null
+    const inputLapsedForNode = new Map()
     const normalizedGroups = []
     for (let gi = 0; gi < rawGroups.length; gi++) {
       const g = rawGroups[gi]
@@ -462,10 +497,16 @@ export function evaluateAlternatives(graph, changes = []) {
           id: inpId,
           consumedVersion: rawConsumedVersion,
           consumedGeneration: rawConsumedGeneration,
+          lapsed: rawLapsed,
         } = inp
         if (!isNonEmptyCode(inpId) || !isOptionalVersion(rawConsumedVersion)) {
           throw new Error('invalid edge')
         }
+        if (rawLapsed !== undefined && typeof rawLapsed !== 'boolean') {
+          throw new Error('invalid edge')
+        }
+        const lapsed = rawLapsed === true
+        if (lapsed) usesLapsed = true
         let consumedGeneration = 0
         if (rawConsumedGeneration !== undefined) {
           usesGenerations = true
@@ -477,20 +518,23 @@ export function evaluateAlternatives(graph, changes = []) {
 
         const consumedVersion = normalizeOptionalVersion(rawConsumedVersion)
         if (inputVersionForNode.has(inpId)) {
-          // One node cannot approve the same input at two versions or two incarnations.
+          // One node cannot approve the same input at two versions, incarnations, or lapsed states.
           const priorGeneration =
             inputGenerationForNode === null ? 0 : (inputGenerationForNode.get(inpId) ?? 0)
+          const priorLapsed = inputLapsedForNode.get(inpId) ?? false
           if (
             inputVersionForNode.get(inpId) !== consumedVersion ||
-            priorGeneration !== consumedGeneration
+            priorGeneration !== consumedGeneration ||
+            priorLapsed !== lapsed
           ) {
             throw new Error('invalid group')
           }
         } else {
           inputVersionForNode.set(inpId, consumedVersion)
           if (consumedGeneration !== 0) inputGenerationForNode.set(inpId, consumedGeneration)
+          if (lapsed) inputLapsedForNode.set(inpId, true)
         }
-        normalizedInputs.push({ id: inpId, consumedVersion, consumedGeneration })
+        normalizedInputs.push({ id: inpId, consumedVersion, consumedGeneration, lapsed })
       }
       normalizedGroups.push({ mode, inputs: normalizedInputs })
     }
@@ -550,7 +594,7 @@ export function evaluateAlternatives(graph, changes = []) {
             deletedFromVersion: tombstone.deletedFromVersion,
             tombstoneAt: tombstone.tombstoneAt,
             status: 'deletedInput',
-            confirmed: complete,
+            confirmed: isConfirmedAbsent(tombstone, complete),
             proposed: false,
           }
           deletedInputEdges.push(record)
@@ -587,6 +631,7 @@ export function evaluateAlternatives(graph, changes = []) {
             id,
             inp.consumedVersion,
             versions.get(inp.id),
+            inp.lapsed,
           )
           edgeStatuses.set(inp.id, edge.status)
           if (edge.status === 'stale') {
@@ -609,9 +654,19 @@ export function evaluateAlternatives(graph, changes = []) {
     tombstones,
   )
   const lifecycleAware =
-    usesKinds || tombstones.size > 0 || reportDangling || lifecycleOptIn || usesGenerations
+    usesKinds ||
+    tombstones.size > 0 ||
+    unresolvedSet.size > 0 ||
+    reportDangling ||
+    lifecycleOptIn ||
+    strictApprovals ||
+    usesGenerations ||
+    usesEvidence ||
+    usesLapsed
   const changedIds = effectiveChanges.map((c) => c.id)
   const changedSet = new Set(changedIds)
+  // Nodes that no fixed point may take as grounded, whatever their edges say.
+  const blockedSet = unresolvedSet.size === 0 ? changedSet : new Set([...changedIds, ...unresolvedSet])
 
   // EG-08: deletion roots are proposed deletions (change order) then recorded
   // tombstones (declaration order). A proposed deletion is evaluated against the
@@ -641,16 +696,16 @@ export function evaluateAlternatives(graph, changes = []) {
   const deletedSet = new Set(deletionRootIds)
   if (restorationById.size > 0) {
     const highestConsumed = new Map()
-    for (const id of nodeOrder) {
-      for (const g of nodeGroups.get(id)) {
-        for (const inp of g.inputs) {
-          if (!restorationById.has(inp.id)) continue
-          if (inp.consumedGeneration > (highestConsumed.get(inp.id) ?? 0)) {
-            highestConsumed.set(inp.id, inp.consumedGeneration)
-          }
-        }
+    const visit = (inp) => {
+      if (!restorationById.has(inp.id)) return
+      if (inp.consumedGeneration > (highestConsumed.get(inp.id) ?? 0)) {
+        highestConsumed.set(inp.id, inp.consumedGeneration)
       }
     }
+    for (const id of nodeOrder) for (const g of nodeGroups.get(id)) g.inputs.forEach(visit)
+    // An approval that a tombstone remembers may be reinstated later, so the
+    // new generation has to be above that claim too.
+    for (const t of tombstones.values()) forEachFormerEdge(t, visit)
     for (const id of nodeOrder) {
       const seenInputs = new Set()
       for (const g of nodeGroups.get(id)) {
@@ -707,7 +762,7 @@ export function evaluateAlternatives(graph, changes = []) {
     nodeGroups,
     versions,
     edgeStatusByNode,
-    changedSet,
+    blockedSet,
     groundingByNode,
   )
   const localGfp = computeLocalGfp(
@@ -715,7 +770,7 @@ export function evaluateAlternatives(graph, changes = []) {
     nodeGroups,
     versions,
     edgeStatusByNode,
-    changedSet,
+    blockedSet,
   )
 
   const unresolvedCycleSet = new Set()
@@ -727,7 +782,31 @@ export function evaluateAlternatives(graph, changes = []) {
     }
   }
 
-  const demonstrablyFreshSet = complete ? localLfp : new Set()
+  // EG-14: what was observed about a node ends with a change to it.
+  let observedNow = observedSet
+  if (!complete && observedSet.size > 0 && changedIds.length > 0) {
+    observedNow = new Set(observedSet)
+    for (const id of changedIds) observedNow.delete(id)
+  }
+  // On an incomplete manifest only observed nodes can be certified, and only by a
+  // derivation in which every node is observed. The rest of `localLfp` holds if
+  // nothing unseen contradicts it, which is not a certificate.
+  let demonstrablyFreshSet = localLfp
+  let certifiedGrounding = groundingByNode
+  if (!complete) {
+    demonstrablyFreshSet = new Set()
+    if (observedNow.size > 0) {
+      certifiedGrounding = new Map()
+      demonstrablyFreshSet = computeLocalLfp(
+        nodeOrder,
+        nodeGroups,
+        versions,
+        edgeStatusByNode,
+        new Set(nodeOrder.filter((id) => !observedNow.has(id))),
+        certifiedGrounding,
+      )
+    }
+  }
   const affectedSet = new Set()
 
   if (complete) {
@@ -745,11 +824,14 @@ export function evaluateAlternatives(graph, changes = []) {
       }
     }
     for (const id of nodeOrder) {
-      if (affectedSet.has(id)) continue
+      // A certified node stands on another alternative: what happened to one of
+      // its inputs neither affects it nor passes through it.
+      if (affectedSet.has(id) || demonstrablyFreshSet.has(id)) continue
       if (
         nodeStaleInputs.get(id).length > 0 ||
         nodeUnknownInputs.get(id).length > 0 ||
         unresolvedCycleSet.has(id) ||
+        unresolvedSet.has(id) ||
         listOf(nodeRestoredInputs, id).length > 0 ||
         listOf(nodeDeletedInputs, id).length > 0 ||
         listOf(nodeDanglingInputs, id).length > 0
@@ -761,23 +843,86 @@ export function evaluateAlternatives(graph, changes = []) {
     for (let i = 0; i < disturbQueue.length; i++) {
       const u = disturbQueue[i]
       for (const next of children.get(u)) {
-        if (affectedSet.has(next)) continue
+        if (affectedSet.has(next) || demonstrablyFreshSet.has(next)) continue
         affectedSet.add(next)
         disturbQueue.push(next)
       }
     }
   }
 
+  // Precompute each affected node's unsatisfied groups and causal inputs before
+  // pulling tombstones into `affectedSet` or building witnesses, so a disturbed
+  // edge in a satisfied `any-of` group never hijacks `via`, `origin`, or
+  // `deletedUpstream`.
+  const unsatisfiedGroupsByNode = new Map()
+  const causalInputsByNode = new Map()
+  for (const id of affectedSet) {
+    const groups = nodeGroups.get(id)
+    const edgeStatuses = edgeStatusByNode.get(id)
+    const unsat = []
+    const causal = new Set()
+    for (let gi = 0; gi < groups.length; gi++) {
+      const g = groups[gi]
+      if (!isGroupSatisfied(g, edgeStatuses, demonstrablyFreshSet)) {
+        unsat.push(gi)
+        for (const inp of g.inputs) {
+          if (edgeStatuses.get(inp.id) !== 'fresh' || !demonstrablyFreshSet.has(inp.id)) {
+            causal.add(inp.id)
+          }
+        }
+      }
+    }
+    // On an incomplete manifest, an unobserved node whose groups are all
+    // satisfied by observed fresh inputs is still disturbed because its full
+    // dependency list was not observed; any non-satisfied input can explain it.
+    if (
+      unsat.length === 0 &&
+      !complete &&
+      !observedNow.has(id) &&
+      !changedSet.has(id) &&
+      !deletedSet.has(id) &&
+      !unresolvedSet.has(id)
+    ) {
+      for (const g of groups) {
+        for (const inp of g.inputs) {
+          if (edgeStatuses.get(inp.id) !== 'fresh' || !demonstrablyFreshSet.has(inp.id)) {
+            causal.add(inp.id)
+          }
+        }
+      }
+    }
+    unsatisfiedGroupsByNode.set(id, unsat)
+    causalInputsByNode.set(id, causal)
+  }
+
   // EG-08: a recorded tombstone is listed only as the root of an affected
-  // consumer's witness. Once every consumer is preserved or has dropped the
-  // reference, the tombstone is history: it stays in `tombstones`, not `affected`.
+  // consumer's witness (when it belongs to a causal input of that consumer).
+  // Once every consumer is preserved or has dropped the reference, the
+  // tombstone is history: it stays in `tombstones`, not `affected`.
   for (const id of tombstones.keys()) {
     if (affectedSet.has(id)) continue
     for (const child of children.get(id)) {
-      if (affectedSet.has(child)) {
+      if (affectedSet.has(child) && causalInputsByNode.get(child).has(id)) {
         affectedSet.add(id)
+        unsatisfiedGroupsByNode.set(id, [])
+        causalInputsByNode.set(id, new Set())
         break
       }
+    }
+  }
+
+  // Only a complete manifest, or a removal with its own evidence, can prove a
+  // prerequisite absent. Computed before witness traversal so every
+  // `provenInvalid` entry traces `via` through `provenInvalid` predecessors.
+  let provenInvalidSet = new Set()
+  if (complete && lifecycleAware) {
+    provenInvalidSet = computeProvenInvalid(nodeOrder, nodeGroups, edgeStatusByNode, deletedSet, null)
+  } else if (!complete) {
+    const confirmedSet = new Set(
+      deletionRootIds.filter((id) => deletionById.has(id) || isConfirmedAbsent(tombstones.get(id), complete)),
+    )
+    if (confirmedSet.size > 0) {
+      provenInvalidSet = computeProvenInvalid(nodeOrder, nodeGroups, edgeStatusByNode, confirmedSet, observedNow)
     }
   }
 
@@ -787,18 +932,23 @@ export function evaluateAlternatives(graph, changes = []) {
   const originMap = new Map()
   const orderedAffected = []
 
-  function bfsOverAffected(seedList) {
+  function bfsOverAffected(seedList, { allowed = null } = {}) {
     const start = orderedAffected.length
     for (const { id, origin } of seedList) {
       if (!affectedSet.has(id) || parent.has(id)) continue
+      if (allowed !== null && !allowed.has(id)) continue
       parent.set(id, null)
       originMap.set(id, origin)
       orderedAffected.push(id)
     }
     for (let i = start; i < orderedAffected.length; i++) {
       const u = orderedAffected[i]
+      const uProven = provenInvalidSet.has(u)
       for (const next of children.get(u)) {
         if (!affectedSet.has(next) || parent.has(next)) continue
+        if (allowed !== null && !allowed.has(next)) continue
+        if (provenInvalidSet.has(next) && !uProven) continue
+        if (!causalInputsByNode.get(next).has(u)) continue
         parent.set(next, u)
         originMap.set(next, null)
         orderedAffected.push(next)
@@ -806,98 +956,214 @@ export function evaluateAlternatives(graph, changes = []) {
     }
   }
 
-  // EG-08 phase A: deleted nodes root everything they can explain, before any
-  // update or snapshot seed, so those witnesses terminate at the deleted node.
+  // EG-08 phase A: deleted nodes root everything they can causally explain,
+  // before any update or snapshot seed, so those witnesses terminate at the
+  // deleted node. The edge guard above ensures an unconfirmed tombstone never
+  // claims a provenInvalid node ahead of a confirmed removal.
   bfsOverAffected(deletionRootIds.map((id) => ({ id, origin: null })))
   const deletionReached = new Set(orderedAffected)
+
+  // Phase A2: on a complete manifest, direct causal dangling-reference
+  // consumers claim any remaining provenInvalid nodes before non-invalidating
+  // updates or snapshot seeds can claim them.
+  if (complete && provenInvalidSet.size > 0) {
+    const danglingProvenSeeds = []
+    for (const id of nodeOrder) {
+      if (!provenInvalidSet.has(id) || parent.has(id)) continue
+      const causal = causalInputsByNode.get(id)
+      const firstDangling = listOf(nodeDanglingInputs, id).find((e) => causal.has(e.from))
+      if (firstDangling !== undefined) {
+        danglingProvenSeeds.push({
+          id,
+          origin: { kind: 'danglingReference', from: firstDangling.from },
+        })
+      }
+    }
+    if (danglingProvenSeeds.length > 0) {
+      bfsOverAffected(danglingProvenSeeds, { allowed: provenInvalidSet })
+    }
+  }
 
   const initialSeeds = []
   for (const id of changedIds) {
     initialSeeds.push({ id, origin: null })
   }
   for (const id of nodeOrder) {
-    if (!affectedSet.has(id) || changedSet.has(id)) continue
-    const staleList = nodeStaleInputs.get(id)
-    const unknownList = nodeUnknownInputs.get(id)
-    const danglingList = listOf(nodeDanglingInputs, id)
-    const restoredList = listOf(nodeRestoredInputs, id)
-    if (danglingList.length > 0) {
+    if (!affectedSet.has(id) || changedSet.has(id) || parent.has(id)) continue
+    const causal = causalInputsByNode.get(id)
+    const firstDangling = listOf(nodeDanglingInputs, id).find((e) => causal.has(e.from))
+    const firstRestored = listOf(nodeRestoredInputs, id).find((e) => !e.proposed && causal.has(e.from))
+    const firstStale = nodeStaleInputs.get(id).find((e) => causal.has(e.from))
+    const firstUnknown = nodeUnknownInputs.get(id).find((e) => causal.has(e.from))
+    if (firstDangling !== undefined) {
       initialSeeds.push({
         id,
-        origin: { kind: 'danglingReference', from: danglingList[0].from },
+        origin: { kind: 'danglingReference', from: firstDangling.from },
       })
-    } else if (restoredList.length > 0 && !restoredList[0].proposed) {
+    } else if (firstRestored !== undefined) {
       initialSeeds.push({
         id,
-        origin: { kind: 'restoredInput', from: restoredList[0].from },
+        origin: { kind: 'restoredInput', from: firstRestored.from },
       })
-    } else if (staleList.length > 0) {
-      initialSeeds.push({ id, origin: { kind: 'staleEdge', from: staleList[0].from } })
-    } else if (unknownList.length > 0) {
+    } else if (firstStale !== undefined) {
+      initialSeeds.push({ id, origin: { kind: 'staleEdge', from: firstStale.from } })
+    } else if (firstUnknown !== undefined) {
       initialSeeds.push({
         id,
-        origin: { kind: 'unknownVersionEdge', from: unknownList[0].from },
+        origin: { kind: 'unknownVersionEdge', from: firstUnknown.from },
       })
+    } else if (unresolvedSet.has(id)) {
+      // No edge triggers this. What the node depends on is not known.
+      initialSeeds.push({ id, origin: null })
     }
   }
   bfsOverAffected(initialSeeds)
 
-  // Seed any remaining affected nodes (e.g., pure unresolved cycles without external roots).
-  for (const id of nodeOrder) {
-    if (!affectedSet.has(id) || parent.has(id)) continue
-    const groups = nodeGroups.get(id)
-    const edgeStatuses = edgeStatusByNode.get(id)
-    let cycleFrom = null
-    for (const g of groups) {
-      if (!isGroupSatisfied(g, edgeStatuses, demonstrablyFreshSet)) {
+  // Seed any remaining affected nodes (e.g., pure unresolved cycles without
+  // external roots). Find source SCCs of the remaining causal subgraph
+  // iteratively (Kosaraju, O(V + E), no recursion) so true cycle members are
+  // always seeded before nodes downstream of the cycle.
+  const remaining = []
+  const orderIndex = new Map()
+  for (let i = 0; i < nodeOrder.length; i++) {
+    const id = nodeOrder[i]
+    if (affectedSet.has(id) && !parent.has(id)) {
+      orderIndex.set(id, i)
+      remaining.push(id)
+    }
+  }
+  if (remaining.length > 0) {
+    const remSet = new Set(remaining)
+    const fwd = new Map()
+    const rev = new Map()
+    for (const id of remaining) {
+      fwd.set(id, [])
+      rev.set(id, [])
+    }
+    for (const v of remaining) {
+      const causal = causalInputsByNode.get(v)
+      for (const u of causal) {
+        if (!remSet.has(u)) continue
+        fwd.get(u).push(v)
+        rev.get(v).push(u)
+      }
+    }
+    const visited = new Set()
+    const finishOrder = []
+    for (const start of remaining) {
+      if (visited.has(start)) continue
+      visited.add(start)
+      const stack = [[start, 0]]
+      while (stack.length > 0) {
+        const frame = stack[stack.length - 1]
+        const list = fwd.get(frame[0])
+        if (frame[1] < list.length) {
+          const next = list[frame[1]++]
+          if (!visited.has(next)) {
+            visited.add(next)
+            stack.push([next, 0])
+          }
+        } else {
+          stack.pop()
+          finishOrder.push(frame[0])
+        }
+      }
+    }
+    const compId = new Map()
+    const comps = []
+    for (let i = finishOrder.length - 1; i >= 0; i--) {
+      const start = finishOrder[i]
+      if (compId.has(start)) continue
+      const cid = comps.length
+      const members = []
+      const stack = [start]
+      compId.set(start, cid)
+      while (stack.length > 0) {
+        const cur = stack.pop()
+        members.push(cur)
+        for (const prev of rev.get(cur)) {
+          if (!compId.has(prev)) {
+            compId.set(prev, cid)
+            stack.push(prev)
+          }
+        }
+      }
+      comps.push(members)
+    }
+    const sourceSeeds = []
+    for (let cid = 0; cid < comps.length; cid++) {
+      const members = comps[cid]
+      let isSource = true
+      for (const v of members) {
+        for (const u of rev.get(v)) {
+          if (compId.get(u) !== cid) {
+            isSource = false
+            break
+          }
+        }
+        if (!isSource) break
+      }
+      if (!isSource) continue
+      let seedId = members[0]
+      for (let i = 1; i < members.length; i++) {
+        if (orderIndex.get(members[i]) < orderIndex.get(seedId)) seedId = members[i]
+      }
+      const memberSet = new Set(members)
+      const causal = causalInputsByNode.get(seedId)
+      const groups = nodeGroups.get(seedId)
+      let cycleFrom = null
+      let fallbackFrom = null
+      for (const g of groups) {
         for (const inp of g.inputs) {
-          if (edgeStatuses.get(inp.id) !== 'fresh' || !demonstrablyFreshSet.has(inp.id)) {
+          if (!causal.has(inp.id)) continue
+          if (fallbackFrom === null) fallbackFrom = inp.id
+          if (memberSet.has(inp.id)) {
             cycleFrom = inp.id
             break
           }
         }
         if (cycleFrom !== null) break
       }
+      const chosen = cycleFrom ?? fallbackFrom
+      sourceSeeds.push({
+        id: seedId,
+        origin: chosen !== null ? { kind: 'unresolvedCycle', from: chosen } : null,
+      })
     }
-    const origin =
-      cycleFrom !== null ? { kind: 'unresolvedCycle', from: cycleFrom } : null
-    bfsOverAffected([{ id, origin }])
+    sourceSeeds.sort((a, b) => orderIndex.get(a.id) - orderIndex.get(b.id))
+    for (const seed of sourceSeeds) {
+      bfsOverAffected([seed])
+    }
   }
 
-  // Only a complete manifest can prove a prerequisite absent.
-  const provenInvalidSet =
-    complete && lifecycleAware
-      ? computeProvenInvalid(nodeOrder, nodeGroups, edgeStatusByNode, deletedSet)
-      : new Set()
-
   const affected = orderedAffected.map((id) => {
-    const groups = nodeGroups.get(id)
-    const edgeStatuses = edgeStatusByNode.get(id)
-    const unsatisfiedGroups = []
-    for (let gi = 0; gi < groups.length; gi++) {
-      if (!isGroupSatisfied(groups[gi], edgeStatuses, demonstrablyFreshSet)) {
-        unsatisfiedGroups.push(gi)
-      }
-    }
+    const unsatisfiedGroups = unsatisfiedGroupsByNode.get(id)
+    const causal = causalInputsByNode.get(id)
     const reasons = []
     const isDeleted = deletedSet.has(id)
     let hasDeletedInput = false
     for (const record of listOf(nodeDeletedInputs, id)) {
-      if (deletedSet.has(record.from)) hasDeletedInput = true
+      if (deletedSet.has(record.from) && causal.has(record.from)) hasDeletedInput = true
     }
-    const hasRestoredInput = listOf(nodeRestoredInputs, id).length > 0
+    const hasAnyRestoredInput = listOf(nodeRestoredInputs, id).length > 0
+    const hasAnyLapsedInput = nodeStaleInputs.get(id).some((e) => e.lapsed === true)
+    const hasCausalRestoredInput = listOf(nodeRestoredInputs, id).some((e) => causal.has(e.from))
+    const hasCausalDangling = listOf(nodeDanglingInputs, id).some((e) => causal.has(e.from))
+    const hasCausalStale = nodeStaleInputs.get(id).some((e) => causal.has(e.from))
+    const hasCausalUnknown = nodeUnknownInputs.get(id).some((e) => causal.has(e.from))
     if (isDeleted) reasons.push('deletedNode')
     if (hasDeletedInput) reasons.push('deletedInput')
-    if (listOf(nodeDanglingInputs, id).length > 0) reasons.push('danglingReference')
+    if (hasCausalDangling) reasons.push('danglingReference')
     if (deletionReached.has(id) && !isDeleted && !hasDeletedInput) {
       reasons.push('deletedUpstream')
     }
     if (restorationById.has(id)) reasons.push('restoredNode')
-    if (hasRestoredInput) reasons.push('restoredInput')
+    if (unresolvedSet.has(id)) reasons.push('unresolvedLineage')
+    if (hasCausalRestoredInput) reasons.push('restoredInput')
     if (visibilityKindById.has(id)) reasons.push(visibilityKindById.get(id))
     if (changedSet.has(id)) reasons.push('proposedChange')
-    if (nodeStaleInputs.get(id).length > 0) reasons.push('staleEdge')
-    if (nodeUnknownInputs.get(id).length > 0) reasons.push('unknownVersionEdge')
+    if (hasCausalStale) reasons.push('staleEdge')
+    if (hasCausalUnknown) reasons.push('unknownVersionEdge')
     if (unresolvedCycleSet.has(id)) reasons.push('unresolvedCycle')
     if (unsatisfiedGroups.length > 0) reasons.push('unsatisfiedGroup')
     if (!complete && localLfp.has(id)) reasons.push('incompleteCoverage')
@@ -913,13 +1179,13 @@ export function evaluateAlternatives(graph, changes = []) {
       reasons,
       unsatisfiedGroups,
     }
-    // EG-09: the approval of at least one direct input no longer stands.
-    if (lifecycleAware) entry.approvalInvalidated = hasRestoredInput
+    // EG-09 / EG-OPUS-02: the approval of at least one direct input no longer stands.
+    if (lifecycleAware) entry.approvalInvalidated = hasAnyRestoredInput || hasAnyLapsedInput
     return entry
   })
 
   const preserved = []
-  if (complete) {
+  if (demonstrablyFreshSet.size > 0) {
     for (const id of nodeOrder) {
       if (!demonstrablyFreshSet.has(id)) continue
       const groups = nodeGroups.get(id)
@@ -985,7 +1251,7 @@ export function evaluateAlternatives(graph, changes = []) {
     }
   }
 
-  return {
+  const result = {
     complete,
     cycleSemantics: 'least-fixed-point-grounding',
     staleEdges: staleEdges.map((e) => ({ ...e })),
@@ -1014,6 +1280,8 @@ export function evaluateAlternatives(graph, changes = []) {
         !affectedSet.has(id) &&
         !tombstones.has(id),
     ),
-    grounding: fresh.map((id) => ({ id, ...groundingByNode.get(id) })),
+    grounding: fresh.map((id) => ({ id, ...certifiedGrounding.get(id) })),
   }
+  if (unresolvedSet.size > 0) result.unresolvedLineageNodes = [...unresolvedSet]
+  return result
 }

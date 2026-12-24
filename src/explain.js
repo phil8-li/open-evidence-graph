@@ -117,7 +117,8 @@ export function iterateCausalPaths(graph, changes, options) {
 
   // Root order. 0.1 inputs: effective changes in change order. Lifecycle-aware
   // calls: deletions first (proposed, then tombstones), then updates, then
-  // consumers of dangling references in declaration order.
+  // consumers of dangling references and nodes of unresolved lineage in
+  // declaration order.
   let effectiveRootIds
   const rootKind = new Map()
   const proposedDeletionSet = new Set()
@@ -141,9 +142,11 @@ export function iterateCausalPaths(graph, changes, options) {
       rootKind.set(id, 'update')
     }
     for (const id of g.nodeOrder) {
-      if (rootKind.has(id) || !g.danglingByNode.has(id)) continue
+      if (rootKind.has(id)) continue
+      const dangling = g.danglingByNode.has(id)
+      if (!dangling && !g.unresolvedSet.has(id)) continue
       effectiveRootIds.push(id)
-      rootKind.set(id, 'dangling')
+      rootKind.set(id, dangling ? 'dangling' : 'lineage')
     }
     if (proposedDeletionSet.size > 0) {
       // A node that is being deleted cannot carry another root's change onward.
@@ -170,7 +173,12 @@ export function iterateCausalPaths(graph, changes, options) {
     } else if (depth > 0) {
       cause = 'transitive'
     } else {
-      cause = kind === 'update' ? 'proposedChange' : 'danglingReference'
+      cause =
+        kind === 'update'
+          ? 'proposedChange'
+          : kind === 'lineage'
+            ? 'unresolvedLineage'
+            : 'danglingReference'
     }
     return { root, target, path, depth, cause }
   }

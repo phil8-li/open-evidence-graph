@@ -41,6 +41,98 @@ The four 0.1 benchmarks (20,000-node chain), 0.1 source against this tree, in on
 
 Run-to-run noise on this shared machine is of the same size as most of these differences. The extra work on a 0.1 input is reading a few more keys per node and per edge.
 
+## Version 0.3 (EG-14b, EG-14)
+
+macOS `darwin` `arm64`, 15 CPUs, Node.js `v22.23.5`, 2026-12-23. Other work was loading the machine at the same time (load average above 100), so the absolute times are high. One run of the lines that are new in `npm run bench`:
+
+~~~text
+evaluateAlternatives (incomplete, all but one observed): 189.99 ms | heap delta 67.99 MB | 20000 fresh, 1 uncertified
+evaluateAlternatives (incomplete, confirmed removal of the head): 255.28 ms | heap delta -26.61 MB | 20000 proven invalid
+applyChanges (delete then restore 10000 derived nodes): 98.57 ms | heap delta 38.43 MB | 19999 derived nodes with their edges
+~~~
+
+In the same run, `evaluateAlternatives (grounding)`, the same chain on a complete manifest without evidence, took 403.98 ms. The runs are cold and in a fixed order, so the lines are not a comparison of the two paths. With evidence on an incomplete manifest the least fixed point is computed twice, which stays O(V + E).
+
+Cost of the new checks on 0.1 inputs: the packed 0.2.0 against this tree, interleaved in one process, 21 warm runs each. The script was run three times.
+
+| Function | 0.2 | 0.3 | Change in the three runs |
+| --- | --- | --- | --- |
+| `impact` | 12.3 to 19.9 ms | 12.8 to 21.0 ms | +4%, +6%, +4% |
+| `validateSnapshot` | 30.7 to 78.5 ms | 29.9 to 76.5 ms | -3%, +1%, -3% |
+| `evaluateAlternatives` | 130.5 to 164.2 ms | 128.6 to 173.9 ms | +6%, +3%, -7% |
+| `explainImpact` | 25.3 to 40.0 ms | 28.5 to 42.2 ms | -3%, +13%, +5% |
+
+The differences are the size of the noise. The extra work on a 0.1 input is reading four more keys per node.
+
+A tombstone now holds the dependencies of the node it replaced, so a snapshot does not shrink when a derived node is deleted.
+
+## Version 0.3 (EG-15: append-only ledger file adapter)
+
+macOS `darwin` `arm64`, 15 CPUs, Node.js `v22.23.5`, 2026-12-23 (machine shared with other lanes). Section 12 of `npm run bench` (200-node versioned chain, 50 sequential fsynced commits):
+
+~~~text
+ledger-file: create (200 nodes): 55.25 ms | 17907 bytes
+ledger-file: 50 fsynced commits: 1422.53 ms (28.45 ms/commit) | 39950 bytes
+ledger-file: open + load (51 records): 16.30 ms | head revision 50
+ledger-file: verify (51 prefixes, 101 views): 412.25 ms | ok=true
+~~~
+
+Commit latency (~28 ms/commit on this local SSD) is dominated by real `fsync` calls (lock metadata `fsync` plus record `fsync` per commit). Opening and verifying 51 records takes 16.30 ms; since 0.4, an open `LedgerFileHandle` caches its SHA-256 verified prefix and scans only newly appended bytes (falling back to a full scan from byte 0 if any prefix byte changes), keeping single-event appends well under 250 ms even at 4,000 nodes and 10,000 events.
+
+## Version 0.4 (long-lived host scale: 2k/5k and 4k/10k)
+
+### Host-shaped workload with an approval node covering all nodes (with and without `strictApprovals`)
+
+macOS `darwin` `arm64`, Node.js `v24.22.3`, 2026-12-24 (shared machine, load average 85 to 141, so judge by CPU time and growth ratios, not wall time). Synthetic host-shaped graph: 5% pages, 40% citations (`all-of` one page), 30% facts (`any-of` two citations), remaining derived nodes (`all-of` one fact), plus one `approval` node with `all-of` edges to all `V - 1` nodes. Workload: mixed page updates, citation `reverify` every 5th event, and full `approval` `reverify` every 50th event (5,000 events at 2,000 nodes; 10,000 events at 4,000 nodes).
+
+| Metric (median CPU ms / wall ms) | 2k/5k `strict=false` | 2k/5k `strict=true` | 4k/10k `strict=false` | 4k/10k `strict=true` |
+| --- | --- | --- | --- | --- |
+| Stored ledger JSON size | 0.8 MB | 0.8 MB | 1.6 MB | 1.6 MB |
+| `appendHistory` (one event, kept ledger, median of 9) | 29 ms / 156 ms | 31 ms / 99 ms | 83 ms / 132 ms | 95 ms / 114 ms |
+| `reconstructAsOf(ledger, head)` (median of 5) | 62 ms / 264 ms | 33 ms / 95 ms | 47 ms / 89 ms | 39 ms / 31 ms |
+| `appendHistory(JSON.parse(text), [reverify approval])` (median of 3) | 130 ms / 440 ms | 125 ms / 291 ms | 350 ms / 755 ms | 370 ms / 524 ms |
+| `appendHistory(ledger, [correction at rev 5])` (median of 3) | 150 ms / 709 ms | 142 ms / 395 ms | 466 ms / 1026 ms | 421 ms / 646 ms |
+| `computeLedgerDigest(JSON.parse(text))` (median of 3) | 48 ms / 277 ms | 48 ms / 183 ms | 93 ms / 191 ms | 91 ms / 160 ms |
+
+Repeated `reverify` size check (no `approved` bloat): 50 reverifies of a 500-input approval = `2,492` bytes; 100 reverifies of a 1,000-input approval = `4,993` bytes; 200 reverifies of a 2,000-input approval = `10,093` bytes (strictly linear in event count, matching 0.3). Lazy incoming-edge indexing (`ws.edgesByInput`) keeps `strictApprovals: true` CPU time within noise of `strictApprovals: false` on updates, parsed appends, and corrections.
+
+### Multi-correction workloads (interleaved `reverify` and corrections)
+
+macOS `darwin` `arm64`, Node.js `v24.22.3`, 2026-12-24 (shared machine; reported in CPU ms). Derived values for `(revision, sourceKnownAt)` are memoized across nested replays, correction probes, and one call-local scratch memo in `verifyHistoryLedger` (separate from `L.cache.derivedApprovals`), keeping repeated corrections polynomial (`O(E)` per correction append on a kept ledger, `O(E * (C + 1))` across `C` distinct epochs on a cold replay, and `O(R^2)` replay in `verifyHistoryLedger` regardless of `C`) instead of `O(2^C)` or `O(R^2 * (C + 1))`:
+
+| Workload | Result |
+| --- | --- |
+| 60 interleaved `(update, reverify, correction)` rounds on 3 nodes (181 events, kept ledger) | `0–1 ms` CPU per correction append at rounds 56–60; `0 ms` CPU head read |
+| Stored 0.3 ledger with 40 interleaved corrections (`11,814` bytes, 121 events, no `approved`), cold `JSON.parse` + `reconstructAsOf` in 0.4 | `17 ms` CPU |
+| `open-evidence-graph/ledger-file`, 30 interleaved `(update, reverify, correction)` commits | `3 ms` CPU last append; `9 ms` CPU cold `openLedgerFile` |
+| Host-shaped graph (`2,000` nodes, `5,000` events, 10 corrections — one every 500 events, `approval` over all `V - 1` nodes, `--expose-gc`) | `66–133 ms` CPU per correction append (`69 ms` CPU at correction 10); `53–131 ms` CPU per corrected read (`68 ms` CPU at correction 10); `32 MB` heap after GC |
+| `verifyHistoryLedger` on cold JSON (`100` nodes, `1,000` base events + `C` corrections of event 1, `approval` reverified every 5th event) | `C = 0` (`1,000` events): `4,678 ms` CPU (`1,063,040` replays, `1.06 * R^2`); `C = 10` (`1,010` events): `3,422 ms` CPU (`1,291,688` replays, `1.27 * R^2`); `C = 50` (`1,050` events): `3,404 ms` CPU (`1,446,184` replays, `1.31 * R^2`); `C = 100` (`1,100` events): `3,724 ms` CPU (`1,682,896` replays, `1.39 * R^2`) |
+| `LedgerFileHandle.verify()` on 3 nodes (`C` rounds of 4 updates + `reverify` + correction of event 1) | `C = 20` (`121` events): `128 ms` CPU; `C = 40` (`241` events): `229 ms` CPU; `C = 60` (`361` events): `431 ms` CPU |
+
+Retained heap in the carried `derivedApprovals` memo on a kept ledger after one correction of event 1 (`2,000` nodes, `5,000` events, `approval` covering `1,999` nodes reverified every `P` events, Node.js `v24.22.3`, `--expose-gc`):
+
+| Reverify period `P` | Reverifies after event 1 | Heap before correction | Heap kept after correction | `nextAppend` CPU ms | Cold `reconstructAsOf` CPU ms |
+| --- | --- | --- | --- | --- | --- |
+| `P = 50` | 99 | `8 MB` | `21 MB` | `24 ms` | `217 ms` |
+| `P = 10` | 499 | `8 MB` | `68 MB` | `34 ms` | `722 ms` |
+| `P = 5` | 999 | `8 MB` | `128 MB` | `34 ms` | `1,319 ms` |
+| `P = 2` | 2,499 | `7 MB` | `307 MB` | `94 ms` | `3,791 ms` |
+
+### Update-only workload including `ledger-file`
+
+Earlier solo run on macOS `darwin` `arm64`, Node.js `v24.22.3`, 2026-12-24, on a simpler update-only graph (`p0`, `p1`, and `N - 2` `all-of` consumers) after 5,000 and 10,000 single-node updates:
+
+| Operation | 2,000 nodes / 5,000 events | 4,000 nodes / 10,000 events |
+| --- | --- | --- |
+| `appendHistory` (warm, median of 15) | 59.35 ms | 68.05 ms |
+| `appendHistory` after reading 20 historical revisions (cache-evicted) | 32.27 ms | 67.01 ms |
+| `appendHistory(JSON.parse(serialized), [event])` | 162.07 ms | 114.38 ms |
+| `reconstructAsOf(ledger, head)` (median of 7) | 29.11 ms | 48.78 ms |
+| `evaluateAlternatives(headSnapshot)` (median of 7) | 23.88 ms | 34.48 ms |
+| `ledger-file` `handle.append([event])` (median of 5, fsynced) | 67.44 ms | 57.05 ms |
+
+Host guidance: keep the frozen `HistoryLedger` object returned by `appendHistory` (or reuse the `LedgerFileHandle`) across user actions rather than re-parsing stored JSON on every click (`29–31 ms` CPU vs `125–130 ms` CPU at 2k/5k; `83–95 ms` CPU vs `350–370 ms` CPU at 4k/10k). `verifyHistoryLedger` intentionally replays every revision from the baseline without cache, so its cost is O(R^2) in revision count plus O(R * (V + E)) evaluations — run it on load or audit, not on every append; for fast external integrity checks on reload, compare `ledger.events.length` and `computeLedgerDigest(ledger)` (`48 ms` CPU at 2k/5k, `91–93 ms` CPU at 4k/10k) against the externally stored `(expectedHead, expectedDigest)`.
+
 ## Two-prototype experiment
 
 Before choosing how to explain impact on deep and wide graphs and how to reconstruct history, two materially different designs were built and measured with [`prototypes/experiment.mjs`](https://github.com/phil8-li/open-evidence-graph/blob/main/prototypes/experiment.mjs).

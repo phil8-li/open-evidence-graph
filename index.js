@@ -11,11 +11,14 @@ export {
   applyDeletion,
   migrateToTombstoneSnapshot,
   reverifyInputs,
+  rewireInputs,
 } from './src/lifecycle.js'
 export {
   appendHistory,
   compareHistoryPoints,
+  computeLedgerDigest,
   createHistoryLedger,
+  migrateHistoryLedger,
   reconstructAsOf,
   replayCorrections,
   verifyHistoryLedger,
