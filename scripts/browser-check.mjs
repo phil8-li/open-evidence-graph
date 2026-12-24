@@ -553,6 +553,22 @@ async function run(name) {
     await page.click('#edit-complete')
     await settle(300)
     assert.deepEqual([await page.inputValue('#edit-version'), await page.isChecked('#edit-complete'), await page.isVisible('#edit-problems')], ['8', true, false])
+    // EG-R1-05: typing or clearing version on a complete manifest and immediately
+    // unchecking #edit-complete (within debounce) must flush and keep both edits.
+    await page.click('#edit-version')
+    await page.keyboard.press(`${MOD}+a`)
+    await page.keyboard.type('99')
+    await page.click('#edit-complete')
+    await settle(300)
+    assert.deepEqual([await page.inputValue('#edit-version'), await page.isChecked('#edit-complete')], ['99', false])
+    await page.click('#edit-complete')
+    await settle(150)
+    await page.click('#edit-version')
+    await page.keyboard.press(`${MOD}+a`)
+    await page.keyboard.press('Backspace')
+    await page.click('#edit-complete')
+    await settle(300)
+    assert.deepEqual([await page.inputValue('#edit-version'), await page.isChecked('#edit-complete')], ['', false])
   })
   await check('preview: dependencies by keyboard, and where the focus goes', async () => {
     await go('?scenario=pipeline&rev=0&select=revenue-model')

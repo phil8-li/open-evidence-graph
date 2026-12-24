@@ -21,6 +21,8 @@ import {
   verifyHistoryLedger,
 } from '../index.js'
 import { createLedgerFile, openLedgerFile } from '../ledger-file.js'
+import { createSessionFromText } from '../demo/model.js'
+import { applyEdit, createPreview, perform, problemOf } from '../demo/preview.js'
 
 const S = 'lab'
 const edge = (id, consumedVersion = '1', extra = {}) => ({ id, consumedVersion, ...extra })
@@ -795,4 +797,34 @@ test('EG-R1-04 / EG-OPUS-07: 2,000-node / 5,000-event appends stay under 250 ms 
   assert.ok(evictMs < 250, `cache-evicted append took ${evictMs.toFixed(1)} ms (limit 250 ms)`)
   assert.ok(deserMs < 250, `deserialized append took ${deserMs.toFixed(1)} ms (limit 250 ms)`)
   assert.ok(lfMedianMs < 250, `ledger-file append median took ${lfMedianMs.toFixed(1)} ms (limit 250 ms)`)
+})
+
+test('EG-R1-08: demo/preview preserves exact whitespace node IDs and problemOf matches perform on dangling formerGroups restore', () => {
+  // 1. Node ID with leading/trailing spaces can be referenced in addGroup and addInput.
+  const spaceSnap = graph([
+    alt(' page-1 '),
+    alt(' page-2 '),
+    alt('report', []),
+  ])
+  const session = createSessionFromText(JSON.stringify(spaceSnap))
+  let pv = createPreview(session, {})
+  const gRes = applyEdit(pv, { type: 'addGroup', id: 'report', mode: 'all-of', input: ' page-1 ' })
+  assert.equal(gRes.problem, null, 'addGroup must match exact declared whitespace node id')
+  pv = gRes.preview
+  const iRes = applyEdit(pv, { type: 'addInput', id: 'report', group: 0, input: ' page-2 ' })
+  assert.equal(iRes.problem, null, 'addInput must match exact declared whitespace node id')
+
+  // 2. Restoring a tombstone whose formerGroups references an undeclared node on
+  // danglingReferences: 'reject' must be refused by problemOf just as perform refuses it.
+  const danglingFormerSnap = graph([
+    tomb('gone', {
+      deletedFromVersion: '1',
+      groups: [],
+      formerGroups: [all('missing-src')],
+    }),
+  ])
+  const cmd = { type: 'return', id: 'gone', kind: 'restore', to: '1' }
+  const problem = problemOf(danglingFormerSnap, cmd)
+  assert.notEqual(problem, null, 'problemOf must report missing formerGroups dependency before perform throws')
+  assert.throws(() => perform(danglingFormerSnap, cmd), { message: 'unresolved edge' })
 })
