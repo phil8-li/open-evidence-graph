@@ -858,6 +858,45 @@ test('EG-OPUS-04 / EG-R1-06: verifyHistoryLedger with integrity chain or expecte
   assert.throws(() => verifyHistoryLedger(plain, { expectedHead: -1 }), { message: 'invalid options' })
 })
 
+test('EG-A1-04: computeLedgerDigest never returns an unchecked stored headDigest after adopting or appending to a tampered ledger', () => {
+  let l = createHistoryLedger(graph([alt('page'), alt('approval', [all('page')])]), { integrity: true })
+  l = appendHistory(l, [ch(upd('page', '1', '2')), ch(upd('page', '2', '3'))])
+  const trusted = computeLedgerDigest(l)
+
+  // Case P5: tampered event, untouched integrity block, adopted via migrateHistoryLedger / appendHistory([],) / replayCorrections([],).
+  const tamperedEvent = json(l)
+  tamperedEvent.events[1].changes[0].to = '9'
+  const expectedTamperedDigest = computeLedgerDigest(tamperedEvent)
+  assert.notEqual(expectedTamperedDigest, trusted)
+  for (const [label, adopted] of [
+    ['migrateHistoryLedger', migrateHistoryLedger(json(tamperedEvent))],
+    ['appendHistory(bad, [])', appendHistory(json(tamperedEvent), [])],
+    ['replayCorrections(bad, [])', replayCorrections(json(tamperedEvent), []).ledger],
+  ]) {
+    assert.equal(computeLedgerDigest(adopted), expectedTamperedDigest, `${label}: must compute real digest`)
+    assert.equal(
+      computeLedgerDigest(adopted),
+      computeLedgerDigest(json(adopted)),
+      `${label}: digest must equal digest of its own JSON round trip`,
+    )
+    assert.notEqual(computeLedgerDigest(adopted), trusted, `${label}: tampered ledger must not match trusted digest`)
+    assert.equal(verifyHistoryLedger(adopted).ok, false, `${label}: verifyHistoryLedger still catches tamper`)
+  }
+
+  // Case Q4: forged headDigest ('a'.repeat(64)) on no-op append AND non-empty append.
+  const forged = json(l)
+  forged.integrity.headDigest = 'a'.repeat(64)
+  forged.integrity.eventDigests[1] = 'a'.repeat(64)
+  const forgedNoop = appendHistory(json(forged), [])
+  assert.notEqual(computeLedgerDigest(forgedNoop), 'a'.repeat(64))
+  assert.equal(computeLedgerDigest(forgedNoop), computeLedgerDigest(json(forgedNoop)))
+  assert.equal(computeLedgerDigest(forgedNoop), trusted)
+
+  const forgedGrown = appendHistory(json(forged), [ch(upd('page', '3', '4'))])
+  assert.equal(computeLedgerDigest(forgedGrown), computeLedgerDigest(json(forgedGrown)))
+  assert.equal(verifyHistoryLedger(forgedGrown).ok, false)
+})
+
 test('EG-OPUS-05: preserveConfirmedAbsences carries confirmed removals across coverage complete:false', () => {
   const base = graph([
     alt('gone'),
