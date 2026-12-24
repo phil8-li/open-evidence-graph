@@ -516,20 +516,26 @@ function readLedgerFields(fields, known) {
   return { checkpointInterval, shape, baseline, events, integrity, head: events.length, cache }
 }
 
-// Apply a newly appended event to `ws` and record what it approved/observed.
-// If the caller supplied `approved` or `observed` (e.g., when re-appending
-// stored events after stripping `revision`), it must match the live state at
-// append time; forged or mismatched values are rejected with `invalid event`.
+// Apply a newly appended event to `ws`.
+// Stored `reverify` and `coverage` events omit `approved`/`observed` by default
+// (keeping event size O(1) even for wide approval nodes) and derive exact
+// as-recorded values during corrected replays. If the caller explicitly
+// supplied `approved` or `observed` (e.g., when re-appending stored events
+// after stripping `revision`), it must match the live state at append time;
+// forged or mismatched values are rejected with `invalid event`.
 function recordAppendedEvent(ws, event, rules = LINEAGE_RULES.current) {
   if (event.type === 'reverify') {
     const actual = reverifyInPlace(
       ws,
       event.inputs === undefined ? { id: event.id } : { id: event.id, inputs: event.inputs },
     )
-    if (event.approved !== undefined && canonicalJson(event.approved) !== canonicalJson(actual)) {
-      throw new Error('invalid event')
+    if (event.approved !== undefined) {
+      if (canonicalJson(event.approved) !== canonicalJson(actual)) {
+        throw new Error('invalid event')
+      }
+      return { ...event, approved: actual }
     }
-    return { ...event, approved: actual }
+    return event
   }
   if (event.type === 'coverage') {
     const actual = setCoverageInPlace(ws, event.complete, event.evidence, {
@@ -539,8 +545,9 @@ function recordAppendedEvent(ws, event, rules = LINEAGE_RULES.current) {
       if (actual.length === 0 || canonicalJson(event.observed) !== canonicalJson(actual)) {
         throw new Error('invalid event')
       }
+      return { ...event, observed: actual }
     }
-    return actual.length > 0 ? { ...event, observed: actual } : event
+    return event
   }
   applyEvent(ws, event, rules, false)
   return event
@@ -614,11 +621,11 @@ function hasLaterCorrectionBefore(L, view, revision, sourceKnownAt) {
   return false
 }
 
-// Derive what an unrecorded `reverify` event approved from its own as-recorded
-// timeline `(revision - 1, sourceKnownAt)`. Uses a lockstep `recState` tracker
-// so replaying many `reverify` events after a correction stays O(E) instead of
-// O(E^2). Returns `null` when derivation is not possible.
-function deriveAsRecordedApproval(L, recState, revision, sourceKnownAt, event, useCache) {
+// Derive what an unrecorded `reverify` or `coverage` event approved/observed
+// from its own as-recorded timeline `(revision - 1, sourceKnownAt)`. Uses a
+// lockstep `recState` tracker so replaying many such events after a correction
+// stays O(E) instead of O(E^2). Returns `null` when derivation is not possible.
+function deriveAsRecordedEvent(L, recState, revision, sourceKnownAt, event, useCache) {
   const key = `${revision}:${sourceKnownAt}`
   if (useCache && L.cache.derivedApprovals.has(key)) {
     return L.cache.derivedApprovals.get(key)
@@ -638,10 +645,16 @@ function deriveAsRecordedApproval(L, recState, revision, sourceKnownAt, event, u
       recWs = stateAt(L, recView, revision - 1, false)
       recState.tracker = { epoch: recView.epoch, rev: revision - 1, ws: recWs }
     }
-    derived = reverifyInPlace(
-      recWs,
-      event.inputs === undefined ? { id: event.id } : { id: event.id, inputs: event.inputs },
-    )
+    if (event.type === 'reverify') {
+      derived = reverifyInPlace(
+        recWs,
+        event.inputs === undefined ? { id: event.id } : { id: event.id, inputs: event.inputs },
+      )
+    } else {
+      derived = setCoverageInPlace(recWs, event.complete, event.evidence, {
+        preserveConfirmedAbsences: event.preserveConfirmedAbsences === true,
+      })
+    }
     recState.tracker.rev = revision
   } catch {
     recState.tracker = null
@@ -723,8 +736,25 @@ function replay(L, view, ws, start, revision, useCache) {
         rules !== LINEAGE_RULES.recordedV1 && hasLaterCorrectionBefore(L, view, r, sourceKnownAt)
       try {
         if (event.type === 'reverify' && event.approved === undefined && afterCorrection) {
-          const derived = deriveAsRecordedApproval(L, recState, r, sourceKnownAt, event, useCache)
+          const derived = deriveAsRecordedEvent(L, recState, r, sourceKnownAt, event, useCache)
           applyRecordedReverifyInPlace(ws, event.id, derived, event.inputs)
+        } else if (
+          event.type === 'coverage' &&
+          event.observed === undefined &&
+          afterCorrection &&
+          Array.isArray(event.evidence) &&
+          event.evidence.some((item) => item.evidence === 'observed')
+        ) {
+          const derived = deriveAsRecordedEvent(L, recState, r, sourceKnownAt, event, useCache)
+          const preserve = event.preserveConfirmedAbsences === true
+          setCoverageInPlace(
+            ws,
+            event.complete,
+            event.evidence,
+            derived !== null
+              ? { observed: derived, preserveConfirmedAbsences: preserve }
+              : { dropUnrecordedObserved: true, preserveConfirmedAbsences: preserve },
+          )
         } else {
           applyEvent(ws, event, rules, afterCorrection)
         }

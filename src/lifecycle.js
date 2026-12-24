@@ -25,6 +25,53 @@ import {
   validateGraphShell,
 } from './validation.js'
 
+// Internal diagnostic counter (not re-exported by index.js).
+export const _lifecycleStats = { lapseEdgeVisits: 0 }
+
+function forEachDepsEdge(shape, deps, fn) {
+  if (shape === 'alternatives') {
+    for (const g of deps) {
+      for (const e of g.inputs) fn(e)
+    }
+  } else if (shape === 'versioned') {
+    for (const e of deps) fn(e)
+  }
+}
+
+function indexEdge(index, edge) {
+  let set = index.get(edge.id)
+  if (set === undefined) {
+    set = new Set()
+    index.set(edge.id, set)
+  }
+  set.add(edge)
+}
+
+function unindexEdge(index, edge) {
+  const set = index.get(edge.id)
+  if (set === undefined) return
+  set.delete(edge)
+  if (set.size === 0) index.delete(edge.id)
+}
+
+function indexEntryEdges(ws, entry) {
+  const index = ws.edgesByInput
+  if (index === null || ws.shape === 'standard') return
+  if (entry.tombstone !== null) {
+    forEachFormerEdge(entry.tombstone, (e) => indexEdge(index, e))
+  } else {
+    forEachDepsEdge(ws.shape, entry.deps, (e) => indexEdge(index, e))
+  }
+}
+
+function ensureEdgeIndex(ws) {
+  if (ws.edgesByInput !== null) return ws.edgesByInput
+  const index = new Map()
+  ws.edgesByInput = index
+  for (const entry of ws.entries) indexEntryEdges(ws, entry)
+  return index
+}
+
 function shapeOfRaw(raw) {
   if (Array.isArray(raw.groups)) return 'alternatives'
   if (Array.isArray(raw.inputs) && raw.inputs.length > 0) {
@@ -132,6 +179,7 @@ function addNode(ws, raw) {
   ws.entries.push(entry)
   ws.versions.set(entry.id, entry.version)
   if (entry.tombstone !== null) ws.tombstones.set(entry.id, entry.tombstone)
+  if (ws.edgesByInput !== null) indexEntryEdges(ws, entry)
   return entry
 }
 
@@ -205,6 +253,7 @@ export function readSnapshot(graph, changes, invalidChangesMessage, options = {}
     byId: new Map(),
     versions: new Map(),
     tombstones: new Map(),
+    edgesByInput: null,
   }
   for (const raw of rawNodes) addNode(ws, raw)
   if (options.strict === true) {
@@ -315,17 +364,29 @@ export function applyChangesInPlace(ws, changes, rules = LINEAGE_RULES.current) 
     if (c.kind === 'restore' || c.kind === 'reappear') highestConsumed.set(c.id, 0)
   }
   if (highestConsumed.size > 0 && ws.shape !== 'standard') {
-    const visit = (edge) => {
-      if (edge.consumedGeneration > (highestConsumed.get(edge.id) ?? Infinity)) {
-        highestConsumed.set(edge.id, edge.consumedGeneration)
+    if (ws.edgesByInput !== null) {
+      for (const id of highestConsumed.keys()) {
+        const edges = ws.edgesByInput.get(id)
+        if (edges === undefined) continue
+        let maxGen = 0
+        for (const edge of edges) {
+          if (edge.consumedGeneration > maxGen) maxGen = edge.consumedGeneration
+        }
+        highestConsumed.set(id, maxGen)
       }
-    }
-    for (const entry of ws.entries) {
-      // An approval that a tombstone remembers may be reinstated, now or later,
-      // so the new generation has to be above that claim too.
-      if (entry.tombstone !== null) forEachFormerEdge(entry.tombstone, visit)
-      else if (ws.shape === 'alternatives') for (const g of entry.deps) g.inputs.forEach(visit)
-      else entry.deps.forEach(visit)
+    } else {
+      const visit = (edge) => {
+        if (edge.consumedGeneration > (highestConsumed.get(edge.id) ?? Infinity)) {
+          highestConsumed.set(edge.id, edge.consumedGeneration)
+        }
+      }
+      for (const entry of ws.entries) {
+        // An approval that a tombstone remembers may be reinstated, now or later,
+        // so the new generation has to be above that claim too.
+        if (entry.tombstone !== null) forEachFormerEdge(entry.tombstone, visit)
+        else if (ws.shape === 'alternatives') for (const g of entry.deps) g.inputs.forEach(visit)
+        else entry.deps.forEach(visit)
+      }
     }
   }
   if (!ws.reportDangling) {
@@ -341,6 +402,13 @@ export function applyChangesInPlace(ws, changes, rules = LINEAGE_RULES.current) 
   for (const c of effectiveChanges) {
     const entry = ws.byId.get(c.id)
     if (c.kind === 'delete') {
+      const former =
+        rules !== LINEAGE_RULES.current || entry.unresolved || c.from === null
+          ? null
+          : { shape: ws.shape, deps: entry.deps }
+      if (former === null && ws.edgesByInput !== null) {
+        forEachDepsEdge(ws.shape, entry.deps, (e) => unindexEdge(ws.edgesByInput, e))
+      }
       entry.tombstone = {
         id: c.id,
         deletedFromVersion: c.from,
@@ -350,10 +418,7 @@ export function applyChangesInPlace(ws, changes, rules = LINEAGE_RULES.current) 
         // leaves no record, because an empty one would call it a source. Nor does
         // one whose version is not known: nobody saw what that version was built
         // from, and no restoration could name it.
-        former:
-          rules !== LINEAGE_RULES.current || entry.unresolved || c.from === null
-            ? null
-            : { shape: ws.shape, deps: entry.deps },
+        former,
         evidence: c.evidence ?? null,
       }
       entry.evidence = null
@@ -368,6 +433,9 @@ export function applyChangesInPlace(ws, changes, rules = LINEAGE_RULES.current) 
       // Its own dependencies come back exactly as they were approved, never
       // refreshed: what happened to an input in the meantime shows on the edge.
       const deps = rules === LINEAGE_RULES.current ? reinstatedDeps(c, entry.tombstone) : null
+      if (deps === null && entry.tombstone.former !== null && ws.edgesByInput !== null) {
+        forEachFormerEdge(entry.tombstone, (e) => unindexEdge(ws.edgesByInput, e))
+      }
       entry.generation = nextGeneration(entry.tombstone.generation, highestConsumed.get(c.id))
       entry.restoration = c.kind
       entry.tombstone = null
@@ -406,20 +474,34 @@ export function applyChangesInPlace(ws, changes, rules = LINEAGE_RULES.current) 
       else if (c.kind === 'loseVisibility') lostVersions.set(c.id, c.from)
     }
     if (updatedIds.size > 0 || regainedVersions.size > 0 || lostVersions.size > 0) {
-      const markLapsed = (edge) => {
-        if (edge.consumedVersion === null) return
-        if (updatedIds.has(edge.id)) {
-          edge.lapsed = true
-        } else if (regainedVersions.has(edge.id) && edge.consumedVersion !== regainedVersions.get(edge.id)) {
-          edge.lapsed = true
-        } else if (lostVersions.has(edge.id) && edge.consumedVersion !== lostVersions.get(edge.id)) {
-          edge.lapsed = true
+      const index = ensureEdgeIndex(ws)
+      for (const id of updatedIds) {
+        const edges = index.get(id)
+        if (edges === undefined) continue
+        for (const edge of edges) {
+          _lifecycleStats.lapseEdgeVisits++
+          if (edge.consumedVersion !== null) edge.lapsed = true
         }
       }
-      for (const entry of ws.entries) {
-        if (entry.tombstone !== null) forEachFormerEdge(entry.tombstone, markLapsed)
-        else if (ws.shape === 'alternatives') for (const g of entry.deps) g.inputs.forEach(markLapsed)
-        else entry.deps.forEach(markLapsed)
+      for (const [id, toVersion] of regainedVersions) {
+        const edges = index.get(id)
+        if (edges === undefined) continue
+        for (const edge of edges) {
+          _lifecycleStats.lapseEdgeVisits++
+          if (edge.consumedVersion !== null && edge.consumedVersion !== toVersion) {
+            edge.lapsed = true
+          }
+        }
+      }
+      for (const [id, fromVersion] of lostVersions) {
+        const edges = index.get(id)
+        if (edges === undefined) continue
+        for (const edge of edges) {
+          _lifecycleStats.lapseEdgeVisits++
+          if (edge.consumedVersion !== null && edge.consumedVersion !== fromVersion) {
+            edge.lapsed = true
+          }
+        }
       }
     }
   }
@@ -557,6 +639,10 @@ export function rewireInPlace(ws, id, rawInputs, rawGroups) {
   } catch (err) {
     entry.deps = previous
     throw err
+  }
+  if (ws.edgesByInput !== null) {
+    forEachDepsEdge(ws.shape, previous, (e) => unindexEdge(ws.edgesByInput, e))
+    forEachDepsEdge(ws.shape, entry.deps, (e) => indexEdge(ws.edgesByInput, e))
   }
   entry.unresolved = false
   // What was observed was the list that has just been replaced.

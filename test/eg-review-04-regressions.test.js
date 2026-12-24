@@ -975,7 +975,7 @@ test('EG-A1-06: key-order-independent comparison for observed and approved acros
   assert.deepEqual(reconstructAsOf(reappendedRev, 2).impact.fresh, ['page', 'approval'])
 })
 
-test('EG-A1-09: reverify and coverage stay O(1) in event size (no O(V*K) ledger bloat) and strictApprovals lapsing scales with input degree', () => {
+test('EG-A1-09: reverify and coverage stay O(1) in event size (no O(V*K) ledger bloat) and strictApprovals lapsing scales with input degree', async () => {
   // 1. 50 reverifies of an approval node over 500 inputs must not duplicate all 500 inputs per event.
   const V = 500
   const K = 50
@@ -1014,15 +1014,23 @@ test('EG-A1-09: reverify and coverage stay O(1) in event size (no O(V*K) ledger 
   assert.equal(head.snapshot.nodes[0].evidence, undefined)
   assert.deepEqual(head.impact.fresh, [])
 
-  // 4. strictApprovals with an approval node over all 500 nodes: update, revert, rewire, delete+restore, and loseVisibility stay exact.
+  // 4. strictApprovals with an approval node over all 500 nodes: update, revert, rewire, delete+restore, and loseVisibility stay exact,
+  // and lapsing indexes edges by input rather than scanning all 500 edges per update.
+  const { _lifecycleStats } = await import('../src/lifecycle.js')
   let sl = createHistoryLedger(graph(nodes), { strictApprovals: true })
-  sl = appendHistory(sl, [
-    ch(upd('p0', '1', '2')),
-    ch(upd('p0', '2', '1')),
-  ])
-  assert.equal(reconstructAsOf(sl, 2).impact.approvalInvalidated.includes('approval'), true)
+  const batch50 = []
+  for (let i = 1; i <= 50; i++) batch50.push(ch(upd('p0', String(i), String(i + 1))))
+  _lifecycleStats.lapseEdgeVisits = 0
+  sl = appendHistory(sl, batch50)
+  // p0 has only 1 incoming edge (from approval); 50 updates should visit ~50 edges, not 50 * 500 = 25,000.
+  assert.ok(
+    _lifecycleStats.lapseEdgeVisits <= 100,
+    `expected O(degree) lapse edge visits, got ${_lifecycleStats.lapseEdgeVisits}`,
+  )
+  sl = appendHistory(sl, [ch(upd('p0', '51', '1'))])
+  assert.equal(reconstructAsOf(sl, 51).impact.approvalInvalidated.includes('approval'), true)
   sl = appendHistory(sl, [{ type: 'reverify', id: 'approval' }])
-  assert.equal(reconstructAsOf(sl, 3).impact.fresh.includes('approval'), true)
+  assert.equal(reconstructAsOf(sl, 52).impact.fresh.includes('approval'), true)
 })
 
 test('EG-OPUS-05: preserveConfirmedAbsences carries confirmed removals across coverage complete:false', () => {

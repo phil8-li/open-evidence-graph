@@ -66,27 +66,57 @@ const pipeline = () =>
 
 function effectiveEvents(ledger, revision, knownAt) {
   const overlay = new Map()
+  const corrections = []
   for (const e of ledger.events) {
-    if (e.type === 'correction' && e.revision <= knownAt) overlay.set(e.corrects, e.replacement)
+    if (e.revision > knownAt) break
+    if (e.type === 'correction') {
+      overlay.set(e.corrects, { event: e.replacement, sourceKnownAt: e.revision })
+      corrections.push(e)
+    }
   }
   const out = []
   for (const e of ledger.events) {
     if (e.revision > revision) break
     if (e.type === 'correction') continue
-    out.push(overlay.has(e.revision) ? overlay.get(e.revision) : e)
+    const entry = overlay.has(e.revision) ? overlay.get(e.revision) : { event: e, sourceKnownAt: e.revision }
+    const afterCorrection = corrections.some(
+      (c) => c.revision > entry.sourceKnownAt && c.revision <= knownAt && c.corrects < e.revision,
+    )
+    out.push({ rev: e.revision, event: entry.event, sourceKnownAt: entry.sourceKnownAt, afterCorrection })
   }
   return out
 }
 
 function fromScratch(ledger, revision, knownAt = revision) {
   let g = JSON.parse(JSON.stringify(ledger.baseline))
-  for (const e of effectiveEvents(ledger, revision, knownAt)) {
+  for (const { rev, event: e, sourceKnownAt, afterCorrection } of effectiveEvents(ledger, revision, knownAt)) {
     if (e === null) continue
     if (e.type === 'change') {
       g = applyChanges(g, e.changes)
     } else if (e.type === 'reverify') {
-      if (e.approved !== undefined) {
-        const byInput = new Map(e.approved.map((a) => [a.id, a]))
+      let approved = e.approved
+      if (approved === undefined && afterCorrection) {
+        const recSnap = fromScratch(ledger, rev - 1, sourceKnownAt)
+        const updated = reverifyInputs(recSnap, e.inputs === undefined ? { id: e.id } : { id: e.id, inputs: e.inputs })
+        const node = updated.nodes.find((n) => n.id === e.id)
+        const edges = node.groups !== undefined ? node.groups.flatMap((gr) => gr.inputs) : node.inputs
+        const filter = e.inputs === undefined ? null : new Set(e.inputs)
+        const seen = new Set()
+        approved = []
+        for (const edge of edges) {
+          if (seen.has(edge.id) || (filter !== null && !filter.has(edge.id))) continue
+          const target = recSnap.nodes.find((n) => n.id === edge.id)
+          if (target === undefined || target.state === 'deleted' || target.version === null) continue
+          seen.add(edge.id)
+          approved.push({
+            id: edge.id,
+            consumedVersion: edge.consumedVersion,
+            consumedGeneration: edge.consumedGeneration ?? 0,
+          })
+        }
+      }
+      if (approved !== undefined) {
+        const byInput = new Map(approved.map((a) => [a.id, a]))
         const updateEdge = (edge) => {
           const rec = byInput.get(edge.id)
           if (rec === undefined) return edge
