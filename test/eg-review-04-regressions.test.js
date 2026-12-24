@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { performance } from 'node:perf_hooks'
 import test from 'node:test'
 import {
   appendHistory,
@@ -16,6 +20,7 @@ import {
   validateSnapshot,
   verifyHistoryLedger,
 } from '../index.js'
+import { createLedgerFile, openLedgerFile } from '../ledger-file.js'
 
 const S = 'lab'
 const edge = (id, consumedVersion = '1', extra = {}) => ({ id, consumedVersion, ...extra })
@@ -697,4 +702,97 @@ test('EG-OPUS-06b: coverage evidence:null withdraws observed from a live node an
   const pt = reconstructAsOf(l, 1)
   assert.equal(pt.snapshot.nodes[0].evidence, undefined)
   assert.deepEqual(pt.impact.fresh, [])
+})
+
+test('EG-R1-04 / EG-OPUS-07: 2,000-node / 5,000-event appends stay under 250 ms across evicted cache, deserialized ledger, and ledger-file', async () => {
+  const N = 2000
+  const E = 5000
+  const nodes = [alt('p0'), alt('p1')]
+  for (let i = 2; i < N; i++) {
+    nodes.push(alt(`n${i}`, [all(i % 2 === 0 ? 'p0' : 'p1')]))
+  }
+  const base = graph(nodes)
+  const seedEvents = []
+  let v0 = 1
+  for (let i = 0; i < E; i++) {
+    const nextV = v0 + 1
+    seedEvents.push(ch(upd('p0', String(v0), String(nextV))))
+    v0 = nextV
+  }
+  const ledger = appendHistory(createHistoryLedger(base), seedEvents)
+  const nextEv = () => {
+    const nextV = v0 + 1
+    const ev = ch(upd('p0', String(v0), String(nextV)))
+    v0 = nextV
+    return ev
+  }
+
+  // 1. After reading 20 distinct historical revisions (rotating the 16-slot cache),
+  // appending to head must not lose head state or replay 5,000 events.
+  for (let r = 100; r <= 2000; r += 100) reconstructAsOf(ledger, r)
+  const evAfterEvict = nextEv()
+  const tEvict0 = performance.now()
+  const afterEvict = appendHistory(ledger, [evAfterEvict])
+  const evictMs = performance.now() - tEvict0
+  assert.equal(afterEvict.events.length, E + 1)
+
+  // 2. Appending to a deserialized JSON ledger at 2k nodes / 5k events.
+  const serialized = JSON.stringify(afterEvict)
+  const parsed = JSON.parse(serialized)
+  const evDeser = nextEv()
+  const tDeser0 = performance.now()
+  const afterDeser = appendHistory(parsed, [evDeser])
+  const deserMs = performance.now() - tDeser0
+  assert.equal(afterDeser.events.length, E + 2)
+
+  // 3. ledger-file handle.append on a 2k-node / 5k-event file, plus external
+  // concurrent append and external bit-flip detection.
+  const dir = mkdtempSync(join(tmpdir(), 'eg-r1-04-'))
+  let lfMedianMs
+  try {
+    const filePath = join(dir, 'perf.eglf')
+    const h1 = await createLedgerFile(filePath, base)
+    await h1.append(seedEvents, { expectedSequence: 0, commitId: 'seed' })
+    let seq = 1
+    let lfV = E + 1
+    const times = []
+    for (let k = 0; k < 3; k++) {
+      const ev = ch(upd('p0', String(lfV), String(lfV + 1)))
+      lfV++
+      const t0 = performance.now()
+      const res = await h1.append([ev], { expectedSequence: seq, commitId: `c-${k}` })
+      times.push(performance.now() - t0)
+      assert.equal(res.committed, true)
+      seq = res.headSequence
+    }
+    times.sort((a, b) => a - b)
+    lfMedianMs = times[1]
+
+    // External concurrent append via a second handle is seen incrementally by h1.
+    const h2 = await openLedgerFile(filePath)
+    const extEv = ch(upd('p0', String(lfV), String(lfV + 1)))
+    lfV++
+    await h2.append([extEv], { expectedSequence: seq, commitId: 'ext-1' })
+    seq++
+    const followEv = ch(upd('p0', String(lfV), String(lfV + 1)))
+    lfV++
+    const resAfterExt = await h1.append([followEv], { expectedSequence: seq, commitId: 'after-ext' })
+    assert.equal(resAfterExt.headSequence, seq + 1)
+    assert.equal(reconstructAsOf(resAfterExt.ledger, resAfterExt.headRevision).snapshot.nodes[0].version, String(lfV))
+
+    // External bit-flip inside record 0 is still caught immediately by h1.
+    const raw = readFileSync(filePath)
+    raw[40] ^= 0xff
+    writeFileSync(filePath, raw)
+    await assert.rejects(
+      () => h1.append([ch(upd('p0', String(lfV), String(lfV + 1)))], { expectedSequence: seq + 1 }),
+      { message: 'corrupt ledger file' },
+    )
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+
+  assert.ok(evictMs < 250, `cache-evicted append took ${evictMs.toFixed(1)} ms (limit 250 ms)`)
+  assert.ok(deserMs < 250, `deserialized append took ${deserMs.toFixed(1)} ms (limit 250 ms)`)
+  assert.ok(lfMedianMs < 250, `ledger-file append median took ${lfMedianMs.toFixed(1)} ms (limit 250 ms)`)
 })
