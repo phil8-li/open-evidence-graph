@@ -391,21 +391,27 @@ export function applyChangesInPlace(ws, changes, rules = LINEAGE_RULES.current) 
   // Under `strictApprovals`, a known version change lapses every earlier
   // approval targeting the moved node (including edges remembered on
   // tombstones), so a later reversion to the same version label never
-  // silently reinstates an approval. A clean `regainVisibility` at the
-  // approved version keeps its approval; at a different version it lapses.
+  // silently reinstates an approval. On `loseVisibility`, any edge already
+  // stale against the version being lost lapses before that version is
+  // forgotten. A clean `loseVisibility` + `regainVisibility` at the approved
+  // version keeps its approval; regaining at a different version lapses it.
   if (ws.strictApprovals && ws.shape !== 'standard') {
     const updatedIds = new Set()
     const regainedVersions = new Map()
+    const lostVersions = new Map()
     for (const c of effectiveChanges) {
       if (c.kind === undefined || c.kind === 'update') updatedIds.add(c.id)
       else if (c.kind === 'regainVisibility') regainedVersions.set(c.id, c.to)
+      else if (c.kind === 'loseVisibility') lostVersions.set(c.id, c.from)
     }
-    if (updatedIds.size > 0 || regainedVersions.size > 0) {
+    if (updatedIds.size > 0 || regainedVersions.size > 0 || lostVersions.size > 0) {
       const markLapsed = (edge) => {
         if (edge.consumedVersion === null) return
         if (updatedIds.has(edge.id)) {
           edge.lapsed = true
         } else if (regainedVersions.has(edge.id) && edge.consumedVersion !== regainedVersions.get(edge.id)) {
+          edge.lapsed = true
+        } else if (lostVersions.has(edge.id) && edge.consumedVersion !== lostVersions.get(edge.id)) {
           edge.lapsed = true
         }
       }
