@@ -537,6 +537,133 @@ test('EG-OPUS-02: strictApprovals prevents a lapsed approval from returning when
   })
 })
 
+test('EG-A1-01: strictApprovals lapses already-stale edges on loseVisibility (baseline, rewire, corrected reverify, tombstones, both shapes)', () => {
+  const cov = (complete) => ({ type: 'coverage', complete })
+
+  // 1. Stale baseline (e.g., workspace upgraded from 0.3), lose at 2, regain at 1.
+  // Alternatives shape:
+  {
+    const base = graph([alt('page', [], { version: '2' }), alt('approval', [all(edge('page', '1'))])])
+    let l = createHistoryLedger(base, { strictApprovals: true })
+    assert.deepEqual(reconstructAsOf(l, 0).impact.fresh, ['page'])
+    l = appendHistory(l, [cov(false), ch(lose('page', '2')), ch(regain('page', '1')), cov(true)])
+    const pt = reconstructAsOf(l, 4)
+    assert.deepEqual(pt.impact.fresh, ['page'])
+    assert.deepEqual(pt.impact.possibleImpact, ['approval'])
+    assert.deepEqual(pt.impact.approvalInvalidated, ['approval'])
+    assert.equal(evaluateAlternatives(pt.snapshot).staleEdges[0].lapsed, true)
+  }
+  // Versioned shape:
+  {
+    const base = graph([ver('page', [], { version: '2' }), ver('approval', [edge('page', '1')])], { strictApprovals: true })
+    let l = createHistoryLedger(base, { strictApprovals: true })
+    l = appendHistory(l, [cov(false), ch(lose('page', '2')), ch(regain('page', '1')), cov(true)])
+    const pt = reconstructAsOf(l, 4)
+    assert.deepEqual(pt.impact.possibleImpact, ['approval'])
+    assert.deepEqual(pt.impact.approvalInvalidated, ['approval'])
+    const vs = validateSnapshot(pt.snapshot)
+    assert.equal(vs.staleEdges[0].lapsed, true)
+    assert.equal(vs.affected[0].approvalInvalidated, true)
+  }
+
+  // 2. Stale rewire recording approval @1 while page is @2, then lose and regain @1.
+  // Alternatives shape:
+  {
+    let l = createHistoryLedger(graph([alt('page', [], { version: '2' }), alt('approval')]), {
+      strictApprovals: true,
+      shape: 'alternatives',
+    })
+    l = appendHistory(l, [
+      { type: 'rewire', id: 'approval', groups: [all(edge('page', '1'))] },
+      cov(false),
+      ch(lose('page', '2')),
+      ch(regain('page', '1')),
+      cov(true),
+    ])
+    const pt = reconstructAsOf(l, 5)
+    assert.deepEqual(pt.impact.fresh, ['page'])
+    assert.deepEqual(pt.impact.approvalInvalidated, ['approval'])
+  }
+  // Versioned shape:
+  {
+    let l = createHistoryLedger(graph([ver('page', [], { version: '2' }), ver('approval')]), {
+      strictApprovals: true,
+      shape: 'versioned',
+    })
+    l = appendHistory(l, [
+      { type: 'rewire', id: 'approval', inputs: [edge('page', '1')] },
+      cov(false),
+      ch(lose('page', '2')),
+      ch(regain('page', '1')),
+      cov(true),
+    ])
+    const pt = reconstructAsOf(l, 5)
+    assert.deepEqual(pt.impact.possibleImpact, ['approval'])
+    assert.deepEqual(pt.impact.approvalInvalidated, ['approval'])
+  }
+
+  // 3. Corrected reverify: reverify @2, correction changes r1 to 1->3, then lose @3 and regain @2.
+  // Alternatives shape:
+  {
+    let l = createHistoryLedger(graph([alt('page'), alt('approval', [all('page')])]), { strictApprovals: true })
+    l = appendHistory(l, [
+      ch(upd('page', '1', '2')),
+      { type: 'reverify', id: 'approval' },
+      { type: 'correction', corrects: 1, replacement: ch(upd('page', '1', '3')) },
+      cov(false),
+      ch(lose('page', '3')),
+      ch(regain('page', '2')),
+      cov(true),
+    ])
+    const pt = reconstructAsOf(l, 7)
+    assert.deepEqual(pt.impact.fresh, ['page'])
+    assert.deepEqual(pt.impact.approvalInvalidated, ['approval'])
+  }
+  // Versioned shape:
+  {
+    let l = createHistoryLedger(graph([ver('page'), ver('approval', ['page'])]), { strictApprovals: true })
+    l = appendHistory(l, [
+      ch(upd('page', '1', '2')),
+      { type: 'reverify', id: 'approval' },
+      { type: 'correction', corrects: 1, replacement: ch(upd('page', '1', '3')) },
+      cov(false),
+      ch(lose('page', '3')),
+      ch(regain('page', '2')),
+      cov(true),
+    ])
+    const pt = reconstructAsOf(l, 7)
+    assert.deepEqual(pt.impact.possibleImpact, ['approval'])
+    assert.deepEqual(pt.impact.approvalInvalidated, ['approval'])
+  }
+
+  // 4. Stale edge remembered on a tombstone lapses on loseVisibility (both shapes).
+  {
+    const baseAlt = graph(
+      [alt('page', [], { version: '2' }), tomb('cite', { formerGroups: [all(edge('page', '1'))] })],
+      { complete: false, strictApprovals: true },
+    )
+    let s = applyChanges(baseAlt, [lose('page', '2')])
+    s = applyChanges(s, [regain('page', '1')])
+    s = applyChanges(s, [restore('cite', '1')])
+    const r = evaluateAlternatives({ ...s, complete: true })
+    assert.deepEqual(r.fresh, ['page'])
+    assert.equal(r.staleEdges[0].lapsed, true)
+    assert.equal(r.affected[0].approvalInvalidated, true)
+  }
+  {
+    const baseVer = graph(
+      [ver('page', [], { version: '2' }), tomb('cite', { formerInputs: [edge('page', '1')] })],
+      { complete: false, strictApprovals: true },
+    )
+    let s = applyChanges(baseVer, [lose('page', '2')])
+    s = applyChanges(s, [regain('page', '1')])
+    s = applyChanges(s, [restore('cite', '1')])
+    const r = validateSnapshot({ ...s, complete: true })
+    assert.equal(r.staleEdges[0].lapsed, true)
+    assert.equal(r.affected[0].approvalInvalidated, true)
+  }
+})
+
 test('EG-OPUS-04 / EG-R1-06: verifyHistoryLedger with integrity chain or expectedDigest catches every tamper form', async () => {
   const base = graph([alt('page'), alt('other'), alt('approval', [all('page')])])
   const build = (opts) =>
