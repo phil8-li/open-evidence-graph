@@ -47,7 +47,7 @@ function withoutChanged(observedSet, changedIds) {
   return out
 }
 
-function classifyEdge(from, to, consumedVersion, currentVersion) {
+function classifyEdge(from, to, consumedVersion, currentVersion, lapsed = false) {
   if (consumedVersion === null || currentVersion === null) {
     let reason
     if (consumedVersion === null && currentVersion === null) {
@@ -69,16 +69,18 @@ function classifyEdge(from, to, consumedVersion, currentVersion) {
       },
     }
   }
-  if (consumedVersion !== currentVersion) {
+  if (consumedVersion !== currentVersion || lapsed) {
+    const record = {
+      from,
+      to,
+      consumedVersion,
+      currentVersion,
+      status: 'stale',
+    }
+    if (lapsed) record.lapsed = true
     return {
       status: 'stale',
-      record: {
-        from,
-        to,
-        consumedVersion,
-        currentVersion,
-        status: 'stale',
-      },
+      record,
     }
   }
   return { status: 'fresh', record: null }
@@ -276,14 +278,14 @@ function propagateVersionedImpact(
       deletedInputs,
       danglingInputs,
       restoredInputs,
-      // EG-09: the approval of at least one direct input no longer stands.
-      approvalInvalidated: restoredInputs.length > 0,
+      // EG-09 / EG-OPUS-02: the approval of at least one direct input no longer stands.
+      approvalInvalidated: restoredInputs.length > 0 || staleInputs.some((e) => e.lapsed === true),
     }
   })
 }
 
 export function validateSnapshot(graph, changes = []) {
-  const { scope, nodes, complete, reportDangling, lifecycleOptIn } = validateGraphShell(
+  const { scope, nodes, complete, reportDangling, lifecycleOptIn, strictApprovals } = validateGraphShell(
     graph,
     changes,
     'invalid change',
@@ -303,6 +305,7 @@ export function validateSnapshot(graph, changes = []) {
   // EG-14: live nodes whose version and full dependency list were seen.
   const observedSet = new Set()
   let usesEvidence = false
+  let usesLapsed = false
 
   for (const n of nodes) {
     if (!isRecord(n)) throw new Error('invalid node')
@@ -376,10 +379,15 @@ export function validateSnapshot(graph, changes = []) {
     for (let j = 0; j < rawInputs.length; j++) {
       const inp = rawInputs[j]
       if (!isRecord(inp)) throw new Error('invalid edge')
-      const { id: inpId, consumedVersion, consumedGeneration: rawConsumedGeneration } = inp
+      const { id: inpId, consumedVersion, consumedGeneration: rawConsumedGeneration, lapsed: rawLapsed } = inp
       if (!isNonEmptyCode(inpId) || !isOptionalVersion(consumedVersion)) {
         throw new Error('invalid edge')
       }
+      if (rawLapsed !== undefined && typeof rawLapsed !== 'boolean') {
+        throw new Error('invalid edge')
+      }
+      const lapsed = rawLapsed === true
+      if (lapsed) usesLapsed = true
       if (rawConsumedGeneration !== undefined) usesGenerations = true
       const consumedGeneration = parseGeneration(rawConsumedGeneration, 'invalid edge')
       if (seenInputs.has(inpId)) throw new Error('invalid node')
@@ -388,6 +396,7 @@ export function validateSnapshot(graph, changes = []) {
         id: inpId,
         consumedVersion: normalizeOptionalVersion(consumedVersion),
         consumedGeneration,
+        lapsed,
       })
     }
     // Sparse: absent means generation 0 and no restoration label.
@@ -471,7 +480,7 @@ export function validateSnapshot(graph, changes = []) {
         pushTo(nodeRestoredInputs, id, record)
         continue
       }
-      const edge = classifyEdge(inp.id, id, inp.consumedVersion, currentVersion)
+      const edge = classifyEdge(inp.id, id, inp.consumedVersion, currentVersion, inp.lapsed)
 
       if (edge.status === 'stale') {
         staleEdges.push(edge.record)
@@ -497,8 +506,10 @@ export function validateSnapshot(graph, changes = []) {
     unresolvedSet.size > 0 ||
     reportDangling ||
     lifecycleOptIn ||
+    strictApprovals ||
     usesGenerations ||
-    usesEvidence
+    usesEvidence ||
+    usesLapsed
 
   if (!lifecycleAware) {
     // Phase 1: Explain stale and unknown-version snapshot impact BEFORE proposed changes.

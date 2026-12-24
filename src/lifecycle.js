@@ -162,7 +162,7 @@ function requireResolved(ws, entry) {
 
 // `shapeHint` settles the shape of a snapshot that declares no edges yet.
 export function readSnapshot(graph, changes, invalidChangesMessage, options = {}) {
-  const { scope, nodes, complete, reportDangling, lifecycleOptIn } = validateGraphShell(
+  const { scope, nodes, complete, reportDangling, lifecycleOptIn, strictApprovals } = validateGraphShell(
     graph,
     changes,
     invalidChangesMessage,
@@ -198,6 +198,7 @@ export function readSnapshot(graph, changes, invalidChangesMessage, options = {}
     complete,
     reportDangling,
     lifecycleOptIn,
+    strictApprovals,
     shape,
     entries: [],
     byId: new Map(),
@@ -219,6 +220,7 @@ export function readSnapshot(graph, changes, invalidChangesMessage, options = {}
 function writeEdge(e) {
   const out = { id: e.id, consumedVersion: e.consumedVersion }
   if (e.consumedGeneration > 0) out.consumedGeneration = e.consumedGeneration
+  if (e.lapsed === true) out.lapsed = true
   return out
 }
 
@@ -255,6 +257,7 @@ export function writeSnapshot(ws) {
   const graph = { scope: ws.scope, complete: ws.complete }
   if (ws.reportDangling) graph.danglingReferences = 'report'
   if (ws.lifecycleOptIn) graph.lifecycle = true
+  if (ws.strictApprovals) graph.strictApprovals = true
   graph.nodes = ws.entries.map((entry) => writeNode(ws, entry))
   return graph
 }
@@ -385,6 +388,34 @@ export function applyChangesInPlace(ws, changes, rules = LINEAGE_RULES.current) 
     }
     ws.versions.set(c.id, entry.version)
   }
+  // Under `strictApprovals`, a known version change lapses every earlier
+  // approval targeting the moved node (including edges remembered on
+  // tombstones), so a later reversion to the same version label never
+  // silently reinstates an approval. A clean `regainVisibility` at the
+  // approved version keeps its approval; at a different version it lapses.
+  if (ws.strictApprovals && ws.shape !== 'standard') {
+    const updatedIds = new Set()
+    const regainedVersions = new Map()
+    for (const c of effectiveChanges) {
+      if (c.kind === undefined || c.kind === 'update') updatedIds.add(c.id)
+      else if (c.kind === 'regainVisibility') regainedVersions.set(c.id, c.to)
+    }
+    if (updatedIds.size > 0 || regainedVersions.size > 0) {
+      const markLapsed = (edge) => {
+        if (edge.consumedVersion === null) return
+        if (updatedIds.has(edge.id)) {
+          edge.lapsed = true
+        } else if (regainedVersions.has(edge.id) && edge.consumedVersion !== regainedVersions.get(edge.id)) {
+          edge.lapsed = true
+        }
+      }
+      for (const entry of ws.entries) {
+        if (entry.tombstone !== null) forEachFormerEdge(entry.tombstone, markLapsed)
+        else if (ws.shape === 'alternatives') for (const g of entry.deps) g.inputs.forEach(markLapsed)
+        else entry.deps.forEach(markLapsed)
+      }
+    }
+  }
   return effectiveChanges
 }
 
@@ -428,6 +459,7 @@ export function reverifyInPlace(ws, request) {
     const target = ws.byId.get(edge.id)
     edge.consumedVersion = target.version
     edge.consumedGeneration = target.generation
+    edge.lapsed = false
     if (!recorded.has(edge.id)) {
       recorded.add(edge.id)
       approved.push({
@@ -460,6 +492,7 @@ export function applyRecordedReverifyInPlace(ws, id, approved) {
     if (rec === undefined) return
     edge.consumedVersion = rec.consumedVersion
     edge.consumedGeneration = rec.consumedGeneration
+    edge.lapsed = false
   }
   if (ws.shape === 'alternatives') {
     for (const g of entry.deps) g.inputs.forEach(apply)

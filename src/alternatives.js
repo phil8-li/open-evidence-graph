@@ -44,7 +44,7 @@ function pushTo(map, id, record) {
   else list.push(record)
 }
 
-function classifyVersionedEdge(from, to, consumedVersion, currentVersion) {
+function classifyVersionedEdge(from, to, consumedVersion, currentVersion, lapsed = false) {
   if (consumedVersion === null || currentVersion === null) {
     let reason
     if (consumedVersion === null && currentVersion === null) {
@@ -66,16 +66,18 @@ function classifyVersionedEdge(from, to, consumedVersion, currentVersion) {
       },
     }
   }
-  if (consumedVersion !== currentVersion) {
+  if (consumedVersion !== currentVersion || lapsed) {
+    const record = {
+      from,
+      to,
+      consumedVersion,
+      currentVersion,
+      status: 'stale',
+    }
+    if (lapsed) record.lapsed = true
     return {
       status: 'stale',
-      record: {
-        from,
-        to,
-        consumedVersion,
-        currentVersion,
-        status: 'stale',
-      },
+      record,
     }
   }
   return { status: 'fresh', record: null }
@@ -373,7 +375,7 @@ function isGroupSatisfied(group, edgeStatuses, freshSet) {
 }
 
 export function evaluateAlternatives(graph, changes = []) {
-  const { scope, nodes, complete, reportDangling, lifecycleOptIn } = validateGraphShell(
+  const { scope, nodes, complete, reportDangling, lifecycleOptIn, strictApprovals } = validateGraphShell(
     graph,
     changes,
     'invalid change',
@@ -398,6 +400,7 @@ export function evaluateAlternatives(graph, changes = []) {
   // EG-14: live nodes whose version and full dependency list were seen.
   const observedSet = new Set()
   let usesEvidence = false
+  let usesLapsed = false
 
   for (const n of nodes) {
     if (!isRecord(n)) throw new Error('invalid node')
@@ -472,6 +475,7 @@ export function evaluateAlternatives(graph, changes = []) {
     const inputVersionForNode = new Map()
     // Allocated only when an edge names a generation, so 0.1 snapshots pay nothing.
     let inputGenerationForNode = null
+    const inputLapsedForNode = new Map()
     const normalizedGroups = []
     for (let gi = 0; gi < rawGroups.length; gi++) {
       const g = rawGroups[gi]
@@ -493,10 +497,16 @@ export function evaluateAlternatives(graph, changes = []) {
           id: inpId,
           consumedVersion: rawConsumedVersion,
           consumedGeneration: rawConsumedGeneration,
+          lapsed: rawLapsed,
         } = inp
         if (!isNonEmptyCode(inpId) || !isOptionalVersion(rawConsumedVersion)) {
           throw new Error('invalid edge')
         }
+        if (rawLapsed !== undefined && typeof rawLapsed !== 'boolean') {
+          throw new Error('invalid edge')
+        }
+        const lapsed = rawLapsed === true
+        if (lapsed) usesLapsed = true
         let consumedGeneration = 0
         if (rawConsumedGeneration !== undefined) {
           usesGenerations = true
@@ -508,20 +518,23 @@ export function evaluateAlternatives(graph, changes = []) {
 
         const consumedVersion = normalizeOptionalVersion(rawConsumedVersion)
         if (inputVersionForNode.has(inpId)) {
-          // One node cannot approve the same input at two versions or two incarnations.
+          // One node cannot approve the same input at two versions, incarnations, or lapsed states.
           const priorGeneration =
             inputGenerationForNode === null ? 0 : (inputGenerationForNode.get(inpId) ?? 0)
+          const priorLapsed = inputLapsedForNode.get(inpId) ?? false
           if (
             inputVersionForNode.get(inpId) !== consumedVersion ||
-            priorGeneration !== consumedGeneration
+            priorGeneration !== consumedGeneration ||
+            priorLapsed !== lapsed
           ) {
             throw new Error('invalid group')
           }
         } else {
           inputVersionForNode.set(inpId, consumedVersion)
           if (consumedGeneration !== 0) inputGenerationForNode.set(inpId, consumedGeneration)
+          if (lapsed) inputLapsedForNode.set(inpId, true)
         }
-        normalizedInputs.push({ id: inpId, consumedVersion, consumedGeneration })
+        normalizedInputs.push({ id: inpId, consumedVersion, consumedGeneration, lapsed })
       }
       normalizedGroups.push({ mode, inputs: normalizedInputs })
     }
@@ -618,6 +631,7 @@ export function evaluateAlternatives(graph, changes = []) {
             id,
             inp.consumedVersion,
             versions.get(inp.id),
+            inp.lapsed,
           )
           edgeStatuses.set(inp.id, edge.status)
           if (edge.status === 'stale') {
@@ -645,8 +659,10 @@ export function evaluateAlternatives(graph, changes = []) {
     unresolvedSet.size > 0 ||
     reportDangling ||
     lifecycleOptIn ||
+    strictApprovals ||
     usesGenerations ||
-    usesEvidence
+    usesEvidence ||
+    usesLapsed
   const changedIds = effectiveChanges.map((c) => c.id)
   const changedSet = new Set(changedIds)
   // Nodes that no fixed point may take as grounded, whatever their edges say.
@@ -1131,6 +1147,7 @@ export function evaluateAlternatives(graph, changes = []) {
       if (deletedSet.has(record.from) && causal.has(record.from)) hasDeletedInput = true
     }
     const hasAnyRestoredInput = listOf(nodeRestoredInputs, id).length > 0
+    const hasAnyLapsedInput = nodeStaleInputs.get(id).some((e) => e.lapsed === true)
     const hasCausalRestoredInput = listOf(nodeRestoredInputs, id).some((e) => causal.has(e.from))
     const hasCausalDangling = listOf(nodeDanglingInputs, id).some((e) => causal.has(e.from))
     const hasCausalStale = nodeStaleInputs.get(id).some((e) => causal.has(e.from))
@@ -1163,8 +1180,8 @@ export function evaluateAlternatives(graph, changes = []) {
       reasons,
       unsatisfiedGroups,
     }
-    // EG-09: the approval of at least one direct input no longer stands.
-    if (lifecycleAware) entry.approvalInvalidated = hasAnyRestoredInput
+    // EG-09 / EG-OPUS-02: the approval of at least one direct input no longer stands.
+    if (lifecycleAware) entry.approvalInvalidated = hasAnyRestoredInput || hasAnyLapsedInput
     return entry
   })
 

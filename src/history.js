@@ -316,7 +316,7 @@ function readStoredEvent(raw, revision, shape) {
 
 // Keys that 0.2 did not know. It ignored them in what it stored, so reading them
 // now would change an answer that 0.2 gave.
-const KEYS_SINCE_V2 = ['lineage', 'formerInputs', 'formerGroups', 'evidence', 'approved', 'observed']
+const KEYS_SINCE_V2 = ['lineage', 'formerInputs', 'formerGroups', 'evidence', 'approved', 'observed', 'strictApprovals']
 
 function requireV1Items(items) {
   for (const item of Array.isArray(items) ? items : []) {
@@ -328,6 +328,7 @@ function requireV1Items(items) {
 
 // The baseline and the events of a ledger that 0.2 recorded.
 function requireRecordedByV1(baseline, events) {
+  requireV1Items([baseline])
   requireV1Items(baseline.nodes)
   for (const event of events) {
     const recorded = event.type === 'correction' ? event.replacement : event
@@ -705,17 +706,18 @@ function pointAt(L, revision, knownAt, useCache) {
   return point
 }
 
-const LEDGER_OPTION_KEYS = new Set(['checkpointInterval', 'shape'])
+const LEDGER_OPTION_KEYS = new Set(['checkpointInterval', 'shape', 'strictApprovals'])
 
 export function createHistoryLedger(baseline, options) {
   let checkpointInterval = DEFAULT_CHECKPOINT_INTERVAL
   let shapeHint
+  let strictApprovals
   if (options !== undefined) {
     if (!isRecord(options)) throw new Error('invalid options')
     for (const key of Object.keys(options)) {
       if (!LEDGER_OPTION_KEYS.has(key)) throw new Error('invalid options')
     }
-    const { checkpointInterval: rawInterval, shape } = options
+    const { checkpointInterval: rawInterval, shape, strictApprovals: rawStrict } = options
     if (rawInterval !== undefined) {
       if (!isBudgetInteger(rawInterval) || rawInterval < 1) throw new Error('invalid options')
       checkpointInterval = rawInterval
@@ -724,6 +726,10 @@ export function createHistoryLedger(baseline, options) {
       if (!SHAPES.has(shape)) throw new Error('invalid options')
       shapeHint = shape
     }
+    if (rawStrict !== undefined) {
+      if (typeof rawStrict !== 'boolean') throw new Error('invalid options')
+      strictApprovals = rawStrict
+    }
   }
   const ws = readSnapshot(
     baseline,
@@ -731,6 +737,7 @@ export function createHistoryLedger(baseline, options) {
     'invalid graph',
     shapeHint === undefined ? { strict: true } : { strict: true, shapeHint },
   )
+  if (strictApprovals === true) ws.strictApprovals = true
   const snapshot = writeSnapshot(ws)
   // Fail now, with the evaluator's own fixed error, if the baseline cannot be analysed.
   summarize(ws.shape, snapshot)
@@ -900,7 +907,7 @@ function invalidatedApprovals(snapshot) {
       if (typeof edge === 'string') continue
       const input = byId.get(edge.id)
       if (input === undefined || input.state === 'deleted') continue
-      if ((edge.consumedGeneration ?? 0) === (input.generation ?? 0)) continue
+      if ((edge.consumedGeneration ?? 0) === (input.generation ?? 0) && edge.lapsed !== true) continue
       if (!out.has(node.id)) out.set(node.id, new Set())
       out.get(node.id).add(edge.id)
     }
@@ -910,10 +917,10 @@ function invalidatedApprovals(snapshot) {
 
 // True only when every approval that was invalid at the `from` point now
 // stands against the input's current incarnation: the consumer and the input
-// are both still live, the edge is still declared, the generations match, and
-// the incarnation is the one that was flagged or a later one. The last
-// condition keeps a backwards comparison (to a point before the deletion) from
-// reading as a re-verification.
+// are both still live, the edge is still declared, the generations match, the
+// edge is not lapsed, and the incarnation is the one that was flagged or a
+// later one. The last condition keeps a backwards comparison (to a point
+// before the deletion) from reading as a re-verification.
 function wasReverified(id, inputs, beforeNodes, afterNodes) {
   const node = afterNodes.get(id)
   if (node === undefined || node.state === 'deleted') return false
@@ -924,6 +931,7 @@ function wasReverified(id, inputs, beforeNodes, afterNodes) {
     const edge = edges.find((e) => typeof e !== 'string' && e.id === inputId)
     if (edge === undefined) return false
     if ((edge.consumedGeneration ?? 0) !== (input.generation ?? 0)) return false
+    if (edge.lapsed === true) return false
     if ((input.generation ?? 0) < (beforeNodes.get(inputId)?.generation ?? 0)) return false
   }
   return true
@@ -988,8 +996,11 @@ export function compareHistoryPoints(ledger, from, to) {
   const approvalEvidenceRemoved = []
   for (const id of diff(x.approvalInvalidated, y.approvalInvalidated)) {
     const inputs = invalidBefore.get(id) ?? new Set()
-    if (inputs.size > 0 && wasReverified(id, inputs, beforeNodes, afterNodes)) approvalReverified.push(id)
-    else approvalEvidenceRemoved.push(id)
+    if (b.revision >= a.revision && inputs.size > 0 && wasReverified(id, inputs, beforeNodes, afterNodes)) {
+      approvalReverified.push(id)
+    } else {
+      approvalEvidenceRemoved.push(id)
+    }
   }
   return {
     from: a,

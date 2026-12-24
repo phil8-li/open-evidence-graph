@@ -59,12 +59,14 @@ export function parseRestoration(value, generation) {
 
 export function parseEdge(inp) {
   if (!isRecord(inp)) throw new Error('invalid edge')
-  const { id, consumedVersion, consumedGeneration } = inp
+  const { id, consumedVersion, consumedGeneration, lapsed } = inp
   if (!isNonEmptyCode(id) || !isOptionalVersion(consumedVersion)) throw new Error('invalid edge')
+  if (lapsed !== undefined && typeof lapsed !== 'boolean') throw new Error('invalid edge')
   return {
     id,
     consumedVersion: normalizeOptionalVersion(consumedVersion),
     consumedGeneration: parseGeneration(consumedGeneration, 'invalid edge'),
+    lapsed: lapsed === true,
   }
 }
 
@@ -92,7 +94,8 @@ export function parseDeps(shape, rawInputs, rawGroups) {
             consumedByInput.set(edge.id, edge)
           } else if (
             prior.consumedVersion !== edge.consumedVersion ||
-            prior.consumedGeneration !== edge.consumedGeneration
+            prior.consumedGeneration !== edge.consumedGeneration ||
+            prior.lapsed !== edge.lapsed
           ) {
             throw new Error('invalid group')
           }
@@ -187,7 +190,7 @@ export function isConfirmedAbsent(tombstone, complete) {
 
 export function validateGraphShell(graph, changes, invalidChangesMessage = 'invalid change') {
   if (!isRecord(graph)) throw new Error('invalid graph')
-  const { scope, nodes, complete, danglingReferences, lifecycle } = graph
+  const { scope, nodes, complete, danglingReferences, lifecycle, strictApprovals } = graph
   if (!isNonEmptyCode(scope) || typeof complete !== 'boolean' || !Array.isArray(nodes)) {
     throw new Error('invalid graph')
   }
@@ -205,6 +208,9 @@ export function validateGraphShell(graph, changes, invalidChangesMessage = 'inva
   if (lifecycle !== undefined && typeof lifecycle !== 'boolean') {
     throw new Error('invalid graph')
   }
+  if (strictApprovals !== undefined && typeof strictApprovals !== 'boolean') {
+    throw new Error('invalid graph')
+  }
   if (!Array.isArray(changes)) {
     throw new Error(invalidChangesMessage)
   }
@@ -214,6 +220,7 @@ export function validateGraphShell(graph, changes, invalidChangesMessage = 'inva
     complete,
     reportDangling: danglingReferences === 'report',
     lifecycleOptIn: lifecycle === true,
+    strictApprovals: strictApprovals === true,
   }
 }
 
