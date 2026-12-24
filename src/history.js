@@ -632,12 +632,16 @@ function hasLaterCorrectionBefore(L, view, revision, sourceKnownAt) {
 
 // Derive what an unrecorded `reverify` or `coverage` event approved/observed
 // from its own as-recorded timeline `(revision - 1, sourceKnownAt)`. Uses a
-// lockstep `recState` tracker so replaying many such events after a correction
-// stays O(E) instead of O(E^2). Returns `null` when derivation is not possible.
-function deriveAsRecordedEvent(L, recState, revision, sourceKnownAt, event, useCache) {
+// lockstep `recState` tracker (one O(E) pass per correction epoch) plus a
+// `derivedMemo` keyed by `(revision, sourceKnownAt)` shared across the entire
+// top-level operation — including nested replays, correction probes, and
+// uncached verification (where the memo is call-local) — so interleaved
+// corrections stay polynomial (O(E * (C + 1)) across C distinct epochs, never
+// exponential O(2^C)). Returns `null` when derivation is not possible.
+function deriveAsRecordedEvent(L, recState, revision, sourceKnownAt, event, derivedMemo) {
   const key = `${revision}:${sourceKnownAt}`
-  if (useCache && L.cache.derivedApprovals.has(key)) {
-    return L.cache.derivedApprovals.get(key)
+  if (derivedMemo.has(key)) {
+    return derivedMemo.get(key)
   }
   let derived = null
   try {
@@ -649,9 +653,9 @@ function deriveAsRecordedEvent(L, recState, revision, sourceKnownAt, event, useC
       recState.tracker.rev <= revision - 1
     ) {
       recWs = recState.tracker.ws
-      replay(L, recView, recWs, recState.tracker.rev, revision - 1, false)
+      replay(L, recView, recWs, recState.tracker.rev, revision - 1, false, derivedMemo)
     } else {
-      recWs = stateAt(L, recView, revision - 1, false)
+      recWs = stateAt(L, recView, revision - 1, false, derivedMemo)
       recState.tracker = { epoch: recView.epoch, rev: revision - 1, ws: recWs }
     }
     if (event.type === 'reverify') {
@@ -669,7 +673,7 @@ function deriveAsRecordedEvent(L, recState, revision, sourceKnownAt, event, useC
     recState.tracker = null
     derived = null
   }
-  if (useCache) L.cache.derivedApprovals.set(key, derived)
+  derivedMemo.set(key, derived)
   return derived
 }
 
@@ -735,7 +739,7 @@ function openSnapshot(L, snapshot) {
 // Only checkpoints within the last MAX_CACHED_CHECKPOINTS intervals before
 // `revision` are serialized, avoiding wasted snapshots that would be evicted
 // before the same replay completes.
-function replay(L, view, ws, start, revision, useCache) {
+function replay(L, view, ws, start, revision, useCache, derivedMemo = useCache ? L.cache.derivedApprovals : new Map()) {
   const minKeep = revision - MAX_CACHED_CHECKPOINTS * L.checkpointInterval
   const recState = { tracker: null }
   for (let r = start + 1; r <= revision; r++) {
@@ -747,7 +751,7 @@ function replay(L, view, ws, start, revision, useCache) {
         rules !== LINEAGE_RULES.recordedV1 && hasLaterCorrectionBefore(L, view, r, sourceKnownAt)
       try {
         if (event.type === 'reverify' && event.approved === undefined && afterCorrection) {
-          const derived = deriveAsRecordedEvent(L, recState, r, sourceKnownAt, event, useCache)
+          const derived = deriveAsRecordedEvent(L, recState, r, sourceKnownAt, event, derivedMemo)
           applyRecordedReverifyInPlace(ws, event.id, derived, event.inputs)
         } else if (
           event.type === 'coverage' &&
@@ -756,7 +760,7 @@ function replay(L, view, ws, start, revision, useCache) {
           Array.isArray(event.evidence) &&
           event.evidence.some((item) => item.evidence === 'observed')
         ) {
-          const derived = deriveAsRecordedEvent(L, recState, r, sourceKnownAt, event, useCache)
+          const derived = deriveAsRecordedEvent(L, recState, r, sourceKnownAt, event, derivedMemo)
           const preserve = event.preserveConfirmedAbsences === true
           setCoverageInPlace(
             ws,
@@ -780,13 +784,13 @@ function replay(L, view, ws, start, revision, useCache) {
   return ws
 }
 
-function stateAt(L, view, revision, useCache) {
+function stateAt(L, view, revision, useCache, derivedMemo = useCache ? L.cache.derivedApprovals : new Map()) {
   const from = useCache ? nearestCheckpoint(L, view, revision) : { revision: 0, snapshot: L.baseline }
   const ws = openSnapshot(L, from.snapshot)
   if (from.revision === 0 && view.legacyThrough >= 0 && view.legacyRules === LINEAGE_RULES.distrustV1) {
     markReturnedWithoutDeps(ws)
   }
-  return replay(L, view, ws, from.revision, revision, useCache)
+  return replay(L, view, ws, from.revision, revision, useCache, derivedMemo)
 }
 
 function inDeclaredOrder(snapshot, set) {
@@ -1043,6 +1047,7 @@ function appendTo(L, ledger, events) {
   const isOwnedParent = caches.has(ledger)
   const stored = L.events.slice()
   const corrections = L.cache.corrections.slice()
+  let derivedApprovals = new Map(L.cache.derivedApprovals)
   let ws = null
   for (const event of normalized) {
     const revision = stored.length + 1
@@ -1056,6 +1061,7 @@ function appendTo(L, ledger, events) {
       const storedCorr = { revision, ...event }
       stored.push(storedCorr)
       // The corrected timeline must replay cleanly up to this point.
+      const probeDerived = new Map(derivedApprovals)
       const probe = {
         ...L,
         events: stored,
@@ -1065,14 +1071,14 @@ function appendTo(L, ledger, events) {
           corrections,
           migratedAt: L.cache.migratedAt,
           head: null,
-          derivedApprovals: new Map(),
+          derivedApprovals: probeDerived,
           integrityVerified: false,
         },
       }
       try {
         const probeView = viewOf(probe, revision)
         if (event.replacement !== null && (event.replacement.type === 'reverify' || event.replacement.type === 'coverage')) {
-          ws = stateAt(probe, probeView, event.corrects - 1, false)
+          ws = stateAt(probe, probeView, event.corrects - 1, false, probeDerived)
           const enriched = recordAppendedEvent(
             ws,
             event.replacement,
@@ -1080,21 +1086,22 @@ function appendTo(L, ledger, events) {
           )
           corrRecord.replacement = enriched
           storedCorr.replacement = enriched
-          replay(probe, probeView, ws, event.corrects, revision, false)
+          replay(probe, probeView, ws, event.corrects, revision, false, probeDerived)
         } else {
-          ws = stateAt(probe, probeView, revision, false)
+          ws = stateAt(probe, probeView, revision, false, probeDerived)
         }
         summarize(L.shape, writeSnapshot(ws))
       } catch {
         throw new Error('invalid correction')
       }
+      derivedApprovals = probeDerived
       continue
     }
     if (ws === null) {
       const view = viewOf(L, L.head)
       // On a deserialized ledger, skip writing 16 intermediate checkpoints just
       // to reach head; we immediately pin the new head snapshot below.
-      ws = stateAt(L, view, L.head, isOwnedParent)
+      ws = stateAt(L, view, L.head, isOwnedParent, derivedApprovals)
     }
     const recordedEvent = recordAppendedEvent(ws, event)
     stored.push({ revision, ...recordedEvent })
@@ -1138,7 +1145,7 @@ function appendTo(L, ledger, events) {
     corrections,
     migratedAt: L.cache.migratedAt,
     head: { epoch: headEpoch, revision: stored.length, snapshot: headSnapshot },
-    derivedApprovals: new Map(L.cache.derivedApprovals),
+    derivedApprovals,
     integrityVerified: isOwnedParent && L.cache.integrityVerified && L.integrity !== null,
   }
   return ownAppended(nextRecord, isOwnedParent ? L.events.length : 0, nextCache)
