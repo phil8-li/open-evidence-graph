@@ -486,11 +486,26 @@ export function reverifyInPlace(ws, request) {
 // Replay a recorded `reverify` event with the exact versions and generations
 // that were approved when the event was appended. An earlier correction can
 // never turn this into an approval of a version or input nobody reviewed.
-export function applyRecordedReverifyInPlace(ws, id, approved) {
+// When `approved` is `null` (derivation of a legacy `reverify` was not
+// possible), mark every targeted edge as `lapsed: true` so the older approval
+// can never silently match.
+export function applyRecordedReverifyInPlace(ws, id, approved, targetInputs) {
   if (ws.shape === 'standard') throw new Error('invalid options')
   const entry = ws.byId.get(id)
   if (entry === undefined || entry.tombstone !== null) throw new Error('invalid options')
-  if (approved === null) return
+  if (approved === null) {
+    const filter = targetInputs === undefined ? null : new Set(targetInputs)
+    const lapse = (edge) => {
+      if (filter !== null && !filter.has(edge.id)) return
+      if (edge.consumedVersion !== null) edge.lapsed = true
+    }
+    if (ws.shape === 'alternatives') {
+      for (const g of entry.deps) g.inputs.forEach(lapse)
+    } else {
+      entry.deps.forEach(lapse)
+    }
+    return
+  }
   const byInput = new Map()
   for (const item of approved) byInput.set(item.id, item)
   const apply = (edge) => {

@@ -384,9 +384,9 @@ function applyEvent(ws, event, rules = LINEAGE_RULES.current, afterCorrection = 
         return null
       }
       if (afterCorrection) {
-        // Legacy stored `reverify` without recorded approvals: conservative
-        // reading after an earlier correction never fabricates an approval.
-        applyRecordedReverifyInPlace(ws, event.id, null)
+        // Fallback when as-recorded derivation was not supplied: lapse targeted
+        // edges so an older approval can never falsely match.
+        applyRecordedReverifyInPlace(ws, event.id, null, event.inputs)
         return null
       }
       return {
@@ -491,7 +491,13 @@ function readLedgerFields(fields, known) {
   const baseline = cloneJson(rawBaseline, 'invalid ledger')
   const events = readArray(rawEvents).map((e, i) => readStoredEvent(e, i + 1, shape))
   const integrity = readStoredIntegrity(rawIntegrity)
-  const cache = { checkpoints: new Map(), corrections: [], migratedAt: null, head: null }
+  const cache = {
+    checkpoints: new Map(),
+    corrections: [],
+    migratedAt: null,
+    head: null,
+    derivedApprovals: new Map(),
+  }
   // Corrections in revision order.
   for (const e of events) {
     if (e.type === 'correction') {
@@ -583,13 +589,64 @@ function viewOf(L, knownAt) {
     firstCorrected = 0
   }
   const legacyRules = migrated ? LINEAGE_RULES.distrustV1 : LINEAGE_RULES.recordedV1
-  return { overlay, epoch, firstCorrected, firstCorrectionTarget, applied, legacyThrough, legacyRules }
+  return { knownAt, overlay, epoch, firstCorrected, firstCorrectionTarget, applied, legacyThrough, legacyRules }
 }
 
-function effectiveEvent(L, view, revision) {
+function effectiveEventInfo(L, view, revision) {
   const correction = view.overlay.get(revision)
-  if (correction === undefined) return L.events[revision - 1]
-  return correction.replacement
+  if (correction === undefined) {
+    return { event: L.events[revision - 1], sourceKnownAt: revision }
+  }
+  return { event: correction.replacement, sourceKnownAt: correction.revision }
+}
+
+// True when a correction recorded after `sourceKnownAt` (and visible in `view`)
+// altered some revision strictly before `revision`.
+function hasLaterCorrectionBefore(L, view, revision, sourceKnownAt) {
+  if (sourceKnownAt >= view.knownAt) return false
+  for (const c of L.cache.corrections) {
+    if (c.revision <= sourceKnownAt) continue
+    if (c.revision > view.knownAt) break
+    if (c.corrects < revision) return true
+  }
+  return false
+}
+
+// Derive what an unrecorded `reverify` event approved from its own as-recorded
+// timeline `(revision - 1, sourceKnownAt)`. Uses a lockstep `recState` tracker
+// so replaying many `reverify` events after a correction stays O(E) instead of
+// O(E^2). Returns `null` when derivation is not possible.
+function deriveAsRecordedApproval(L, recState, revision, sourceKnownAt, event, useCache) {
+  const key = `${revision}:${sourceKnownAt}`
+  if (useCache && L.cache.derivedApprovals.has(key)) {
+    return L.cache.derivedApprovals.get(key)
+  }
+  let derived = null
+  try {
+    const recView = viewOf(L, sourceKnownAt)
+    let recWs
+    if (
+      recState.tracker !== null &&
+      recState.tracker.epoch === recView.epoch &&
+      recState.tracker.rev <= revision - 1
+    ) {
+      recWs = recState.tracker.ws
+      replay(L, recView, recWs, recState.tracker.rev, revision - 1, false)
+    } else {
+      recWs = stateAt(L, recView, revision - 1, false)
+      recState.tracker = { epoch: recView.epoch, rev: revision - 1, ws: recWs }
+    }
+    derived = reverifyInPlace(
+      recWs,
+      event.inputs === undefined ? { id: event.id } : { id: event.id, inputs: event.inputs },
+    )
+    recState.tracker.rev = revision
+  } catch {
+    recState.tracker = null
+    derived = null
+  }
+  if (useCache) L.cache.derivedApprovals.set(key, derived)
+  return derived
 }
 
 function storeCheckpoint(L, epoch, revision, ws) {
@@ -655,12 +712,20 @@ function openSnapshot(L, snapshot) {
 // before the same replay completes.
 function replay(L, view, ws, start, revision, useCache) {
   const minKeep = revision - MAX_CACHED_CHECKPOINTS * L.checkpointInterval
+  const recState = { tracker: null }
   for (let r = start + 1; r <= revision; r++) {
-    const event = effectiveEvent(L, view, r)
+    const { event, sourceKnownAt } = effectiveEventInfo(L, view, r)
     if (event !== null) {
-      const afterCorrection = r > view.firstCorrectionTarget
+      const rules = r <= view.legacyThrough ? view.legacyRules : LINEAGE_RULES.current
+      const afterCorrection =
+        rules !== LINEAGE_RULES.recordedV1 && hasLaterCorrectionBefore(L, view, r, sourceKnownAt)
       try {
-        applyEvent(ws, event, r <= view.legacyThrough ? view.legacyRules : LINEAGE_RULES.current, afterCorrection)
+        if (event.type === 'reverify' && event.approved === undefined && afterCorrection) {
+          const derived = deriveAsRecordedApproval(L, recState, r, sourceKnownAt, event, useCache)
+          applyRecordedReverifyInPlace(ws, event.id, derived, event.inputs)
+        } else {
+          applyEvent(ws, event, rules, afterCorrection)
+        }
       } catch {
         // Every stored event was validated when it was appended, so a failure
         // here means the ledger was altered after the fact.
@@ -865,7 +930,10 @@ export function createHistoryLedger(baseline, options) {
 }
 
 // Freeze a ledger that this module built from checked data, and remember it.
-function own(ledger, cache = { checkpoints: new Map(), corrections: [], migratedAt: null, head: null }) {
+function own(
+  ledger,
+  cache = { checkpoints: new Map(), corrections: [], migratedAt: null, head: null, derivedApprovals: new Map() },
+) {
   deepFreeze(ledger)
   caches.set(ledger, cache)
   return ledger
@@ -940,6 +1008,7 @@ function appendTo(L, ledger, events) {
           corrections,
           migratedAt: L.cache.migratedAt,
           head: null,
+          derivedApprovals: new Map(),
         },
       }
       try {
@@ -1011,6 +1080,7 @@ function appendTo(L, ledger, events) {
     corrections,
     migratedAt: L.cache.migratedAt,
     head: { epoch: headEpoch, revision: stored.length, snapshot: headSnapshot },
+    derivedApprovals: new Map(L.cache.derivedApprovals),
   }
   return ownAppended(nextRecord, isOwnedParent ? L.events.length : 0, nextCache)
 }
