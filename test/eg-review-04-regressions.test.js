@@ -1524,3 +1524,131 @@ test('EG-R1-08: demo/preview preserves exact whitespace node IDs and problemOf m
   assert.notEqual(problem, null, 'problemOf must report missing formerGroups dependency before perform throws')
   assert.throws(() => perform(danglingFormerSnap, cmd), { message: 'unresolved edge' })
 })
+
+test('EG-A2-01: interleaved reverify/coverage and corrections memoize derived values without exponential replay', async () => {
+  const { _replayStats } = await import('../src/history.js')
+  const K = 30
+  let ledger = createHistoryLedger(
+    graph([alt('page'), alt('other'), alt('approval', [all('page')])]),
+  )
+  ledger = appendHistory(ledger, [ch(upd('other', '1', '2'))])
+
+  // 1. Kept ledger: 30 interleaved (update, reverify, correction) rounds.
+  // Checking each round bounds `_replayStats.eventsReplayed` linearly per append
+  // instead of growing 2^K (and fails fast on an unmemoized replay).
+  let v = 1
+  for (let k = 1; k <= K; k++) {
+    ledger = appendHistory(ledger, [ch(upd('page', String(v), String(++v))), { type: 'reverify', id: 'approval' }])
+    _replayStats.eventsReplayed = 0
+    ledger = appendHistory(ledger, [
+      { type: 'correction', corrects: 1, replacement: ch(upd('other', '1', `c${k}`)) },
+    ])
+    const maxPerAppend = 10 * ledger.events.length
+    assert.ok(
+      _replayStats.eventsReplayed <= maxPerAppend,
+      `round ${k} (${ledger.events.length} events): replayed ${_replayStats.eventsReplayed} events (expected <= ${maxPerAppend})`,
+    )
+  }
+
+  // Every stored reverify stays compact (no `approved` field), matching 0.3 stored ledgers.
+  const reverifyEvents = ledger.events.filter((e) => e.type === 'reverify')
+  assert.equal(reverifyEvents.length, K)
+  for (const ev of reverifyEvents) assert.equal('approved' in ev, false)
+
+  // Kept ledger corrected read reuses derived values (at most one pass).
+  const head = ledger.events.length
+  _replayStats.eventsReplayed = 0
+  const keptPrev = reconstructAsOf(ledger, head - 1, { knownAt: head })
+  assert.deepEqual(keptPrev.impact.fresh, ['page', 'other', 'approval'])
+  assert.ok(
+    _replayStats.eventsReplayed <= head,
+    `kept corrected read replayed ${_replayStats.eventsReplayed} events (expected <= ${head})`,
+  )
+
+  // 2. Cold deserialized JSON ledger without `approved` (same wire format as 0.3).
+  const parsed = json(ledger)
+  _replayStats.eventsReplayed = 0
+  const coldHead = reconstructAsOf(parsed, head)
+  assert.deepEqual(coldHead.impact.fresh, ['page', 'other', 'approval'])
+  assert.ok(
+    _replayStats.eventsReplayed <= 3000,
+    `cold JSON read of ${K} corrections replayed ${_replayStats.eventsReplayed} events (expected <= 3000)`,
+  )
+
+  // Uncached verification (`verifyHistoryLedger`) also stays polynomial via call-local memo.
+  _replayStats.eventsReplayed = 0
+  const verified = verifyHistoryLedger(json(ledger))
+  assert.equal(verified.ok, true)
+  assert.ok(
+    _replayStats.eventsReplayed <= 250_000,
+    `verifyHistoryLedger of ${K} corrections replayed ${_replayStats.eventsReplayed} events (expected <= 250000)`,
+  )
+
+  // 3. Interleaved `coverage` (`observed`) + corrections also memoize without blowup.
+  let covLedger = createHistoryLedger(
+    graph([alt('page'), alt('other')], { complete: false }),
+  )
+  covLedger = appendHistory(covLedger, [ch(upd('other', '1', '2'))])
+  let cv = 1
+  for (let k = 1; k <= K; k++) {
+    covLedger = appendHistory(covLedger, [
+      ch(upd('page', String(cv), String(++cv))),
+      { type: 'coverage', complete: false, evidence: [{ id: 'page', evidence: 'observed' }] },
+    ])
+    _replayStats.eventsReplayed = 0
+    covLedger = appendHistory(covLedger, [
+      { type: 'correction', corrects: 1, replacement: ch(upd('other', '1', `c${k}`)) },
+    ])
+    const maxPerAppend = 10 * covLedger.events.length
+    assert.ok(
+      _replayStats.eventsReplayed <= maxPerAppend,
+      `coverage round ${k}: replayed ${_replayStats.eventsReplayed} events (expected <= ${maxPerAppend})`,
+    )
+  }
+  _replayStats.eventsReplayed = 0
+  const coldCov = reconstructAsOf(json(covLedger), covLedger.events.length)
+  assert.deepEqual(coldCov.impact.fresh, ['page'])
+  assert.ok(
+    _replayStats.eventsReplayed <= 3000,
+    `cold coverage JSON read replayed ${_replayStats.eventsReplayed} events (expected <= 3000)`,
+  )
+
+  // 4. Through open-evidence-graph/ledger-file: append 30 interleaved commits and reopen.
+  const dir = mkdtempSync(join(tmpdir(), 'eg-a2-01-'))
+  try {
+    const filePath = join(dir, 'interleaved.eglf')
+    const handle = await createLedgerFile(
+      filePath,
+      graph([alt('page'), alt('other'), alt('approval', [all('page')])]),
+    )
+    await handle.append([ch(upd('other', '1', '2'))], { expectedSequence: 0 })
+    let fv = 1
+    let seq = 1
+    for (let k = 1; k <= K; k++) {
+      _replayStats.eventsReplayed = 0
+      await handle.append(
+        [
+          ch(upd('page', String(fv), String(++fv))),
+          { type: 'reverify', id: 'approval' },
+          { type: 'correction', corrects: 1, replacement: ch(upd('other', '1', `c${k}`)) },
+        ],
+        { expectedSequence: seq++ },
+      )
+      const maxPerCommit = 10 * (3 * k + 1)
+      assert.ok(
+        _replayStats.eventsReplayed <= maxPerCommit,
+        `ledger-file commit ${k} replayed ${_replayStats.eventsReplayed} events (expected <= ${maxPerCommit})`,
+      )
+    }
+    _replayStats.eventsReplayed = 0
+    const reopened = await openLedgerFile(filePath)
+    const loaded = await reopened.load()
+    assert.equal(loaded.sequence, K + 1)
+    assert.ok(
+      _replayStats.eventsReplayed <= 10_000,
+      `openLedgerFile of ${K} interleaved commits replayed ${_replayStats.eventsReplayed} events (expected <= 10000)`,
+    )
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
