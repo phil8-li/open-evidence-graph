@@ -5,6 +5,7 @@
 // plain objects, so inputs are never mutated or aliased.
 // Trust boundary: never include caller identifiers or input values in Error messages.
 
+import { canonicalJson } from './digest.js'
 import {
   forEachFormerEdge,
   isNonEmptyCode,
@@ -614,7 +615,7 @@ export function setCoverageInPlace(ws, complete, evidence, options = {}) {
           !entry.unresolved &&
           entry.version === rec.version &&
           entry.generation === rec.generation &&
-          JSON.stringify(writeDeps(ws, entry.deps)) === JSON.stringify(rec[depKey])
+          canonicalJson(writeDeps(ws, entry.deps)) === canonicalJson(rec[depKey])
         entry.evidence = matches ? 'observed' : null
       }
     } else {

@@ -19,6 +19,7 @@
 
 import { evaluateAlternatives } from './alternatives.js'
 import {
+  canonicalJson,
   computeBaselineDigest,
   computeIntegrityChain,
   isSha256Hex,
@@ -525,7 +526,7 @@ function recordAppendedEvent(ws, event, rules = LINEAGE_RULES.current) {
       ws,
       event.inputs === undefined ? { id: event.id } : { id: event.id, inputs: event.inputs },
     )
-    if (event.approved !== undefined && JSON.stringify(event.approved) !== JSON.stringify(actual)) {
+    if (event.approved !== undefined && canonicalJson(event.approved) !== canonicalJson(actual)) {
       throw new Error('invalid event')
     }
     return { ...event, approved: actual }
@@ -535,7 +536,7 @@ function recordAppendedEvent(ws, event, rules = LINEAGE_RULES.current) {
       preserveConfirmedAbsences: event.preserveConfirmedAbsences === true,
     })
     if (event.observed !== undefined) {
-      if (actual.length === 0 || JSON.stringify(event.observed) !== JSON.stringify(actual)) {
+      if (actual.length === 0 || canonicalJson(event.observed) !== canonicalJson(actual)) {
         throw new Error('invalid event')
       }
     }
