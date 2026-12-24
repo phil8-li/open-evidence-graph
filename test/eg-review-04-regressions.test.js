@@ -338,3 +338,115 @@ test('EG-R1-01/02/03 witness oracle: 300 seeded multi-group graphs obey causal w
   }
   assert.ok(checkedEntries > 500)
 })
+
+test('EG-OPUS-01: corrections never turn an old reverify or observed coverage into an approval nobody gave', () => {
+  // Case B: page 1->2, reverify approval (for v2), then correct r1 to page 1->3.
+  {
+    let l = createHistoryLedger(graph([alt('page'), alt('approval', [all('page')])]))
+    l = appendHistory(l, [ch(upd('page', '1', '2')), { type: 'reverify', id: 'approval' }])
+    const c = replayCorrections(l, [{ corrects: 1, replacement: ch(upd('page', '1', '3')), reason: 'upload was v3' }])
+    // As-recorded r2 is unchanged.
+    assert.deepEqual(reconstructAsOf(c.ledger, 2).impact.fresh, ['page', 'approval'])
+    // Corrected head keeps the v2 approval, which is stale against v3.
+    const head = reconstructAsOf(c.ledger, 3)
+    assert.equal(head.snapshot.nodes[0].version, '3')
+    assert.equal(head.snapshot.nodes[1].groups[0].inputs[0].consumedVersion, '2')
+    assert.deepEqual(head.impact.fresh, ['page'])
+    assert.deepEqual(head.impact.possibleImpact, ['approval'])
+    assert.deepEqual(c.revisions.at(-1).asCorrected.fresh, ['page'])
+    assert.deepEqual(compareHistoryPoints(c.ledger, 2, 3).impact.newlyAffected, ['approval'])
+  }
+
+  // Case B2: stale @1 vs page@2, update 2->3, reverify for v3, then void the update.
+  {
+    let l = createHistoryLedger(graph([alt('page', [], { version: '2' }), alt('approval', [all(edge('page', '1'))])]))
+    l = appendHistory(l, [ch(upd('page', '2', '3')), { type: 'reverify', id: 'approval' }])
+    const c = replayCorrections(l, [{ corrects: 1, replacement: null }])
+    const head = reconstructAsOf(c.ledger, 3)
+    assert.equal(head.snapshot.nodes[0].version, '2')
+    assert.equal(head.snapshot.nodes[1].groups[0].inputs[0].consumedVersion, '3')
+    assert.deepEqual(head.impact.fresh, ['page'])
+  }
+
+  // Case B3: corrected rewire adds input extra@0 before an old reverify of approval.
+  {
+    let l = createHistoryLedger(graph([alt('page'), alt('extra'), alt('approval', [all('page')])]))
+    l = appendHistory(l, [
+      { type: 'rewire', id: 'approval', groups: [all('page')] },
+      ch(upd('page', '1', '2')),
+      { type: 'reverify', id: 'approval' },
+    ])
+    const c = replayCorrections(l, [
+      { corrects: 1, replacement: { type: 'rewire', id: 'approval', groups: [all('page', edge('extra', '0'))] } },
+    ])
+    const head = reconstructAsOf(c.ledger, 4)
+    const inputs = head.snapshot.nodes[2].groups[0].inputs
+    assert.equal(inputs.find((x) => x.id === 'page').consumedVersion, '2')
+    assert.equal(inputs.find((x) => x.id === 'extra').consumedVersion, '0')
+    assert.deepEqual(head.impact.fresh, ['page', 'extra'])
+  }
+
+  // Restore -> reappear at 7 correction before reverify.
+  {
+    let l = createHistoryLedger(graph([alt('page'), alt('approval', [all('page')])]))
+    l = appendHistory(l, [ch(del('page')), ch(restore('page', '1')), { type: 'reverify', id: 'approval' }])
+    const c = replayCorrections(l, [{ corrects: 2, replacement: ch(reappear('page', '7')) }])
+    const head = reconstructAsOf(c.ledger, 4)
+    assert.equal(head.snapshot.nodes[1].groups[0].inputs[0].consumedVersion, '1')
+    assert.equal(head.snapshot.nodes[1].groups[0].inputs[0].consumedGeneration, 1)
+    assert.deepEqual(head.impact.fresh, [])
+  }
+
+  // Observed coverage tied to version and dependency list; dropped when corrected.
+  {
+    let l = createHistoryLedger(
+      graph(
+        [
+          alt('a', [], { evidence: 'observed' }),
+          alt('b', [], { evidence: 'observed' }),
+          alt('fact', []),
+        ],
+        { complete: false },
+      ),
+    )
+    l = appendHistory(l, [
+      { type: 'rewire', id: 'fact', groups: [all('a')] },
+      { type: 'coverage', complete: false, evidence: [{ id: 'fact', evidence: 'observed' }] },
+    ])
+    const c = replayCorrections(l, [
+      { corrects: 1, replacement: { type: 'rewire', id: 'fact', groups: [all('b')] } },
+    ])
+    // As-recorded r2 still observed fact with [all('a')].
+    assert.deepEqual(reconstructAsOf(c.ledger, 2).impact.fresh, ['a', 'b', 'fact'])
+    // Corrected head drops observed on fact because its deps changed to [all('b')].
+    const head = reconstructAsOf(c.ledger, 3)
+    assert.equal(head.snapshot.nodes[2].evidence, undefined)
+    assert.deepEqual(head.impact.fresh, ['a', 'b'])
+  }
+
+  // Legacy 0.3 stored ledger (reverify without `approved`, coverage without `observed`):
+  // reads conservatively when an earlier event is corrected, unchanged without correction.
+  {
+    let l = createHistoryLedger(graph([alt('page'), alt('approval', [all('page')])]))
+    l = appendHistory(l, [ch(upd('page', '1', '2')), { type: 'reverify', id: 'approval' }])
+    const legacy = json(l)
+    delete legacy.events[1].approved
+    assert.deepEqual(reconstructAsOf(legacy, 2).impact.fresh, ['page', 'approval'])
+    const c = replayCorrections(legacy, [{ corrects: 1, replacement: ch(upd('page', '1', '3')) }])
+    assert.deepEqual(reconstructAsOf(c.ledger, 3).impact.fresh, ['page'])
+    assert.deepEqual(reconstructAsOf(c.ledger, 3).impact.possibleImpact, ['approval'])
+  }
+
+  // Callers may not pass `approved` or `observed` on input events.
+  {
+    const l = createHistoryLedger(graph([alt('page'), alt('approval', [all('page')])]))
+    assert.throws(
+      () => appendHistory(l, [{ type: 'reverify', id: 'approval', approved: [{ id: 'page', consumedVersion: '1', consumedGeneration: 0 }] }]),
+      { message: 'invalid event' },
+    )
+    assert.throws(
+      () => appendHistory(l, [{ type: 'coverage', complete: false, observed: [] }]),
+      { message: 'invalid event' },
+    )
+  }
+})
