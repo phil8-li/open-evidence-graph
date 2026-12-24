@@ -450,3 +450,80 @@ test('EG-OPUS-01: corrections never turn an old reverify or observed coverage in
     )
   }
 })
+
+test('EG-OPUS-02: strictApprovals prevents a lapsed approval from returning when version labels revert', () => {
+  // Case A: page 1 -> 2 -> 1 in a ledger with strictApprovals: true.
+  {
+    const base = graph([
+      alt('page'),
+      alt('cite', [all('page')]),
+      alt('approval', [all('cite', 'page')]),
+    ])
+    let l = createHistoryLedger(base, { strictApprovals: true })
+    l = appendHistory(l, [ch(upd('page', '1', '2'))])
+    assert.deepEqual(reconstructAsOf(l, 1).impact.fresh, ['page'])
+    l = appendHistory(l, [ch(upd('page', '2', '1'))])
+    // Without reverify, cite and approval stay stale / approvalInvalidated.
+    const r2 = reconstructAsOf(l, 2)
+    assert.deepEqual(r2.impact.fresh, ['page'])
+    assert.deepEqual(r2.impact.possibleImpact, ['cite', 'approval'])
+    assert.deepEqual(r2.impact.approvalInvalidated, ['cite', 'approval'])
+    const ev2 = evaluateAlternatives(r2.snapshot)
+    assert.equal(ev2.staleEdges.length, 2)
+    assert.equal(ev2.staleEdges[0].lapsed, true)
+    // Only reverify reinstates the approvals.
+    l = appendHistory(l, [{ type: 'reverify', id: 'cite' }, { type: 'reverify', id: 'approval' }])
+    const r4 = reconstructAsOf(l, 4)
+    assert.deepEqual(r4.impact.fresh, ['page', 'cite', 'approval'])
+    assert.deepEqual(compareHistoryPoints(l, 2, 4).impact.approvalReverified, ['cite', 'approval'])
+  }
+
+  // Case A2: update 1->2, loseVisibility, regainVisibility at 1 -> still lapsed!
+  {
+    const base = graph([alt('page'), alt('approval', [all('page')])], { complete: false, strictApprovals: true })
+    let s = applyChanges(base, [upd('page', '1', '2')])
+    s = applyChanges(s, [lose('page', '2')])
+    s = applyChanges(s, [regain('page', '1')])
+    const r = evaluateAlternatives({ ...s, complete: true })
+    assert.deepEqual(r.fresh, ['page'])
+    assert.deepEqual(r.possibleImpactNodes, ['approval'])
+    assert.equal(r.affected[0].approvalInvalidated, true)
+    assert.equal(validateSnapshot({ ...graph([ver('page'), ver('approval', [edge('page', '1', { lapsed: true })])], { strictApprovals: true }) }).affected[0].approvalInvalidated, true)
+  }
+
+  // Contrast: clean loseVisibility -> regainVisibility at 1 (no version change) stays fresh!
+  {
+    const base = graph(
+      [
+        alt('page', [], { evidence: 'observed' }),
+        alt('approval', [all('page')], { evidence: 'observed' }),
+      ],
+      { complete: false, strictApprovals: true },
+    )
+    let l = createHistoryLedger(base)
+    l = appendHistory(l, [
+      ch(lose('page', '1')),
+      ch(regain('page', '1')),
+      { type: 'coverage', complete: true },
+    ])
+    assert.deepEqual(reconstructAsOf(l, 3).impact.fresh, ['page', 'approval'])
+  }
+
+  // Tombstone formerGroups also lapse if input moves 1->2->1 while derived node is deleted.
+  {
+    const base = graph([alt('page'), alt('cite', [all('page')])], { strictApprovals: true })
+    let s = applyChanges(base, [del('cite')])
+    s = applyChanges(s, [upd('page', '1', '2')])
+    s = applyChanges(s, [upd('page', '2', '1')])
+    s = applyChanges(s, [restore('cite', '1')])
+    const r = evaluateAlternatives(s)
+    assert.deepEqual(r.fresh, ['page'])
+    assert.deepEqual(r.possibleImpactNodes, ['cite'])
+  }
+
+  // Invalid strictApprovals / lapsed values rejected with fixed errors.
+  assert.throws(() => evaluateAlternatives(graph([alt('a')], { strictApprovals: 'yes' })), { message: 'invalid graph' })
+  assert.throws(() => evaluateAlternatives(graph([alt('a'), alt('b', [all(edge('a', '1', { lapsed: 'yes' }))])])), {
+    message: 'invalid edge',
+  })
+})
