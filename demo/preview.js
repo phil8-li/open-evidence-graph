@@ -50,9 +50,23 @@ const TYPED = new Set(['version', 'approvedVersion'])
 /** What a person types, per command. An id that the page itself fills in is never trimmed. */
 const TYPED_TEXT = { version: ['value'], approvedVersion: ['value'], addInput: ['input'], addGroup: ['input'], return: ['to'], addNode: ['newId', 'version'] }
 
-function readCommand(raw) {
+function readCommand(raw, snapshot = null) {
   const command = { ...raw }
-  for (const name of TYPED_TEXT[command.type] ?? []) command[name] = String(command[name] ?? '').trim()
+  for (const name of TYPED_TEXT[command.type] ?? []) {
+    const text = String(command[name] ?? '')
+    // Match exact declared node IDs (including ones with leading/trailing
+    // whitespace) before trimming user-typed input references.
+    if (
+      name === 'input' &&
+      (command.type === 'addInput' || command.type === 'addGroup') &&
+      snapshot !== null &&
+      nodeOf(snapshot, text) !== undefined
+    ) {
+      command[name] = text
+    } else {
+      command[name] = text.trim()
+    }
+  }
   return command
 }
 
@@ -122,10 +136,25 @@ export function problemOf(snapshot, command) {
       return !snapshot.complete && command.confirmed !== true
         ? 'The manifest is incomplete, so a deletion needs its own confirmation. Tick the box if the owner confirmed the removal.'
         : null
-    case 'return':
+    case 'return': {
       if (isLive(node)) return 'This node is not deleted.'
       if (command.to === '') return 'Enter the version that is there now.'
-      return tooLong(command.to) ? TOO_LONG : null
+      if (tooLong(command.to)) return TOO_LONG
+      if (
+        command.kind === 'restore' &&
+        snapshot.danglingReferences !== 'report' &&
+        Array.isArray(node.formerGroups) &&
+        command.to === node.deletedFromVersion
+      ) {
+        const missing = node.formerGroups
+          .flatMap((group) => group.inputs)
+          .find((input) => nodeOf(snapshot, input.id) === undefined)
+        if (missing !== undefined) {
+          return `Its recorded dependencies name ${clip(missing.id, 32)}, which is not in the copy. Add that node first, or use Reappear instead.`
+        }
+      }
+      return null
+    }
     case 'addNode':
       if (command.newId === '') return 'Enter an id for the new node.'
       if (tooLong(command.newId) || tooLong(command.version)) return TOO_LONG
@@ -363,9 +392,9 @@ function isGone(snapshot, draft, command) {
  * undo step until `sealStep`.
  */
 export function applyEdit(preview, raw) {
-  const command = readCommand(raw)
-  const key = fieldKey(command)
   const { present } = preview
+  const command = readCommand(raw, present.snapshot)
+  const key = fieldKey(command)
   const continues = key !== null && present.open && present.key === key
   // Leaving a field sends its value again. It is already there.
   if (continues && present.value === command.value) return { preview, problem: null }

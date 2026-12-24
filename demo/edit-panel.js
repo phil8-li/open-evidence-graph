@@ -321,7 +321,13 @@ export function createEditPanel({ run, undo, redo, reset, exportCopy, discard, s
   // ── Whole copy ─────────────────────────────────────────────────────────────
 
   const complete = $('edit-complete')
-  complete.addEventListener('change', () => run({ type: 'complete', value: complete.checked }, { done: true }))
+  complete.addEventListener('change', () => {
+    const value = complete.checked
+    // Flush any pending typed edit before toggling `complete`, so a form
+    // rebuild triggered by the toggle never discards what the person typed.
+    if (pending !== null) send(true)
+    run({ type: 'complete', value }, { done: true })
+  })
   const newId = $('edit-new-id')
   const newVersion = $('edit-new-version')
   $('edit-new').addEventListener('submit', (event) => {
