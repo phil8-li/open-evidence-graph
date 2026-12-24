@@ -96,6 +96,17 @@ macOS `darwin` `arm64`, Node.js `v24.22.3`, 2026-12-24 (shared machine, load ave
 
 Repeated `reverify` size check (no `approved` bloat): 50 reverifies of a 500-input approval = `2,492` bytes; 100 reverifies of a 1,000-input approval = `4,993` bytes; 200 reverifies of a 2,000-input approval = `10,093` bytes (strictly linear in event count, matching 0.3). Lazy incoming-edge indexing (`ws.edgesByInput`) keeps `strictApprovals: true` CPU time within noise of `strictApprovals: false` on updates, parsed appends, and corrections.
 
+### Multi-correction workloads (interleaved `reverify` and corrections)
+
+macOS `darwin` `arm64`, Node.js `v24.22.3`, 2026-12-24 (shared machine, load average ~104 to 112; reported in CPU ms). Derived values for `(revision, sourceKnownAt)` are memoized across nested replays, correction probes, and call-local uncached verification, keeping repeated corrections polynomial (`O(E)` per correction append on a kept ledger, `O(E * (C + 1))` across `C` distinct epochs on a cold replay) instead of `O(2^C)`:
+
+| Workload | Result |
+| --- | --- |
+| 60 interleaved `(update, reverify, correction)` rounds on 3 nodes (181 events, kept ledger) | `0–1 ms` CPU per correction append at rounds 56–60; `0 ms` CPU head read |
+| Stored 0.3 ledger with 40 interleaved corrections (`11,814` bytes, 121 events, no `approved`), cold `JSON.parse` + `reconstructAsOf` in 0.4 | `17 ms` CPU |
+| `open-evidence-graph/ledger-file`, 30 interleaved `(update, reverify, correction)` commits | `3 ms` CPU last append; `9 ms` CPU cold `openLedgerFile` |
+| Host-shaped graph (`2,000` nodes, `5,000` events, 10 corrections — one every 500 events, `approval` over all `V - 1` nodes, `--expose-gc`) | `66–133 ms` CPU per correction append (`69 ms` CPU at correction 10); `53–131 ms` CPU per corrected read (`68 ms` CPU at correction 10); `32 MB` heap after GC |
+
 ### Update-only workload including `ledger-file`
 
 Earlier solo run on macOS `darwin` `arm64`, Node.js `v24.22.3`, 2026-12-24, on a simpler update-only graph (`p0`, `p1`, and `N - 2` `all-of` consumers) after 5,000 and 10,000 single-node updates:
