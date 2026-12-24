@@ -460,6 +460,81 @@ test('EG-OPUS-01: corrections never turn an old reverify or observed coverage in
   }
 })
 
+test('EG-A1-02: legacy 0.3 reverify after a correction derives its as-recorded approval (never keeps older approval for false clearance)', () => {
+  // 1. Exact legacy-correction reproduction: unrelated correction must not revert approval from @2 back to @1.
+  {
+    let l = createHistoryLedger(graph([alt('page'), alt('other'), alt('approval', [all('page')])]))
+    l = appendHistory(l, [
+      ch(upd('other', '1', '2')),
+      ch(upd('page', '1', '2')),
+      { type: 'reverify', id: 'approval' },
+      ch(upd('page', '2', '1')),
+    ])
+    const legacy = json(l)
+    delete legacy.events[2].approved
+    const corrected = appendHistory(legacy, [{ type: 'correction', corrects: 1, replacement: null }])
+    const p4 = reconstructAsOf(corrected, 4)
+    assert.deepEqual(p4.impact.fresh, ['page', 'other'])
+    const p5 = reconstructAsOf(corrected, 5)
+    assert.equal(p5.snapshot.nodes[2].groups[0].inputs[0].consumedVersion, '2')
+    assert.deepEqual(p5.impact.fresh, ['page', 'other'])
+    assert.deepEqual(p5.impact.possibleImpact, ['approval'])
+  }
+
+  // 2. Legacy reverify appended AFTER an earlier correction still approves its own as-recorded state,
+  // and a still-later correction leaves it at that as-recorded state.
+  {
+    let l = createHistoryLedger(graph([alt('page'), alt('approval', [all('page')])]))
+    l = appendHistory(l, [
+      ch(upd('page', '1', '2')),
+      { type: 'correction', corrects: 1, replacement: ch(upd('page', '1', '3')) },
+      { type: 'reverify', id: 'approval' },
+    ])
+    const legacy = json(l)
+    delete legacy.events[2].approved
+    assert.deepEqual(reconstructAsOf(legacy, 3).impact.fresh, ['page', 'approval'])
+    assert.equal(reconstructAsOf(legacy, 3).snapshot.nodes[1].groups[0].inputs[0].consumedVersion, '3')
+    const c2 = appendHistory(legacy, [{ type: 'correction', corrects: 1, replacement: ch(upd('page', '1', '4')) }])
+    const p4 = reconstructAsOf(c2, 4)
+    assert.equal(p4.snapshot.nodes[1].groups[0].inputs[0].consumedVersion, '3')
+    assert.deepEqual(p4.impact.fresh, ['page'])
+    assert.deepEqual(p4.impact.possibleImpact, ['approval'])
+  }
+
+  // 3. Legacy replacement reverify inside a correction derives from the correction's timeline.
+  {
+    let l = createHistoryLedger(graph([alt('page'), alt('other'), alt('approval', [all('page')])]))
+    l = appendHistory(l, [
+      ch(upd('page', '1', '2')),
+      ch(upd('other', '1', '2')),
+      { type: 'correction', corrects: 2, replacement: { type: 'reverify', id: 'approval' } },
+    ])
+    const legacy = json(l)
+    delete legacy.events[2].replacement.approved
+    const c = appendHistory(legacy, [{ type: 'correction', corrects: 1, replacement: ch(upd('page', '1', '3')) }])
+    const p4 = reconstructAsOf(c, 4)
+    assert.equal(p4.snapshot.nodes[2].groups[0].inputs[0].consumedVersion, '2')
+    assert.deepEqual(p4.impact.fresh, ['page', 'other'])
+    assert.deepEqual(p4.impact.possibleImpact, ['approval'])
+  }
+
+  // 4. Fallback: when a legacy reverify's as-recorded timeline cannot be derived,
+  // targeted edges are marked lapsed so the older approval can never falsely match.
+  {
+    const base = createHistoryLedger(graph([alt('page'), alt('approval', [all('page')])]))
+    const crafted = json(base)
+    crafted.events = [
+      { revision: 1, type: 'change', changes: [upd('page', '99', '2')] },
+      { revision: 2, type: 'reverify', id: 'approval', inputs: ['page'] },
+      { revision: 3, type: 'correction', corrects: 1, replacement: null },
+    ]
+    const p3 = reconstructAsOf(crafted, 3)
+    assert.deepEqual(p3.impact.fresh, ['page'])
+    assert.deepEqual(p3.impact.possibleImpact, ['approval'])
+    assert.equal(p3.snapshot.nodes[1].groups[0].inputs[0].lapsed, true)
+  }
+})
+
 test('EG-OPUS-02: strictApprovals prevents a lapsed approval from returning when version labels revert', () => {
   // Case A: page 1 -> 2 -> 1 in a ledger with strictApprovals: true.
   {
