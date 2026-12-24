@@ -456,7 +456,7 @@ export type LifecycleGraph = {
   readonly danglingReferences?: DanglingReferencePolicy | undefined
   /** `true` asks for lifecycle-aware results even with no tombstone present. */
   readonly lifecycle?: boolean | undefined
-  /** `true` lapses earlier approvals on any known version change until `reverifyInputs` or `rewireInputs`. */
+  /** `true` lapses earlier approvals on updates, stale `loseVisibility`, or mismatched `regainVisibility` until `reverifyInputs` or `rewireInputs`. */
   readonly strictApprovals?: boolean | undefined
   readonly nodes: readonly ((GraphNode & LiveNodeState) | Tombstone)[]
 }
@@ -475,7 +475,7 @@ export type LifecycleVersionedGraph = {
   readonly danglingReferences?: DanglingReferencePolicy | undefined
   /** `true` asks for lifecycle-aware results even with no tombstone present. */
   readonly lifecycle?: boolean | undefined
-  /** `true` lapses earlier approvals on any known version change until `reverifyInputs` or `rewireInputs`. */
+  /** `true` lapses earlier approvals on updates, stale `loseVisibility`, or mismatched `regainVisibility` until `reverifyInputs` or `rewireInputs`. */
   readonly strictApprovals?: boolean | undefined
   readonly nodes: readonly (LifecycleVersionedGraphNode | Tombstone)[]
 }
@@ -498,7 +498,7 @@ export type LifecycleAlternativeGraph = {
   readonly danglingReferences?: DanglingReferencePolicy | undefined
   /** `true` asks for lifecycle-aware results even with no tombstone present. */
   readonly lifecycle?: boolean | undefined
-  /** `true` lapses earlier approvals on any known version change until `reverifyInputs` or `rewireInputs`. */
+  /** `true` lapses earlier approvals on updates, stale `loseVisibility`, or mismatched `regainVisibility` until `reverifyInputs` or `rewireInputs`. */
   readonly strictApprovals?: boolean | undefined
   readonly nodes: readonly (LifecycleAlternativeGraphNode | Tombstone)[]
 }
@@ -1016,9 +1016,11 @@ export type HistoryStateEventInput =
   /** Apply changes to node versions and lifecycle state. */
   | { readonly type: 'change'; readonly changes: readonly GraphChange[]; readonly label?: string | undefined }
   /**
-   * A consumer was re-verified against its current inputs. The ledger records
-   * `approved` at append time so an earlier correction never turns the event
-   * into an approval of a version nobody reviewed.
+   * A consumer was re-verified against its current inputs. When an earlier
+   * revision is later corrected, replay derives the exact approvals from this
+   * event's as-recorded timeline (omitting `approved` by default to keep events
+   * compact). Caller-supplied `approved` is validated against live state at
+   * append time.
    */
   | {
       readonly type: 'reverify'
@@ -1299,9 +1301,12 @@ export function computeLedgerDigest(ledger: HistoryLedger): string
  * Compare the checkpointed reconstruction of every revision, as recorded and
  * as corrected, with a full replay from the baseline. Without `ledger.integrity`
  * or `options`, this checks schema, event validity, and cache-vs-scratch
- * reconstruction consistency only. Pass `{ expectedDigest, expectedHead }`
- * and/or create the ledger with `{ integrity: true }` to detect altered,
- * removed, or swapped events on a deserialized ledger.
+ * reconstruction consistency only. An embedded `{ integrity: true }` block
+ * detects accidental damage (in-place edits without updating the chain) only;
+ * it does not detect a dropped tail whose digests were removed or a stripped
+ * `integrity` block. To detect removed events or deliberate edits on a
+ * deserialized ledger, store `{ expectedDigest, expectedHead }` apart and pass
+ * both here.
  */
 export function verifyHistoryLedger(
   ledger: HistoryLedger,

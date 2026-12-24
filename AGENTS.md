@@ -8,7 +8,7 @@ For each change reproduce a failing case first. Preserve old tests: `index.test.
 
 Invariants that every change must keep:
 
-- A 0.1-shaped call returns a result deep-equal to 0.1. New result fields appear only in lifecycle-aware calls.
+- A 0.1-shaped call to `impact`, `validateSnapshot`, `explainImpact`, or `iterateCausalPaths` returns a result deep-equal to 0.1. New result fields appear only in lifecycle-aware calls. `evaluateAlternatives` is the documented 0.4 defect-fix exception (causal witnesses ignore disturbed edges in satisfied `any-of` groups, and reverse-ordered unresolved cycles seed cycle members first; see `docs/MIGRATION.md`).
 - Inputs are read once and never mutated. Results share no structure with inputs.
 - Error messages are fixed strings. They never contain caller ids, versions, scopes or keys.
 - No recursion over graph depth. No enumeration without a budget. Every truncation is reported.

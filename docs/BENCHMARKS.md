@@ -81,7 +81,24 @@ Commit latency (~28 ms/commit on this local SSD) is dominated by real `fsync` ca
 
 ## Version 0.4 (long-lived host scale: 2k/5k and 4k/10k)
 
-macOS `darwin` `arm64`, Node.js `v24.22.3`, 2026-12-24, solo run on a host-shaped alternatives graph (`p0`, `p1`, and `N - 2` derived `all-of` consumers) after 5,000 and 10,000 single-node update events:
+### Host-shaped workload with an approval node covering all nodes (with and without `strictApprovals`)
+
+macOS `darwin` `arm64`, Node.js `v24.22.3`, 2026-12-24 (shared machine, load average 85 to 141, so judge by CPU time and growth ratios, not wall time). Synthetic host-shaped graph: 5% pages, 40% citations (`all-of` one page), 30% facts (`any-of` two citations), remaining derived nodes (`all-of` one fact), plus one `approval` node with `all-of` edges to all `V - 1` nodes. Workload: mixed page updates, citation `reverify` every 5th event, and full `approval` `reverify` every 50th event (5,000 events at 2,000 nodes; 10,000 events at 4,000 nodes).
+
+| Metric (median CPU ms / wall ms) | 2k/5k `strict=false` | 2k/5k `strict=true` | 4k/10k `strict=false` | 4k/10k `strict=true` |
+| --- | --- | --- | --- | --- |
+| Stored ledger JSON size | 0.8 MB | 0.8 MB | 1.6 MB | 1.6 MB |
+| `appendHistory` (one event, kept ledger, median of 9) | 29 ms / 156 ms | 31 ms / 99 ms | 83 ms / 132 ms | 95 ms / 114 ms |
+| `reconstructAsOf(ledger, head)` (median of 5) | 62 ms / 264 ms | 33 ms / 95 ms | 47 ms / 89 ms | 39 ms / 31 ms |
+| `appendHistory(JSON.parse(text), [reverify approval])` (median of 3) | 130 ms / 440 ms | 125 ms / 291 ms | 350 ms / 755 ms | 370 ms / 524 ms |
+| `appendHistory(ledger, [correction at rev 5])` (median of 3) | 150 ms / 709 ms | 142 ms / 395 ms | 466 ms / 1026 ms | 421 ms / 646 ms |
+| `computeLedgerDigest(JSON.parse(text))` (median of 3) | 48 ms / 277 ms | 48 ms / 183 ms | 93 ms / 191 ms | 91 ms / 160 ms |
+
+Repeated `reverify` size check (no `approved` bloat): 50 reverifies of a 500-input approval = `2,492` bytes; 100 reverifies of a 1,000-input approval = `4,993` bytes; 200 reverifies of a 2,000-input approval = `10,093` bytes (strictly linear in event count, matching 0.3). Lazy incoming-edge indexing (`ws.edgesByInput`) keeps `strictApprovals: true` CPU time within noise of `strictApprovals: false` on updates, parsed appends, and corrections.
+
+### Update-only workload including `ledger-file`
+
+Earlier solo run on macOS `darwin` `arm64`, Node.js `v24.22.3`, 2026-12-24, on a simpler update-only graph (`p0`, `p1`, and `N - 2` `all-of` consumers) after 5,000 and 10,000 single-node updates:
 
 | Operation | 2,000 nodes / 5,000 events | 4,000 nodes / 10,000 events |
 | --- | --- | --- |
@@ -92,7 +109,7 @@ macOS `darwin` `arm64`, Node.js `v24.22.3`, 2026-12-24, solo run on a host-shape
 | `evaluateAlternatives(headSnapshot)` (median of 7) | 23.88 ms | 34.48 ms |
 | `ledger-file` `handle.append([event])` (median of 5, fsynced) | 67.44 ms | 57.05 ms |
 
-Host guidance: keep the frozen `HistoryLedger` object returned by `appendHistory` (or reuse the `LedgerFileHandle`) across user actions rather than re-parsing stored JSON on every click. `verifyHistoryLedger` intentionally replays every revision from the baseline without cache, so its cost is O(R^2) in revision count plus O(R * (V + E)) evaluations — run it on load or audit, not on every append.
+Host guidance: keep the frozen `HistoryLedger` object returned by `appendHistory` (or reuse the `LedgerFileHandle`) across user actions rather than re-parsing stored JSON on every click (`29–31 ms` CPU vs `125–130 ms` CPU at 2k/5k; `83–95 ms` CPU vs `350–370 ms` CPU at 4k/10k). `verifyHistoryLedger` intentionally replays every revision from the baseline without cache, so its cost is O(R^2) in revision count plus O(R * (V + E)) evaluations — run it on load or audit, not on every append; for fast external integrity checks on reload, compare `ledger.events.length` and `computeLedgerDigest(ledger)` (`48 ms` CPU at 2k/5k, `91–93 ms` CPU at 4k/10k) against the externally stored `(expectedHead, expectedDigest)`.
 
 ## Two-prototype experiment
 

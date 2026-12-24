@@ -4,7 +4,7 @@ Run these commands in a clean clone with Node.js 22.12 or later. No installation
 
 ~~~sh
 npm ci                 # installs nothing: there are no dependencies
-npm test               # 236 tests, about 20 to 60 s
+npm test               # 245 tests, about 20 to 60 s
 node example.mjs
 npm run bench
 npm pack --dry-run
@@ -42,7 +42,7 @@ Install the tarball in an empty ESM project, run the package-name smoke test, an
 | 0.2.0: Linux x64, Node `v22.12.0` (official binary, checksum verified) | `npm test` (138/138), `node example.mjs` |
 | 0.2.0: GitHub Actions, `ubuntu-latest`, Node `22.12.0`, `22`, `24` | push workflow passed at `3ec04fd` on 2026-12-23 |
 | 0.3.0: macOS arm64, Node `v22.12.0`, `v22.23.5`, `v24.22.3` | every step of `ci.yml` on a clean clone: `npm ci`, `npm test` (224/224), `node example.mjs`, and the packed consumer (core, `open-evidence-graph/ledger-file` and the packed explorer) with strict TypeScript |
-| 0.4.0: macOS arm64, Node `v22.12.0`, `v22.23.5`, `v24.22.3` | `gate.py eg --label build` (every step of `ci.yml` on a clean clone: `npm ci`, `npm test` 236/236, `node example.mjs`, packed ESM + strict TypeScript NodeNext consumer with `exactOptionalPropertyTypes`), plus `scripts/browser-check.mjs` in Playwright Chromium 138 and WebKit 18.5 (20/20 checks, 33 axe states, 0 violations each; Firefox does not start on this Mac) |
+| 0.4.0: macOS arm64, Node `v22.12.0`, `v22.23.5`, `v24.22.3` | `gate.py eg --label fix-1 --nodes 24` (every step of `ci.yml` on a clean clone: `npm ci`, `npm test` 245/245, `node example.mjs`, packed ESM + strict TypeScript NodeNext consumer with `exactOptionalPropertyTypes`); earlier `build` run also ran `scripts/browser-check.mjs` in Playwright Chromium 138 and WebKit 18.5 (20/20 checks, 33 axe states, 0 violations each; `demo/` unchanged since `86ac60f`; Firefox does not start on this Mac) |
 | 0.3.0: GitHub Actions, `ubuntu-latest`, Node `22.12.0`, `22`, `24` | EG-14b and EG-14: passed at `5f0d468` on 2026-12-23. EG-15 and EG-16: passed at `78d06f9` on 2026-12-24 |
 | Explorer, EG-16: Linux | GitHub Actions, ubuntu-24.04, at `78d06f9`: Chromium 138.0.7204.15, Firefox 139.0 and WebKit 18.5 each pass 20 of 20 checks, 33 axe states, 0 violations |
 | Explorer, EG-16: Playwright 1.53.0 on macOS arm64 | `scripts/browser-check.mjs`: Chromium 138.0.7204.15 and WebKit 18.5, 20 of 20 checks each, 33 axe states each, no violation (axe-core 4.10.3-canary.344c65b). axe could not judge the contrast of text that is drawn in the graph, because its background is an SVG shape. The same script on the explorer before EG-16 fails; see below |
@@ -70,7 +70,7 @@ Install the tarball in an empty ESM project, run the package-name smoke test, an
 
 ## Oracle & property verification
 
-`npm test` runs 236 tests in sixteen files: 36 in [`index.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/index.test.js) (EG-01..EG-07, unchanged since 0.1) and 200 under [`test/`](https://github.com/phil8-li/open-evidence-graph/blob/main/test) (EG-08..EG-16 plus 0.4.0 hardening). Test files are in the source repository and are not included in the consumer tarball.
+`npm test` runs 245 tests in sixteen files: 36 in [`index.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/index.test.js) (EG-01..EG-07, unchanged since 0.1) and 209 under [`test/`](https://github.com/phil8-li/open-evidence-graph/blob/main/test) (EG-08..EG-16 plus 0.4.0 hardening and attack-1 fixes). Test files are in the source repository and are not included in the consumer tarball.
 
 - **EG-08 oracle (`test/eg-08-oracle.test.js`):** an independent reference that shares no code or algorithm with `src/`. It enumerates every subset of nodes to find fixed points (least fixed point = intersection of all closed subsets, greatest = union of all consistent ones), uses a Floyd-Warshall matrix for reachability and shortest distance, and plain recursion for simple paths. Four seeded sweeps cover 1,200 graphs of at most 6 nodes:
   - 400 complete manifests with tombstones, deletions, updates, `all-of`/`any-of` groups, and cycles;
