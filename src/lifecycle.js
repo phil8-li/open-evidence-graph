@@ -556,6 +556,15 @@ export function setCoverageInPlace(ws, complete, evidence, options = {}) {
     for (const entry of ws.entries) {
       if (entry.tombstone === null && entry.version === null) throw new Error('invalid node')
     }
+  } else if (ws.complete && options.preserveConfirmedAbsences === true) {
+    // When transitioning from a complete manifest to an incomplete one,
+    // opt-in `preserveConfirmedAbsences` records `confirmedAbsent` on every
+    // tombstone that the complete manifest had already confirmed.
+    for (const entry of ws.entries) {
+      if (entry.tombstone !== null && entry.tombstone.evidence === null) {
+        entry.tombstone.evidence = 'confirmedAbsent'
+      }
+    }
   }
   ws.complete = complete
   const observedMap = options.observed === undefined ? null : new Map(options.observed.map((o) => [o.id, o]))

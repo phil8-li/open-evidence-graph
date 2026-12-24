@@ -87,7 +87,7 @@ const EVENT_KEYS = {
   reverify: new Set(['type', 'id', 'inputs', 'approved', 'label']),
   declare: new Set(['type', 'nodes', 'label']),
   rewire: new Set(['type', 'id', 'inputs', 'groups', 'label']),
-  coverage: new Set(['type', 'complete', 'evidence', 'observed', 'label']),
+  coverage: new Set(['type', 'complete', 'evidence', 'observed', 'preserveConfirmedAbsences', 'label']),
   correction: new Set(['type', 'corrects', 'replacement', 'reason', 'label']),
 }
 
@@ -186,6 +186,7 @@ function normalizeEventInput(input, allowCorrection) {
     complete,
     evidence,
     observed,
+    preserveConfirmedAbsences,
     corrects,
     replacement: rawReplacement,
     reason,
@@ -231,6 +232,10 @@ function normalizeEventInput(input, allowCorrection) {
     if (observed !== undefined) {
       if (!Array.isArray(observed)) throw new Error('invalid event')
       event.observed = cloneJson(observed, 'invalid event')
+    }
+    if (preserveConfirmedAbsences !== undefined) {
+      if (typeof preserveConfirmedAbsences !== 'boolean') throw new Error('invalid event')
+      if (preserveConfirmedAbsences) event.preserveConfirmedAbsences = true
     }
   } else {
     if (!allowCorrection || !isBudgetInteger(corrects) || corrects < 1) {
