@@ -437,11 +437,11 @@ test('EG-OPUS-01: corrections never turn an old reverify or observed coverage in
     assert.deepEqual(reconstructAsOf(c.ledger, 3).impact.possibleImpact, ['approval'])
   }
 
-  // Callers may not pass `approved` or `observed` on input events.
+  // Forged or mismatched `approved` / `observed` on input events are rejected.
   {
     const l = createHistoryLedger(graph([alt('page'), alt('approval', [all('page')])]))
     assert.throws(
-      () => appendHistory(l, [{ type: 'reverify', id: 'approval', approved: [{ id: 'page', consumedVersion: '1', consumedGeneration: 0 }] }]),
+      () => appendHistory(l, [{ type: 'reverify', id: 'approval', approved: [{ id: 'page', consumedVersion: '99', consumedGeneration: 0 }] }]),
       { message: 'invalid event' },
     )
     assert.throws(

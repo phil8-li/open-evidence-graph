@@ -222,7 +222,7 @@ function writeEdge(e) {
   return out
 }
 
-function writeDeps(ws, deps) {
+export function writeDeps(ws, deps) {
   if (ws.shape === 'standard') return deps.slice()
   if (ws.shape === 'versioned') return deps.map(writeEdge)
   return deps.map((g) => ({ mode: g.mode, inputs: g.inputs.map(writeEdge) }))
@@ -421,18 +421,51 @@ export function reverifyInPlace(ws, request) {
     }
   }
   const targetSet = new Set(targets)
+  const approved = []
+  const recorded = new Set()
   const refresh = (edge) => {
     if (!targetSet.has(edge.id)) return
     const target = ws.byId.get(edge.id)
     edge.consumedVersion = target.version
     edge.consumedGeneration = target.generation
+    if (!recorded.has(edge.id)) {
+      recorded.add(edge.id)
+      approved.push({
+        id: edge.id,
+        consumedVersion: target.version,
+        consumedGeneration: target.generation,
+      })
+    }
   }
   if (ws.shape === 'alternatives') {
     for (const g of entry.deps) g.inputs.forEach(refresh)
   } else {
     entry.deps.forEach(refresh)
   }
-  return targets
+  return approved
+}
+
+// Replay a recorded `reverify` event with the exact versions and generations
+// that were approved when the event was appended. An earlier correction can
+// never turn this into an approval of a version or input nobody reviewed.
+export function applyRecordedReverifyInPlace(ws, id, approved) {
+  if (ws.shape === 'standard') throw new Error('invalid options')
+  const entry = ws.byId.get(id)
+  if (entry === undefined || entry.tombstone !== null) throw new Error('invalid options')
+  if (approved === null) return
+  const byInput = new Map()
+  for (const item of approved) byInput.set(item.id, item)
+  const apply = (edge) => {
+    const rec = byInput.get(edge.id)
+    if (rec === undefined) return
+    edge.consumedVersion = rec.consumedVersion
+    edge.consumedGeneration = rec.consumedGeneration
+  }
+  if (ws.shape === 'alternatives') {
+    for (const g of entry.deps) g.inputs.forEach(apply)
+  } else {
+    entry.deps.forEach(apply)
+  }
 }
 
 export function declareInPlace(ws, nodes) {
@@ -478,7 +511,11 @@ export function rewireInPlace(ws, id, rawInputs, rawGroups) {
 const EVIDENCE_ITEM_KEYS = new Set(['id', 'evidence'])
 
 // `evidence` (EG-14) sets or, with `null`, withdraws what single nodes state.
-export function setCoverageInPlace(ws, complete, evidence) {
+// When `options.observed` is supplied (replaying a stored ledger event), each
+// `'observed'` statement applies only if the node still has the exact version,
+// generation and dependency list that were observed when the event was appended;
+// otherwise it is dropped so an earlier correction never certifies unseen state.
+export function setCoverageInPlace(ws, complete, evidence, options = {}) {
   if (typeof complete !== 'boolean') throw new Error('invalid graph')
   if (evidence !== undefined && !Array.isArray(evidence)) throw new Error('invalid node')
   if (complete) {
@@ -488,6 +525,10 @@ export function setCoverageInPlace(ws, complete, evidence) {
     }
   }
   ws.complete = complete
+  const observedMap = options.observed === undefined ? null : new Map(options.observed.map((o) => [o.id, o]))
+  const dropUnrecordedObserved = options.dropUnrecordedObserved === true
+  const depKey = ws.shape === 'alternatives' ? 'groups' : 'inputs'
+  const recordedObserved = []
   const seen = new Set()
   for (const item of evidence ?? []) {
     if (!isRecord(item)) throw new Error('invalid node')
@@ -500,10 +541,32 @@ export function setCoverageInPlace(ws, complete, evidence) {
     seen.add(id)
     if (entry.tombstone !== null) {
       entry.tombstone.evidence = value === null ? null : parseEvidence(value, { isTombstone: true })
+    } else if (value === 'observed' && (observedMap !== null || dropUnrecordedObserved)) {
+      if (dropUnrecordedObserved) {
+        entry.evidence = null
+      } else {
+        const rec = observedMap.get(entry.id)
+        const matches =
+          rec !== undefined &&
+          !entry.unresolved &&
+          entry.version === rec.version &&
+          entry.generation === rec.generation &&
+          JSON.stringify(writeDeps(ws, entry.deps)) === JSON.stringify(rec[depKey])
+        entry.evidence = matches ? 'observed' : null
+      }
     } else {
       entry.evidence = value === null ? null : readEvidence(ws, entry, value)
+      if (entry.evidence === 'observed') {
+        recordedObserved.push({
+          id: entry.id,
+          version: entry.version,
+          generation: entry.generation,
+          [depKey]: writeDeps(ws, entry.deps),
+        })
+      }
     }
   }
+  return recordedObserved
 }
 
 // EG-08. Apply confirmed deletions to a snapshot. Each deleted node becomes a

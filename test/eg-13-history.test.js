@@ -85,7 +85,31 @@ function fromScratch(ledger, revision, knownAt = revision) {
     if (e.type === 'change') {
       g = applyChanges(g, e.changes)
     } else if (e.type === 'reverify') {
-      g = reverifyInputs(g, e.inputs === undefined ? { id: e.id } : { id: e.id, inputs: e.inputs })
+      if (e.approved !== undefined) {
+        const byInput = new Map(e.approved.map((a) => [a.id, a]))
+        const updateEdge = (edge) => {
+          const rec = byInput.get(edge.id)
+          if (rec === undefined) return edge
+          const out = { id: edge.id, consumedVersion: rec.consumedVersion }
+          if (rec.consumedGeneration > 0) out.consumedGeneration = rec.consumedGeneration
+          return out
+        }
+        g = applyChanges(
+          {
+            ...g,
+            nodes: g.nodes.map((n) => {
+              if (n.id !== e.id) return n
+              if (n.groups !== undefined) {
+                return { ...n, groups: n.groups.map((gr) => ({ ...gr, inputs: gr.inputs.map(updateEdge) })) }
+              }
+              return { ...n, inputs: n.inputs.map(updateEdge) }
+            }),
+          },
+          [],
+        )
+      } else {
+        g = reverifyInputs(g, e.inputs === undefined ? { id: e.id } : { id: e.id, inputs: e.inputs })
+      }
     } else if (e.type === 'declare') {
       g = applyChanges({ ...g, nodes: [...g.nodes, ...e.nodes] }, [])
     } else if (e.type === 'rewire') {

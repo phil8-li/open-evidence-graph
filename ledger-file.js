@@ -84,10 +84,10 @@ const COMMIT_RECORD_KEYS = new Set([
 ])
 const EVENT_KEYS = {
   change: new Set(['type', 'changes', 'label']),
-  reverify: new Set(['type', 'id', 'inputs', 'label']),
+  reverify: new Set(['type', 'id', 'inputs', 'approved', 'label']),
   declare: new Set(['type', 'nodes', 'label']),
   rewire: new Set(['type', 'id', 'inputs', 'groups', 'label']),
-  coverage: new Set(['type', 'complete', 'evidence', 'label']),
+  coverage: new Set(['type', 'complete', 'evidence', 'observed', 'label']),
   correction: new Set(['type', 'corrects', 'replacement', 'reason', 'label']),
 }
 
@@ -180,10 +180,12 @@ function normalizeEventInput(input, allowCorrection) {
     changes,
     id,
     inputs,
+    approved,
     groups,
     nodes,
     complete,
     evidence,
+    observed,
     corrects,
     replacement: rawReplacement,
     reason,
@@ -207,6 +209,10 @@ function normalizeEventInput(input, allowCorrection) {
       if (!Array.isArray(inputs)) throw new Error('invalid event')
       event.inputs = cloneJson(inputs, 'invalid event')
     }
+    if (approved !== undefined) {
+      if (!Array.isArray(approved)) throw new Error('invalid event')
+      event.approved = cloneJson(approved, 'invalid event')
+    }
   } else if (type === 'declare') {
     if (!Array.isArray(nodes)) throw new Error('invalid event')
     event.nodes = cloneJson(nodes, 'invalid event')
@@ -221,6 +227,10 @@ function normalizeEventInput(input, allowCorrection) {
     if (evidence !== undefined) {
       if (!Array.isArray(evidence)) throw new Error('invalid event')
       event.evidence = cloneJson(evidence, 'invalid event')
+    }
+    if (observed !== undefined) {
+      if (!Array.isArray(observed)) throw new Error('invalid event')
+      event.observed = cloneJson(observed, 'invalid event')
     }
   } else {
     if (!allowCorrection || !isBudgetInteger(corrects) || corrects < 1) {

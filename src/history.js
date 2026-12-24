@@ -22,6 +22,7 @@ import { impact } from './impact.js'
 import {
   LINEAGE_RULES,
   applyChangesInPlace,
+  applyRecordedReverifyInPlace,
   declareInPlace,
   markReturnedWithoutDeps,
   readSnapshot,
@@ -30,7 +31,7 @@ import {
   setCoverageInPlace,
   writeSnapshot,
 } from './lifecycle.js'
-import { isBudgetInteger, isNonEmptyCode, isRecord, readArray } from './validation.js'
+import { isBudgetInteger, isNonEmptyCode, isRecord, parseDeps, parseGeneration, readArray } from './validation.js'
 import { validateSnapshot } from './versioned.js'
 
 const FORMAT = 'open-evidence-graph/history@2'
@@ -42,10 +43,10 @@ const MAX_CACHED_CHECKPOINTS = 16
 const SHAPES = new Set(['standard', 'versioned', 'alternatives'])
 const EVENT_KEYS = {
   change: new Set(['type', 'changes', 'label']),
-  reverify: new Set(['type', 'id', 'inputs', 'label']),
+  reverify: new Set(['type', 'id', 'inputs', 'approved', 'label']),
   declare: new Set(['type', 'nodes', 'label']),
   rewire: new Set(['type', 'id', 'inputs', 'groups', 'label']),
-  coverage: new Set(['type', 'complete', 'evidence', 'label']),
+  coverage: new Set(['type', 'complete', 'evidence', 'observed', 'label']),
   correction: new Set(['type', 'corrects', 'replacement', 'reason', 'label']),
 }
 
@@ -115,10 +116,12 @@ function normalizeEvent(input, allowCorrection) {
     changes,
     id,
     inputs,
+    approved,
     groups,
     nodes,
     complete,
     evidence,
+    observed,
     corrects,
     replacement: rawReplacement,
     reason,
@@ -142,6 +145,10 @@ function normalizeEvent(input, allowCorrection) {
       if (!Array.isArray(inputs)) throw new Error('invalid event')
       event.inputs = cloneJson(inputs, 'invalid event')
     }
+    if (approved !== undefined) {
+      if (!Array.isArray(approved)) throw new Error('invalid event')
+      event.approved = cloneJson(approved, 'invalid event')
+    }
   } else if (type === 'declare') {
     if (!Array.isArray(nodes)) throw new Error('invalid event')
     event.nodes = cloneJson(nodes, 'invalid event')
@@ -156,6 +163,10 @@ function normalizeEvent(input, allowCorrection) {
     if (evidence !== undefined) {
       if (!Array.isArray(evidence)) throw new Error('invalid event')
       event.evidence = cloneJson(evidence, 'invalid event')
+    }
+    if (observed !== undefined) {
+      if (!Array.isArray(observed)) throw new Error('invalid event')
+      event.observed = cloneJson(observed, 'invalid event')
     }
   } else {
     if (!allowCorrection || !isBudgetInteger(corrects) || corrects < 1) {
@@ -185,11 +196,110 @@ function normalizeEvent(input, allowCorrection) {
 }
 
 const MIGRATION_KEYS = new Set(['revision', 'type', 'from'])
+const APPROVED_ITEM_KEYS = new Set(['id', 'consumedVersion', 'consumedGeneration'])
+
+function validateStoredApproved(rawApproved, declaredInputs) {
+  if (!Array.isArray(rawApproved)) throw new Error('invalid ledger')
+  const allowed = declaredInputs === undefined ? null : new Set(declaredInputs)
+  const seen = new Set()
+  for (const item of rawApproved) {
+    if (!isRecord(item)) throw new Error('invalid ledger')
+    for (const key of Object.keys(item)) {
+      if (!APPROVED_ITEM_KEYS.has(key)) throw new Error('invalid ledger')
+    }
+    const { id, consumedVersion, consumedGeneration } = item
+    if (
+      !isNonEmptyCode(id) ||
+      !isNonEmptyCode(consumedVersion) ||
+      seen.has(id) ||
+      (allowed !== null && !allowed.has(id))
+    ) {
+      throw new Error('invalid ledger')
+    }
+    try {
+      parseGeneration(consumedGeneration, 'invalid ledger')
+    } catch {
+      throw new Error('invalid ledger')
+    }
+    if (consumedGeneration === undefined) throw new Error('invalid ledger')
+    seen.add(id)
+  }
+}
+
+function validateStoredObserved(rawObserved, evidence, shape) {
+  if (!Array.isArray(rawObserved)) throw new Error('invalid ledger')
+  const depKey = shape === 'alternatives' ? 'groups' : 'inputs'
+  const allowedKeys = new Set(['id', 'version', 'generation', depKey])
+  const observedIds = new Set()
+  for (const item of Array.isArray(evidence) ? evidence : []) {
+    if (isRecord(item) && item.evidence === 'observed' && typeof item.id === 'string') {
+      observedIds.add(item.id)
+    }
+  }
+  const seen = new Set()
+  for (const item of rawObserved) {
+    if (!isRecord(item)) throw new Error('invalid ledger')
+    for (const key of Object.keys(item)) {
+      if (!allowedKeys.has(key)) throw new Error('invalid ledger')
+    }
+    const { id, version, generation, inputs, groups } = item
+    if (!isNonEmptyCode(id) || !isNonEmptyCode(version) || seen.has(id) || !observedIds.has(id)) {
+      throw new Error('invalid ledger')
+    }
+    if (generation === undefined) throw new Error('invalid ledger')
+    try {
+      parseGeneration(generation, 'invalid ledger')
+      parseDeps(shape, inputs, groups)
+    } catch {
+      throw new Error('invalid ledger')
+    }
+    seen.add(id)
+  }
+}
+
+function validateStoredBody(body, allowCorrection, shape) {
+  if (!isRecord(body)) throw new Error('invalid ledger')
+  if (body.type === 'reverify' && Object.hasOwn(body, 'approved')) {
+    const { approved, ...rest } = body
+    try {
+      normalizeEvent(rest, false)
+    } catch {
+      throw new Error('invalid ledger')
+    }
+    validateStoredApproved(approved, rest.inputs)
+    return
+  }
+  if (body.type === 'coverage' && Object.hasOwn(body, 'observed')) {
+    const { observed, ...rest } = body
+    try {
+      normalizeEvent(rest, false)
+    } catch {
+      throw new Error('invalid ledger')
+    }
+    validateStoredObserved(observed, rest.evidence, shape)
+    return
+  }
+  if (body.type === 'correction' && allowCorrection && isRecord(body.replacement)) {
+    const { replacement, ...rest } = body
+    try {
+      normalizeEvent({ ...rest, replacement: null }, true)
+    } catch {
+      throw new Error('invalid ledger')
+    }
+    validateStoredBody(replacement, false, shape)
+    return
+  }
+  try {
+    normalizeEvent(body, allowCorrection)
+  } catch {
+    throw new Error('invalid ledger')
+  }
+}
 
 // Copy one stored event and check it by the rules of a new one, whether or not a
 // view replays it. An unknown type, an unknown key, or a correction that holds
 // anything but an ordinary event means that the ledger was altered.
-function readStoredEvent(raw, revision) {
+function readStoredEvent(raw, revision, shape) {
   const event = cloneJson(raw, 'invalid ledger')
   if (!isRecord(event) || event.revision !== revision) throw new Error('invalid ledger')
   if (event.type === 'migration') {
@@ -200,17 +310,13 @@ function readStoredEvent(raw, revision) {
     return event
   }
   const { revision: ignored, ...input } = event
-  try {
-    normalizeEvent(input, true)
-  } catch {
-    throw new Error('invalid ledger')
-  }
+  validateStoredBody(input, true, shape)
   return event
 }
 
 // Keys that 0.2 did not know. It ignored them in what it stored, so reading them
 // now would change an answer that 0.2 gave.
-const KEYS_SINCE_V2 = ['lineage', 'formerInputs', 'formerGroups', 'evidence']
+const KEYS_SINCE_V2 = ['lineage', 'formerInputs', 'formerGroups', 'evidence', 'approved', 'observed']
 
 function requireV1Items(items) {
   for (const item of Array.isArray(items) ? items : []) {
@@ -232,31 +338,54 @@ function requireRecordedByV1(baseline, events) {
   }
 }
 
-function applyEvent(ws, event, rules = LINEAGE_RULES.current) {
+function applyEvent(ws, event, rules = LINEAGE_RULES.current, afterCorrection = false) {
   switch (event.type) {
     case 'change':
       applyChangesInPlace(ws, event.changes, rules)
-      return
+      return null
     case 'reverify':
-      reverifyInPlace(ws, event.inputs === undefined ? { id: event.id } : { id: event.id, inputs: event.inputs })
-      return
+      if (event.approved !== undefined) {
+        applyRecordedReverifyInPlace(ws, event.id, event.approved)
+        return null
+      }
+      if (afterCorrection) {
+        // Legacy stored `reverify` without recorded approvals: conservative
+        // reading after an earlier correction never fabricates an approval.
+        applyRecordedReverifyInPlace(ws, event.id, null)
+        return null
+      }
+      return {
+        approved: reverifyInPlace(
+          ws,
+          event.inputs === undefined ? { id: event.id } : { id: event.id, inputs: event.inputs },
+        ),
+      }
     case 'declare': {
       const added = declareInPlace(ws, event.nodes)
       if (rules === LINEAGE_RULES.distrustV1) {
         markReturnedWithoutDeps(ws, added.map((id) => ws.byId.get(id)))
       }
-      return
+      return null
     }
     case 'rewire':
       rewireInPlace(ws, event.id, event.inputs, event.groups)
-      return
-    case 'coverage':
-      setCoverageInPlace(ws, event.complete, event.evidence)
-      return
+      return null
+    case 'coverage': {
+      if (event.observed !== undefined) {
+        setCoverageInPlace(ws, event.complete, event.evidence, { observed: event.observed })
+        return null
+      }
+      if (afterCorrection) {
+        setCoverageInPlace(ws, event.complete, event.evidence, { dropUnrecordedObserved: true })
+        return null
+      }
+      const observed = setCoverageInPlace(ws, event.complete, event.evidence)
+      return observed.length > 0 ? { observed } : null
+    }
     case 'correction':
     case 'migration':
       // These change how earlier revisions are read, not the state.
-      return
+      return null
     default:
       throw new Error('invalid ledger')
   }
@@ -290,7 +419,7 @@ function readLedgerFields(fields, known) {
     }
   }
   const baseline = cloneJson(rawBaseline, 'invalid ledger')
-  const events = readArray(rawEvents).map((e, i) => readStoredEvent(e, i + 1))
+  const events = readArray(rawEvents).map((e, i) => readStoredEvent(e, i + 1, shape))
   const cache = { checkpoints: new Map(), corrections: [], migratedAt: null }
   // Corrections in revision order.
   for (const e of events) {
@@ -306,6 +435,34 @@ function readLedgerFields(fields, known) {
     }
   }
   return { checkpointInterval, shape, baseline, events, head: events.length, cache }
+}
+
+// Apply a newly appended event to `ws` and record what it approved/observed.
+// If the caller supplied `approved` or `observed` (e.g., when re-appending
+// stored events after stripping `revision`), it must match the live state at
+// append time; forged or mismatched values are rejected with `invalid event`.
+function recordAppendedEvent(ws, event, rules = LINEAGE_RULES.current) {
+  if (event.type === 'reverify') {
+    const actual = reverifyInPlace(
+      ws,
+      event.inputs === undefined ? { id: event.id } : { id: event.id, inputs: event.inputs },
+    )
+    if (event.approved !== undefined && JSON.stringify(event.approved) !== JSON.stringify(actual)) {
+      throw new Error('invalid event')
+    }
+    return { ...event, approved: actual }
+  }
+  if (event.type === 'coverage') {
+    const actual = setCoverageInPlace(ws, event.complete, event.evidence)
+    if (event.observed !== undefined) {
+      if (actual.length === 0 || JSON.stringify(event.observed) !== JSON.stringify(actual)) {
+        throw new Error('invalid event')
+      }
+    }
+    return actual.length > 0 ? { ...event, observed: actual } : event
+  }
+  applyEvent(ws, event, rules, false)
+  return event
 }
 
 // Read a ledger that may have been built here or deserialized from JSON. One that
@@ -332,11 +489,13 @@ function viewOf(L, knownAt) {
   const applied = []
   let epoch = 0
   let firstCorrected = Infinity
+  let firstCorrectionTarget = Infinity
   for (const c of L.cache.corrections) {
     if (c.revision > knownAt) break
     epoch++
     overlay.set(c.corrects, c)
     if (c.corrects < firstCorrected) firstCorrected = c.corrects
+    if (c.corrects < firstCorrectionTarget) firstCorrectionTarget = c.corrects
   }
   for (const c of overlay.values()) {
     applied.push({ revision: c.revision, corrects: c.corrects, voided: c.replacement === null })
@@ -351,7 +510,7 @@ function viewOf(L, knownAt) {
     firstCorrected = 0
   }
   const legacyRules = migrated ? LINEAGE_RULES.distrustV1 : LINEAGE_RULES.recordedV1
-  return { overlay, epoch, firstCorrected, applied, legacyThrough, legacyRules }
+  return { overlay, epoch, firstCorrected, firstCorrectionTarget, applied, legacyThrough, legacyRules }
 }
 
 function effectiveEvent(L, view, revision) {
@@ -398,8 +557,9 @@ function replay(L, view, ws, start, revision, useCache) {
   for (let r = start + 1; r <= revision; r++) {
     const event = effectiveEvent(L, view, r)
     if (event !== null) {
+      const afterCorrection = r > view.firstCorrectionTarget
       try {
-        applyEvent(ws, event, r <= view.legacyThrough ? view.legacyRules : LINEAGE_RULES.current)
+        applyEvent(ws, event, r <= view.legacyThrough ? view.legacyRules : LINEAGE_RULES.current, afterCorrection)
       } catch {
         // Every stored event was validated when it was appended, so a failure
         // here means the ledger was altered after the fact.
@@ -622,8 +782,10 @@ function appendTo(L, ledger, events) {
       if (target === 'correction' || target === 'migration') {
         throw new Error('invalid correction')
       }
-      corrections.push({ revision, corrects: event.corrects, replacement: event.replacement })
-      stored.push({ revision, ...event })
+      const corrRecord = { revision, corrects: event.corrects, replacement: event.replacement }
+      corrections.push(corrRecord)
+      const storedCorr = { revision, ...event }
+      stored.push(storedCorr)
       // The corrected timeline must replay cleanly up to this point.
       const probe = {
         ...L,
@@ -636,7 +798,20 @@ function appendTo(L, ledger, events) {
         },
       }
       try {
-        ws = stateAt(probe, viewOf(probe, revision), revision, false)
+        const probeView = viewOf(probe, revision)
+        if (event.replacement !== null && (event.replacement.type === 'reverify' || event.replacement.type === 'coverage')) {
+          ws = stateAt(probe, probeView, event.corrects - 1, false)
+          const enriched = recordAppendedEvent(
+            ws,
+            event.replacement,
+            event.corrects <= probeView.legacyThrough ? probeView.legacyRules : LINEAGE_RULES.current,
+          )
+          corrRecord.replacement = enriched
+          storedCorr.replacement = enriched
+          replay(probe, probeView, ws, event.corrects, revision, false)
+        } else {
+          ws = stateAt(probe, probeView, revision, false)
+        }
         summarize(L.shape, writeSnapshot(ws))
       } catch {
         throw new Error('invalid correction')
@@ -647,8 +822,8 @@ function appendTo(L, ledger, events) {
       const view = viewOf(L, L.head)
       ws = stateAt(L, view, L.head, true)
     }
-    applyEvent(ws, event)
-    stored.push({ revision, ...event })
+    const recordedEvent = recordAppendedEvent(ws, event)
+    stored.push({ revision, ...recordedEvent })
   }
   // Every revision of a ledger must be analysable.
   summarize(L.shape, writeSnapshot(ws))
