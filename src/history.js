@@ -497,6 +497,7 @@ function readLedgerFields(fields, known) {
     migratedAt: null,
     head: null,
     derivedApprovals: new Map(),
+    integrityVerified: false,
   }
   // Corrections in revision order.
   for (const e of events) {
@@ -926,13 +927,27 @@ export function createHistoryLedger(baseline, options) {
       eventDigests: [],
     }
   }
-  return own(record)
+  return own(record, {
+    checkpoints: new Map(),
+    corrections: [],
+    migratedAt: null,
+    head: null,
+    derivedApprovals: new Map(),
+    integrityVerified: withIntegrity,
+  })
 }
 
 // Freeze a ledger that this module built from checked data, and remember it.
 function own(
   ledger,
-  cache = { checkpoints: new Map(), corrections: [], migratedAt: null, head: null, derivedApprovals: new Map() },
+  cache = {
+    checkpoints: new Map(),
+    corrections: [],
+    migratedAt: null,
+    head: null,
+    derivedApprovals: new Map(),
+    integrityVerified: false,
+  },
 ) {
   deepFreeze(ledger)
   caches.set(ledger, cache)
@@ -1009,6 +1024,7 @@ function appendTo(L, ledger, events) {
           migratedAt: L.cache.migratedAt,
           head: null,
           derivedApprovals: new Map(),
+          integrityVerified: false,
         },
       }
       try {
@@ -1081,6 +1097,7 @@ function appendTo(L, ledger, events) {
     migratedAt: L.cache.migratedAt,
     head: { epoch: headEpoch, revision: stored.length, snapshot: headSnapshot },
     derivedApprovals: new Map(L.cache.derivedApprovals),
+    integrityVerified: isOwnedParent && L.cache.integrityVerified && L.integrity !== null,
   }
   return ownAppended(nextRecord, isOwnedParent ? L.events.length : 0, nextCache)
 }
@@ -1305,7 +1322,9 @@ const VERIFY_OPTION_KEYS = new Set(['expectedDigest', 'expectedHead'])
 // `(head, digest)` apart and pass it to `verifyHistoryLedger` on reload.
 export function computeLedgerDigest(ledger) {
   const L = readLedger(ledger)
-  if (caches.has(ledger) && L.integrity !== null) return L.integrity.headDigest
+  if (caches.has(ledger) && L.cache.integrityVerified && L.integrity !== null) {
+    return L.integrity.headDigest
+  }
   return computeIntegrityChain(FORMAT, L.checkpointInterval, L.shape, L.baseline, L.events).headDigest
 }
 
