@@ -1575,13 +1575,14 @@ test('EG-A2-01: interleaved reverify/coverage and corrections memoize derived va
     `cold JSON read of ${K} corrections replayed ${_replayStats.eventsReplayed} events (expected <= 3000)`,
   )
 
-  // Uncached verification (`verifyHistoryLedger`) also stays polynomial via call-local memo.
+  // Uncached verification (`verifyHistoryLedger`) stays O(R^2) via one call-local scratch memo.
   _replayStats.eventsReplayed = 0
   const verified = verifyHistoryLedger(json(ledger))
   assert.equal(verified.ok, true)
+  const maxVerifyReplays = 3 * head * head
   assert.ok(
-    _replayStats.eventsReplayed <= 250_000,
-    `verifyHistoryLedger of ${K} corrections replayed ${_replayStats.eventsReplayed} events (expected <= 250000)`,
+    _replayStats.eventsReplayed <= maxVerifyReplays,
+    `verifyHistoryLedger of ${K} corrections replayed ${_replayStats.eventsReplayed} events (expected <= ${maxVerifyReplays})`,
   )
 
   // 3. Interleaved `coverage` (`observed`) + corrections also memoize without blowup.
@@ -1778,4 +1779,86 @@ test('EG-A2-02: replacement reverify derives at its correction sourceKnownAt and
   checkBothViews(json(keyLedger), [3, 5], 'json[3->5]')
   checkBothViews(json(keyLedger), [5, 3], 'json[5->3]')
   assert.equal(verifyHistoryLedger(keyLedger).ok, true)
+})
+
+test('EG-A3-01: verifyHistoryLedger shares one call-local scratch memo separate from ledger cache across all scratch views', async () => {
+  const { _replayStats } = await import('../src/history.js')
+
+  // 1. Exact 3-way discrimination on a warmed checkpointInterval=1 ledger (3 events):
+  //    cached views hit checkpoints directly (0 replays); scratch views replay
+  //    0+0+1+1+2+2+3 = 9 base events, plus 1 derivation replay for (rev=2, sourceKnownAt=2).
+  //    - 10 replays: fresh scratchMemo shared across scratch views, separate from L.cache.derivedApprovals.
+  //    - 9 replays: bug (scratch wrongly reused L.cache.derivedApprovals).
+  //    - 11 replays: bug (scratch views did not share a scratchMemo).
+  let warm = createHistoryLedger(graph([alt('page'), alt('approval', [all('page')])]), {
+    checkpointInterval: 1,
+  })
+  warm = appendHistory(warm, [
+    ch(upd('page', '1', '2')), // rev 1
+    { type: 'reverify', id: 'approval' }, // rev 2
+    { type: 'correction', corrects: 1, replacement: ch(upd('page', '1', '3')) }, // rev 3
+  ])
+  assert.equal(verifyHistoryLedger(warm).ok, true) // warms every checkpoint (6 <= 16) and L.cache.derivedApprovals
+  _replayStats.eventsReplayed = 0
+  const secondVerify = verifyHistoryLedger(warm)
+  assert.equal(secondVerify.ok, true)
+  assert.equal(
+    _replayStats.eventsReplayed,
+    10,
+    `warmed verifyHistoryLedger must replay exactly 10 scratch events (separate shared scratchMemo), got ${_replayStats.eventsReplayed}`,
+  )
+
+  // 2. Interleaved coverage (`observed`) + corrections stay O(R^2) under verifyHistoryLedger.
+  const K = 20
+  let covLedger = createHistoryLedger(graph([alt('page'), alt('other')], { complete: false }))
+  covLedger = appendHistory(covLedger, [ch(upd('other', '1', '2'))])
+  let cv = 1
+  for (let k = 1; k <= K; k++) {
+    covLedger = appendHistory(covLedger, [
+      ch(upd('page', String(cv), String(++cv))),
+      { type: 'coverage', complete: false, evidence: [{ id: 'page', evidence: 'observed' }] },
+      { type: 'correction', corrects: 1, replacement: ch(upd('other', '1', `c${k}`)) },
+    ])
+  }
+  const covR = covLedger.events.length
+  _replayStats.eventsReplayed = 0
+  const covVerified = verifyHistoryLedger(json(covLedger))
+  assert.equal(covVerified.ok, true)
+  assert.ok(
+    _replayStats.eventsReplayed <= 3 * covR * covR,
+    `coverage verifyHistoryLedger (${covR} events) replayed ${_replayStats.eventsReplayed} events (expected <= ${3 * covR * covR})`,
+  )
+
+  // 3. LedgerFileHandle.verify() also benefits from the shared scratch memo in verifyHistoryLedger.
+  const dir = mkdtempSync(join(tmpdir(), 'eg-a3-01-'))
+  try {
+    const filePath = join(dir, 'verify-cost.eglf')
+    const handle = await createLedgerFile(
+      filePath,
+      graph([alt('page'), alt('other'), alt('approval', [all('page')])]),
+    )
+    await handle.append([ch(upd('other', '1', '2'))], { expectedSequence: 0 })
+    let fv = 1
+    let seq = 1
+    for (let k = 1; k <= K; k++) {
+      await handle.append(
+        [
+          ch(upd('page', String(fv), String(++fv))),
+          { type: 'reverify', id: 'approval' },
+          { type: 'correction', corrects: 1, replacement: ch(upd('other', '1', `c${k}`)) },
+        ],
+        { expectedSequence: seq++ },
+      )
+    }
+    const R = 3 * K + 1
+    _replayStats.eventsReplayed = 0
+    const fileVerified = await handle.verify()
+    assert.equal(fileVerified.ok, true)
+    assert.ok(
+      _replayStats.eventsReplayed <= 7 * R * R,
+      `LedgerFileHandle.verify() (${R} events, ${K} corrections) replayed ${_replayStats.eventsReplayed} events (expected <= ${7 * R * R})`,
+    )
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
