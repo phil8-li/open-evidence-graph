@@ -97,14 +97,24 @@ function propagateVersionedImpact(
   const queue = []
   const changeRootSet = new Set(changeRootIds)
   const reachedTransitively = new Set()
-  let head = 0
 
-  function drain() {
-    for (; head < queue.length; head++) {
-      const id = queue[head]
+  function bfs(seeds, { allowed = null } = {}) {
+    const start = queue.length
+    for (const { id, origin } of seeds) {
+      if (parent.has(id)) continue
+      if (allowed !== null && !allowed.has(id)) continue
+      parent.set(id, null)
+      originMap.set(id, origin)
+      queue.push(id)
+    }
+    for (let i = start; i < queue.length; i++) {
+      const id = queue[i]
+      const idProven = provenInvalidSet !== null && provenInvalidSet.has(id)
       for (const next of children.get(id)) {
         reachedTransitively.add(next)
         if (parent.has(next)) continue
+        if (allowed !== null && !allowed.has(next)) continue
+        if (provenInvalidSet !== null && provenInvalidSet.has(next) && !idProven) continue
         parent.set(next, id)
         originMap.set(next, null)
         queue.push(next)
@@ -112,25 +122,72 @@ function propagateVersionedImpact(
     }
   }
 
-  // EG-08 phase 1: deleted nodes root their whole downstream closure first, so
-  // every witness that a deletion can explain terminates at the deleted node.
+  // Compute provenInvalidSet before building the `via` forest so every
+  // provenInvalid entry traces `via` through provenInvalid predecessors.
+  let provenInvalidSet = null
   let deletionReached = null
   if (lifecycle !== null) {
-    for (const id of lifecycle.deletionRootIds) {
-      if (parent.has(id)) continue
-      parent.set(id, null)
-      originMap.set(id, null)
-      queue.push(id)
+    provenInvalidSet = new Set()
+    if (!lifecycle.complete) {
+      const provenQueue = [...lifecycle.confirmedRootIds]
+      for (const id of provenQueue) provenInvalidSet.add(id)
+      for (let i = 0; i < provenQueue.length; i++) {
+        for (const next of children.get(provenQueue[i])) {
+          if (provenInvalidSet.has(next) || !lifecycle.observedSet.has(next)) continue
+          provenInvalidSet.add(next)
+          provenQueue.push(next)
+        }
+      }
+    } else {
+      const provenQueue = []
+      for (const id of lifecycle.deletionRootIds) {
+        if (provenInvalidSet.has(id)) continue
+        provenInvalidSet.add(id)
+        provenQueue.push(id)
+      }
+      for (const id of nodeOrder) {
+        if (listOf(lifecycle.nodeDanglingInputs, id).length === 0 || provenInvalidSet.has(id)) continue
+        provenInvalidSet.add(id)
+        provenQueue.push(id)
+      }
+      for (let i = 0; i < provenQueue.length; i++) {
+        for (const next of children.get(provenQueue[i])) {
+          if (provenInvalidSet.has(next)) continue
+          provenInvalidSet.add(next)
+          provenQueue.push(next)
+        }
+      }
     }
-    drain()
+
+    // EG-08 phase 1: deleted nodes root their downstream closure first. The
+    // edge guard above ensures an unconfirmed tombstone never claims a
+    // provenInvalid node ahead of a confirmed removal.
+    bfs(lifecycle.deletionRootIds.map((id) => ({ id, origin: null })))
     deletionReached = new Set(queue)
+
+    // Phase 1b: on a complete manifest, direct dangling-reference consumers
+    // claim remaining provenInvalid nodes before non-invalidating updates.
+    if (lifecycle.complete && provenInvalidSet.size > 0) {
+      const danglingProvenSeeds = []
+      for (const id of nodeOrder) {
+        if (!provenInvalidSet.has(id) || parent.has(id)) continue
+        const danglingList = listOf(lifecycle.nodeDanglingInputs, id)
+        if (danglingList.length > 0) {
+          danglingProvenSeeds.push({
+            id,
+            origin: { kind: 'danglingReference', from: danglingList[0].from },
+          })
+        }
+      }
+      if (danglingProvenSeeds.length > 0) {
+        bfs(danglingProvenSeeds, { allowed: provenInvalidSet })
+      }
+    }
   }
 
+  const phaseBSeeds = []
   for (const id of changeRootIds) {
-    if (parent.has(id)) continue
-    parent.set(id, null)
-    originMap.set(id, null)
-    queue.push(id)
+    if (!parent.has(id)) phaseBSeeds.push({ id, origin: null })
   }
 
   for (const id of nodeOrder) {
@@ -140,32 +197,22 @@ function propagateVersionedImpact(
     const danglingList = lifecycle === null ? null : listOf(lifecycle.nodeDanglingInputs, id)
     const restoredList = lifecycle === null ? null : listOf(lifecycle.nodeRestoredInputs, id)
     if (danglingList !== null && danglingList.length > 0) {
-      parent.set(id, null)
-      originMap.set(id, { kind: 'danglingReference', from: danglingList[0].from })
-      queue.push(id)
+      phaseBSeeds.push({ id, origin: { kind: 'danglingReference', from: danglingList[0].from } })
     } else if (restoredList !== null && restoredList.length > 0 && !restoredList[0].proposed) {
       // A recorded restoration seeds its consumer. A proposed one is reached
       // from the restored node, which is itself a change root.
-      parent.set(id, null)
-      originMap.set(id, { kind: 'restoredInput', from: restoredList[0].from })
-      queue.push(id)
+      phaseBSeeds.push({ id, origin: { kind: 'restoredInput', from: restoredList[0].from } })
     } else if (staleList.length > 0) {
-      parent.set(id, null)
-      originMap.set(id, { kind: 'staleEdge', from: staleList[0].from })
-      queue.push(id)
+      phaseBSeeds.push({ id, origin: { kind: 'staleEdge', from: staleList[0].from } })
     } else if (unknownList.length > 0) {
-      parent.set(id, null)
-      originMap.set(id, { kind: 'unknownVersionEdge', from: unknownList[0].from })
-      queue.push(id)
+      phaseBSeeds.push({ id, origin: { kind: 'unknownVersionEdge', from: unknownList[0].from } })
     } else if (lifecycle !== null && lifecycle.unresolvedSet.has(id)) {
       // EG-14b: no edge triggers this. What the node depends on is not known.
-      parent.set(id, null)
-      originMap.set(id, null)
-      queue.push(id)
+      phaseBSeeds.push({ id, origin: null })
     }
   }
 
-  drain()
+  bfs(phaseBSeeds)
 
   if (lifecycle === null) {
     return queue.map((id) => {
@@ -189,40 +236,6 @@ function propagateVersionedImpact(
         unknownVersionInputs,
       }
     })
-  }
-
-  // A prerequisite is confirmed absent when it is deleted, or missing from a
-  // complete manifest. Every input is mandatory here, so the proof is plain
-  // downstream reachability from those nodes. On an incomplete manifest the proof
-  // starts only at a removal that was confirmed by itself, and passes only
-  // through nodes that were observed (EG-14): the dependency list of any other
-  // node may not be what it was built from.
-  const provenInvalidSet = new Set()
-  if (!lifecycle.complete) {
-    const provenQueue = [...lifecycle.confirmedRootIds]
-    for (const id of provenQueue) provenInvalidSet.add(id)
-    for (let i = 0; i < provenQueue.length; i++) {
-      for (const next of children.get(provenQueue[i])) {
-        if (provenInvalidSet.has(next) || !lifecycle.observedSet.has(next)) continue
-        provenInvalidSet.add(next)
-        provenQueue.push(next)
-      }
-    }
-  } else {
-    for (const id of deletionReached) provenInvalidSet.add(id)
-    const missingQueue = []
-    for (const id of nodeOrder) {
-      if (listOf(lifecycle.nodeDanglingInputs, id).length === 0 || provenInvalidSet.has(id)) continue
-      provenInvalidSet.add(id)
-      missingQueue.push(id)
-    }
-    for (let i = 0; i < missingQueue.length; i++) {
-      for (const next of children.get(missingQueue[i])) {
-        if (provenInvalidSet.has(next)) continue
-        provenInvalidSet.add(next)
-        missingQueue.push(next)
-      }
-    }
   }
 
   return queue.map((id) => {
