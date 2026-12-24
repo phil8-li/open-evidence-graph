@@ -262,12 +262,10 @@ function applyEvent(ws, event, rules = LINEAGE_RULES.current) {
   }
 }
 
-// Read a ledger that may have been built here or deserialized from JSON. One that
-// was built here is deeply frozen plain data and was checked when it was built.
-// Any other is copied and checked on every call, so nothing in it is read twice.
-function readLedger(ledger) {
-  if (!isRecord(ledger)) throw new Error('invalid ledger')
-  const { format, checkpointInterval, shape, baseline: rawBaseline, events: rawEvents } = ledger
+const LEDGER_KEYS = new Set(['format', 'checkpointInterval', 'shape', 'baseline', 'events'])
+
+function readLedgerFields(fields, known) {
+  const { format, checkpointInterval, shape, baseline: rawBaseline, events: rawEvents } = fields
   // Known, but recorded by a rule that lost dependencies. Refused until the
   // caller migrates it, so nobody reads its answers as if 0.3 had given them.
   if (format === FORMAT_V1) throw new Error('ledger needs migration')
@@ -281,7 +279,6 @@ function readLedger(ledger) {
   ) {
     throw new Error('invalid ledger')
   }
-  const known = caches.get(ledger)
   if (known !== undefined) {
     return {
       checkpointInterval,
@@ -309,6 +306,21 @@ function readLedger(ledger) {
     }
   }
   return { checkpointInterval, shape, baseline, events, head: events.length, cache }
+}
+
+// Read a ledger that may have been built here or deserialized from JSON. One that
+// was built here is deeply frozen plain data and was checked when it was built.
+// Any other is copied and checked on every call, so nothing in it is read twice.
+function readLedger(ledger) {
+  if (!isRecord(ledger)) throw new Error('invalid ledger')
+  const known = caches.get(ledger)
+  if (known === undefined) {
+    for (const key of Object.keys(ledger)) {
+      if (!LEDGER_KEYS.has(key)) throw new Error('invalid ledger')
+    }
+  }
+  const { format, checkpointInterval, shape, baseline, events } = ledger
+  return readLedgerFields({ format, checkpointInterval, shape, baseline, events }, known)
 }
 
 // The view (revision, knownAt) sees corrections recorded at or before `knownAt`.
@@ -572,6 +584,19 @@ function own(ledger, cache = { checkpoints: new Map(), corrections: [], migrated
   return ledger
 }
 
+function ownFromRead(L) {
+  return own(
+    {
+      format: FORMAT,
+      checkpointInterval: L.checkpointInterval,
+      shape: L.shape,
+      baseline: L.baseline,
+      events: L.events,
+    },
+    L.cache,
+  )
+}
+
 // Append events and return a new ledger. Either every event is appended or
 // none is: an event that does not apply to the state before it throws.
 export function appendHistory(ledger, events) {
@@ -582,7 +607,7 @@ export function appendHistory(ledger, events) {
 function appendTo(L, ledger, events) {
   if (!Array.isArray(events)) throw new Error('invalid event')
   const normalized = readArray(events).map((e) => normalizeEvent(e, true))
-  if (normalized.length === 0) return ledger
+  if (normalized.length === 0) return caches.has(ledger) ? ledger : ownFromRead(L)
 
   // A ledger this module built is frozen and can be shared. Of anything else,
   // `L` holds a copy, so the caller's objects are neither frozen in place nor
@@ -647,18 +672,24 @@ function appendTo(L, ledger, events) {
 // lineage until it is rewired. A current ledger is returned as it is.
 export function migrateHistoryLedger(ledger) {
   if (!isRecord(ledger)) throw new Error('invalid ledger')
+  const known = caches.get(ledger)
+  if (known === undefined) {
+    for (const key of Object.keys(ledger)) {
+      if (!LEDGER_KEYS.has(key)) throw new Error('invalid ledger')
+    }
+  }
   const { format, checkpointInterval, shape, baseline, events: rawEvents } = ledger
   if (format !== FORMAT_V1) {
-    readLedger(ledger)
-    return ledger
+    const L = readLedgerFields({ format, checkpointInterval, shape, baseline, events: rawEvents }, known)
+    return known !== undefined ? ledger : ownFromRead(L)
   }
   if (!Array.isArray(rawEvents)) throw new Error('invalid ledger')
   const events = readArray(rawEvents)
   const head = events.length
   events.push({ revision: head + 1, type: 'migration', from: FORMAT_V1 })
-  // The copy that `readLedger` makes and checks is what gets stored. A migration
-  // event that was already there is refused as a second one.
-  const L = readLedger({ format: FORMAT, checkpointInterval, shape, baseline, events })
+  // The copy that `readLedgerFields` makes and checks is what gets stored. A
+  // migration event that was already there is refused as a second one.
+  const L = readLedgerFields({ format: FORMAT, checkpointInterval, shape, baseline, events }, undefined)
   // Every timeline that a view can read must replay before the caller gets the
   // ledger. A correction starts a new one, so each has to be read up to the event
   // before the next correction: an event that a later correction voided is still
@@ -666,7 +697,7 @@ export function migrateHistoryLedger(ledger) {
   for (const { revision } of L.cache.corrections) pointAt(L, revision - 1, revision - 1, false)
   pointAt(L, head, head, false)
   pointAt(L, head + 1, head + 1, false)
-  return own({ format: FORMAT, checkpointInterval, shape, baseline: L.baseline, events: L.events }, L.cache)
+  return ownFromRead(L)
 }
 
 export function reconstructAsOf(ledger, revision, options) {
