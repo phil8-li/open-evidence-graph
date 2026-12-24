@@ -65,7 +65,11 @@ const caches = new WeakMap()
 function deepFreeze(value) {
   if (value !== null && typeof value === 'object' && !Object.isFrozen(value)) {
     Object.freeze(value)
-    for (const key of Object.keys(value)) deepFreeze(value[key])
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i++) deepFreeze(value[i])
+    } else {
+      for (const key of Object.keys(value)) deepFreeze(value[key])
+    }
   }
   return value
 }
@@ -85,22 +89,29 @@ function cloneJson(value, message, depth = 0) {
   }
   if (Array.isArray(value)) {
     const { length } = value
-    const out = []
-    for (let i = 0; i < length; i++) out.push(cloneJson(value[i], message, depth + 1))
+    const out = new Array(length)
+    for (let i = 0; i < length; i++) out[i] = cloneJson(value[i], message, depth + 1)
     return out
   }
   if (isRecord(value)) {
     const out = {}
-    for (const key of Object.keys(value)) {
+    const keys = Object.keys(value)
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i]
       const v = value[key]
       if (v === undefined) continue
+      const cloned = cloneJson(v, message, depth + 1)
       // `__proto__` as an own key must stay data, never become a prototype.
-      Object.defineProperty(out, key, {
-        value: cloneJson(v, message, depth + 1),
-        enumerable: true,
-        writable: true,
-        configurable: true,
-      })
+      if (key === '__proto__') {
+        Object.defineProperty(out, key, {
+          value: cloned,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        })
+      } else {
+        out[key] = cloned
+      }
     }
     return out
   }
@@ -114,7 +125,9 @@ function isOptionalLabel(value) {
 // Normalize one event into stored form. Shape is checked here; whether it
 // applies to the state at its revision is checked by replaying it.
 // Every property is read once, so what is checked is what is stored.
-function normalizeEvent(input, allowCorrection) {
+// When `alreadyCloned` is true (called from `readStoredEvent` on data already
+// copied by `cloneJson`), skips redundant deep cloning while keeping every check.
+function normalizeEvent(input, allowCorrection, alreadyCloned = false) {
   if (!isRecord(input)) throw new Error('invalid event')
   const {
     type,
@@ -141,39 +154,40 @@ function normalizeEvent(input, allowCorrection) {
     if (!allowed.has(key)) throw new Error('invalid event')
   }
   if (!isOptionalLabel(label)) throw new Error('invalid event')
+  const copy = (v) => (alreadyCloned ? v : cloneJson(v, 'invalid event'))
   const event = { type }
   if (type === 'change') {
     if (!Array.isArray(changes)) throw new Error('invalid event')
-    event.changes = cloneJson(changes, 'invalid event')
+    event.changes = copy(changes)
   } else if (type === 'reverify') {
     if (!isNonEmptyCode(id)) throw new Error('invalid event')
     event.id = id
     if (inputs !== undefined) {
       if (!Array.isArray(inputs)) throw new Error('invalid event')
-      event.inputs = cloneJson(inputs, 'invalid event')
+      event.inputs = copy(inputs)
     }
     if (approved !== undefined) {
       if (!Array.isArray(approved)) throw new Error('invalid event')
-      event.approved = cloneJson(approved, 'invalid event')
+      event.approved = copy(approved)
     }
   } else if (type === 'declare') {
     if (!Array.isArray(nodes)) throw new Error('invalid event')
-    event.nodes = cloneJson(nodes, 'invalid event')
+    event.nodes = copy(nodes)
   } else if (type === 'rewire') {
     if (!isNonEmptyCode(id)) throw new Error('invalid event')
     event.id = id
-    if (inputs !== undefined) event.inputs = cloneJson(inputs, 'invalid event')
-    if (groups !== undefined) event.groups = cloneJson(groups, 'invalid event')
+    if (inputs !== undefined) event.inputs = copy(inputs)
+    if (groups !== undefined) event.groups = copy(groups)
   } else if (type === 'coverage') {
     if (typeof complete !== 'boolean') throw new Error('invalid event')
     event.complete = complete
     if (evidence !== undefined) {
       if (!Array.isArray(evidence)) throw new Error('invalid event')
-      event.evidence = cloneJson(evidence, 'invalid event')
+      event.evidence = copy(evidence)
     }
     if (observed !== undefined) {
       if (!Array.isArray(observed)) throw new Error('invalid event')
-      event.observed = cloneJson(observed, 'invalid event')
+      event.observed = copy(observed)
     }
     if (preserveConfirmedAbsences !== undefined) {
       if (typeof preserveConfirmedAbsences !== 'boolean') throw new Error('invalid event')
@@ -194,7 +208,7 @@ function normalizeEvent(input, allowCorrection) {
     } else {
       let replacement
       try {
-        replacement = normalizeEvent(rawReplacement, false)
+        replacement = normalizeEvent(rawReplacement, false, alreadyCloned)
       } catch {
         throw new Error('invalid correction')
       }
@@ -273,7 +287,7 @@ function validateStoredBody(body, allowCorrection, shape) {
   if (body.type === 'reverify' && Object.hasOwn(body, 'approved')) {
     const { approved, ...rest } = body
     try {
-      normalizeEvent(rest, false)
+      normalizeEvent(rest, false, true)
     } catch {
       throw new Error('invalid ledger')
     }
@@ -283,7 +297,7 @@ function validateStoredBody(body, allowCorrection, shape) {
   if (body.type === 'coverage' && Object.hasOwn(body, 'observed')) {
     const { observed, ...rest } = body
     try {
-      normalizeEvent(rest, false)
+      normalizeEvent(rest, false, true)
     } catch {
       throw new Error('invalid ledger')
     }
@@ -293,7 +307,7 @@ function validateStoredBody(body, allowCorrection, shape) {
   if (body.type === 'correction' && allowCorrection && isRecord(body.replacement)) {
     const { replacement, ...rest } = body
     try {
-      normalizeEvent({ ...rest, replacement: null }, true)
+      normalizeEvent({ ...rest, replacement: null }, true, true)
     } catch {
       throw new Error('invalid ledger')
     }
@@ -301,7 +315,7 @@ function validateStoredBody(body, allowCorrection, shape) {
     return
   }
   try {
-    normalizeEvent(body, allowCorrection)
+    normalizeEvent(body, allowCorrection, true)
   } catch {
     throw new Error('invalid ledger')
   }
@@ -477,7 +491,7 @@ function readLedgerFields(fields, known) {
   const baseline = cloneJson(rawBaseline, 'invalid ledger')
   const events = readArray(rawEvents).map((e, i) => readStoredEvent(e, i + 1, shape))
   const integrity = readStoredIntegrity(rawIntegrity)
-  const cache = { checkpoints: new Map(), corrections: [], migratedAt: null }
+  const cache = { checkpoints: new Map(), corrections: [], migratedAt: null, head: null }
   // Corrections in revision order.
   for (const e of events) {
     if (e.type === 'correction') {
@@ -581,23 +595,47 @@ function effectiveEvent(L, view, revision) {
 function storeCheckpoint(L, epoch, revision, ws) {
   const key = `${epoch}:${revision}`
   const { checkpoints } = L.cache
-  if (checkpoints.has(key)) return
+  if (checkpoints.has(key)) {
+    const existing = checkpoints.get(key)
+    checkpoints.delete(key)
+    checkpoints.set(key, existing)
+    return
+  }
   checkpoints.set(key, deepFreeze(writeSnapshot(ws)))
   while (checkpoints.size > MAX_CACHED_CHECKPOINTS) {
     checkpoints.delete(checkpoints.keys().next().value)
   }
 }
 
-// Nearest cached state at or before `revision` for this view. A checkpoint from
-// the uncorrected timeline is still valid below the first corrected revision.
+function touchCheckpoint(checkpoints, key, snapshot) {
+  checkpoints.delete(key)
+  checkpoints.set(key, snapshot)
+  return snapshot
+}
+
+// Nearest cached state at or before `revision` for this view. Checks the pinned
+// head snapshot first (so historical reads never evict head), then LRU
+// checkpoints. A checkpoint from the uncorrected timeline is still valid below
+// the first corrected revision.
 function nearestCheckpoint(L, view, revision) {
+  const { head } = L.cache
+  if (
+    head !== null &&
+    head.revision <= revision &&
+    (head.epoch === view.epoch || (head.epoch === 0 && head.revision < view.firstCorrected))
+  ) {
+    return { revision: head.revision, snapshot: head.snapshot }
+  }
   const interval = L.checkpointInterval
+  const { checkpoints } = L.cache
   for (let r = revision - (revision % interval); r > 0; r -= interval) {
-    const own = L.cache.checkpoints.get(`${view.epoch}:${r}`)
-    if (own !== undefined) return { revision: r, snapshot: own }
+    const ownKey = `${view.epoch}:${r}`
+    const ownSnap = checkpoints.get(ownKey)
+    if (ownSnap !== undefined) return { revision: r, snapshot: touchCheckpoint(checkpoints, ownKey, ownSnap) }
     if (r < view.firstCorrected) {
-      const recorded = L.cache.checkpoints.get(`0:${r}`)
-      if (recorded !== undefined) return { revision: r, snapshot: recorded }
+      const recKey = `0:${r}`
+      const recorded = checkpoints.get(recKey)
+      if (recorded !== undefined) return { revision: r, snapshot: touchCheckpoint(checkpoints, recKey, recorded) }
     }
   }
   return { revision: 0, snapshot: L.baseline }
@@ -612,7 +650,11 @@ function openSnapshot(L, snapshot) {
 }
 
 // Replay events (start, revision] of a view onto a working snapshot.
+// Only checkpoints within the last MAX_CACHED_CHECKPOINTS intervals before
+// `revision` are serialized, avoiding wasted snapshots that would be evicted
+// before the same replay completes.
 function replay(L, view, ws, start, revision, useCache) {
+  const minKeep = revision - MAX_CACHED_CHECKPOINTS * L.checkpointInterval
   for (let r = start + 1; r <= revision; r++) {
     const event = effectiveEvent(L, view, r)
     if (event !== null) {
@@ -625,7 +667,7 @@ function replay(L, view, ws, start, revision, useCache) {
         throw new Error('invalid ledger')
       }
     }
-    if (useCache && r % L.checkpointInterval === 0) storeCheckpoint(L, view.epoch, r, ws)
+    if (useCache && r > minKeep && r % L.checkpointInterval === 0) storeCheckpoint(L, view.epoch, r, ws)
   }
   return ws
 }
@@ -823,8 +865,25 @@ export function createHistoryLedger(baseline, options) {
 }
 
 // Freeze a ledger that this module built from checked data, and remember it.
-function own(ledger, cache = { checkpoints: new Map(), corrections: [], migratedAt: null }) {
+function own(ledger, cache = { checkpoints: new Map(), corrections: [], migratedAt: null, head: null }) {
   deepFreeze(ledger)
+  caches.set(ledger, cache)
+  return ledger
+}
+
+// Fast path for `appendTo` on an already-owned parent: `baseline` and prior
+// `events[0..priorLen-1]` are already deeply frozen, so only new events and the
+// outer arrays/records need freezing (O(batch) instead of O(totalEvents)).
+function ownAppended(ledger, priorLen, cache) {
+  if (!Object.isFrozen(ledger.baseline)) deepFreeze(ledger.baseline)
+  const { events } = ledger
+  for (let i = priorLen; i < events.length; i++) deepFreeze(events[i])
+  if (priorLen > 0 && !Object.isFrozen(events[0])) {
+    for (let i = 0; i < priorLen; i++) deepFreeze(events[i])
+  }
+  Object.freeze(events)
+  if (ledger.integrity !== undefined) deepFreeze(ledger.integrity)
+  Object.freeze(ledger)
   caches.set(ledger, cache)
   return ledger
 }
@@ -856,6 +915,7 @@ function appendTo(L, ledger, events) {
   // A ledger this module built is frozen and can be shared. Of anything else,
   // `L` holds a copy, so the caller's objects are neither frozen in place nor
   // aliased into the result.
+  const isOwnedParent = caches.has(ledger)
   const stored = L.events.slice()
   const corrections = L.cache.corrections.slice()
   let ws = null
@@ -879,6 +939,7 @@ function appendTo(L, ledger, events) {
           checkpoints: new Map(),
           corrections,
           migratedAt: L.cache.migratedAt,
+          head: null,
         },
       }
       try {
@@ -904,13 +965,17 @@ function appendTo(L, ledger, events) {
     }
     if (ws === null) {
       const view = viewOf(L, L.head)
-      ws = stateAt(L, view, L.head, true)
+      // On a deserialized ledger, skip writing 16 intermediate checkpoints just
+      // to reach head; we immediately pin the new head snapshot below.
+      ws = stateAt(L, view, L.head, isOwnedParent)
     }
     const recordedEvent = recordAppendedEvent(ws, event)
     stored.push({ revision, ...recordedEvent })
   }
   // Every revision of a ledger must be analysable.
-  summarize(L.shape, writeSnapshot(ws))
+  const headSnapshot = writeSnapshot(ws)
+  summarize(L.shape, headSnapshot)
+  deepFreeze(headSnapshot)
 
   const nextRecord = {
     format: FORMAT,
@@ -933,10 +998,21 @@ function appendTo(L, ledger, events) {
       eventDigests,
     }
   }
-  return own(
-    nextRecord,
-    { checkpoints: new Map(L.cache.checkpoints), corrections, migratedAt: L.cache.migratedAt },
-  )
+  const headEpoch = corrections.length + (L.cache.migratedAt !== null ? 1 : 0)
+  const nextCheckpoints = new Map(L.cache.checkpoints)
+  if (stored.length % L.checkpointInterval === 0) {
+    nextCheckpoints.set(`${headEpoch}:${stored.length}`, headSnapshot)
+    while (nextCheckpoints.size > MAX_CACHED_CHECKPOINTS) {
+      nextCheckpoints.delete(nextCheckpoints.keys().next().value)
+    }
+  }
+  const nextCache = {
+    checkpoints: nextCheckpoints,
+    corrections,
+    migratedAt: L.cache.migratedAt,
+    head: { epoch: headEpoch, revision: stored.length, snapshot: headSnapshot },
+  }
+  return ownAppended(nextRecord, isOwnedParent ? L.events.length : 0, nextCache)
 }
 
 // EG-14b. Upgrade a ledger that 0.2 recorded. Nothing in it is edited: one

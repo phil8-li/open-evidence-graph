@@ -927,7 +927,11 @@ function containsLaterCompleteFrame(buf, startOffset, expectedSequence) {
 }
 
 // Parse and verify all records in `buf`. Never mutates `buf` or disk.
-function scanBuffer(buf) {
+// When `cachedPrefix` is provided and `sha256(buf[0..cachedPrefix.validBytes])`
+// matches `cachedPrefix.prefixSha256`, the verified prefix is reused directly
+// and only newly appended bytes (if any) are scanned and replayed. Any single
+// bit flip or truncation in the prefix falls back to a full scan from byte 0.
+function scanBuffer(buf, cachedPrefix = null) {
   const totalBytes = buf.length
   if (totalBytes === 0) {
     return {
@@ -951,9 +955,30 @@ function scanBuffer(buf) {
   let expectedPreviousHash = GENESIS_PREVIOUS_HASH
   let currentRevision = 0
   let baseLedger = null
-  const records = []
+  let priorLedger = null
+  let records = []
   const commitEvents = []
-  const commitIndex = new Map()
+  let commitIndex = new Map()
+  let reusedPrefix = false
+
+  if (
+    cachedPrefix !== null &&
+    totalBytes >= cachedPrefix.validBytes &&
+    sha256Hex(buf.subarray(0, cachedPrefix.validBytes)) === cachedPrefix.prefixSha256
+  ) {
+    if (totalBytes === cachedPrefix.validBytes) {
+      return cachedPrefix
+    }
+    offset = cachedPrefix.validBytes
+    expectedSequence = cachedPrefix.sequence + 1
+    expectedPreviousHash = cachedPrefix.headHash
+    currentRevision = cachedPrefix.revision
+    baseLedger = cachedPrefix.baseLedger
+    priorLedger = cachedPrefix.ledger
+    records = cachedPrefix.records.slice()
+    commitIndex = new Map(cachedPrefix.commitIndex)
+    reusedPrefix = true
+  }
 
   const corruptAt = (reason, corruptOffset) => ({
     status: 'corrupt',
@@ -1199,15 +1224,16 @@ function scanBuffer(buf) {
     offset += frameLength
   }
 
-  // Replay all intact commit events onto baseLedger in one O(N) pass.
-  let ledger = baseLedger
+  // Replay all newly scanned intact commit events in one O(delta) pass.
+  const startRecordIdx = reusedPrefix ? cachedPrefix.records.length : 1
+  let ledger = reusedPrefix ? priorLedger : baseLedger
   if (commitEvents.length > 0) {
     try {
-      ledger = appendHistory(baseLedger, commitEvents)
+      ledger = appendHistory(ledger, commitEvents)
     } catch {
       // Locate the exact first record that fails to replay.
-      let probe = baseLedger
-      for (let i = 1; i < records.length; i++) {
+      let probe = reusedPrefix ? priorLedger : baseLedger
+      for (let i = startRecordIdx; i < records.length; i++) {
         try {
           probe = appendHistory(probe, records[i].events)
         } catch {
@@ -1248,6 +1274,7 @@ function scanBuffer(buf) {
     droppedBytes: 0,
     droppedOffset: null,
     headHash: expectedPreviousHash,
+    prefixSha256: sha256Hex(buf.subarray(0, validBytes)),
     records,
     commitIndex,
     ledger,
@@ -1255,7 +1282,7 @@ function scanBuffer(buf) {
   }
 }
 
-function readAndScanPath(resolvedPath) {
+function readAndScanPath(resolvedPath, cached = null) {
   let fd
   try {
     fd = fs.openSync(resolvedPath, 'r')
@@ -1266,7 +1293,10 @@ function readAndScanPath(resolvedPath) {
   }
   try {
     const buf = readAllFromFd(fd, resolvedPath)
-    return scanBuffer(buf)
+    const st = fs.fstatSync(fd)
+    const prefix = cached !== null && cached.dev === st.dev && cached.ino === st.ino ? cached.scan : null
+    const scan = scanBuffer(buf, prefix)
+    return { scan, dev: st.dev, ino: st.ino }
   } catch (err) {
     if (err instanceof Error && err.message === 'invalid path') throw err
     throw new Error('ledger io error')
@@ -1312,11 +1342,23 @@ function toFileState(scan, sequence, revision, recordCount, byteLength, headHash
   })
 }
 
-function createHandle(canonicalPath, defaultLockTimeoutMs) {
+function createHandle(canonicalPath, defaultLockTimeoutMs, initialCache = null) {
+  let cached = initialCache
+
+  function refreshFromPath(targetPath) {
+    const res = readAndScanPath(targetPath, cached)
+    if (res.scan.status === 'ok') {
+      cached = { dev: res.dev, ino: res.ino, scan: res.scan }
+    } else {
+      cached = null
+    }
+    return requireHealthyScan(res.scan)
+  }
+
   return Object.freeze({
     async load() {
       const targetPath = canonicalizeExistingPath(canonicalPath)
-      const scan = requireHealthyScan(readAndScanPath(targetPath))
+      const scan = refreshFromPath(targetPath)
       return toFileState(
         scan,
         scan.sequence,
@@ -1371,13 +1413,22 @@ function createHandle(canonicalPath, defaultLockTimeoutMs) {
           throw new Error('ledger io error')
         }
         let buf
+        let st
         try {
           buf = readAllFromFd(fd, targetPath)
+          st = fs.fstatSync(fd)
         } catch (err) {
           if (err instanceof Error && err.message === 'invalid path') throw err
           throw new Error('ledger io error')
         }
-        const scan = requireHealthyScan(scanBuffer(buf))
+        const prefix = cached !== null && cached.dev === st.dev && cached.ino === st.ino ? cached.scan : null
+        const rawScan = scanBuffer(buf, prefix)
+        if (rawScan.status === 'ok') {
+          cached = { dev: st.dev, ino: st.ino, scan: rawScan }
+        } else {
+          cached = null
+        }
+        const scan = requireHealthyScan(rawScan)
 
         // Idempotency check BEFORE expectedSequence, so a retry after a timeout
         // following a write succeeds even if later commits landed. Always fsync
@@ -1449,7 +1500,54 @@ function createHandle(canonicalPath, defaultLockTimeoutMs) {
           writeAllSync(fd, encoded.frame, scan.validBytes)
           fs.fsyncSync(fd)
         } catch {
+          cached = null
           throw new Error('ledger io error')
+        }
+
+        // Update handle-local verified state after durable fsync.
+        const nextValidBytes = scan.validBytes + encoded.frame.length
+        const nextPrefixSha256 = crypto
+          .createHash('sha256')
+          .update(buf)
+          .update(encoded.frame)
+          .digest('hex')
+        const nextRecordInfo = {
+          sequence: nextSequence,
+          kind: 'commit',
+          offset: scan.validBytes,
+          byteLength: encoded.frame.length,
+          payloadLength: encoded.frame.length - HEADER_SIZE - TRAILER_SIZE,
+          checksum: encoded.hash,
+          previousHash: scan.headHash,
+          commitId,
+          contentHash,
+          fromRevision,
+          toRevision,
+          events: normalizedEvents,
+        }
+        const nextRecords = scan.records.slice()
+        nextRecords.push(nextRecordInfo)
+        const nextCommitIndex = new Map(scan.commitIndex)
+        if (commitId !== null) nextCommitIndex.set(commitId, nextRecordInfo)
+        cached = {
+          dev: st.dev,
+          ino: st.ino,
+          scan: {
+            status: 'ok',
+            recordCount: nextRecords.length,
+            sequence: nextSequence,
+            revision: toRevision,
+            validBytes: nextValidBytes,
+            totalBytes: nextValidBytes,
+            droppedBytes: 0,
+            droppedOffset: null,
+            headHash: encoded.hash,
+            prefixSha256: nextPrefixSha256,
+            records: nextRecords,
+            commitIndex: nextCommitIndex,
+            ledger: nextLedger,
+            baseLedger: scan.baseLedger,
+          },
         }
 
         return deepFreeze({
@@ -1481,7 +1579,7 @@ function createHandle(canonicalPath, defaultLockTimeoutMs) {
     async replayPrefix(maxSequence) {
       if (!isBudgetInteger(maxSequence)) throw new Error('invalid sequence')
       const targetPath = canonicalizeExistingPath(canonicalPath)
-      const scan = requireHealthyScan(readAndScanPath(targetPath))
+      const scan = refreshFromPath(targetPath)
       if (maxSequence > scan.sequence) throw new Error('invalid sequence')
 
       const prefixEvents = []
@@ -1504,13 +1602,15 @@ function createHandle(canonicalPath, defaultLockTimeoutMs) {
 
     async readRecords() {
       const targetPath = canonicalizeExistingPath(canonicalPath)
-      const scan = requireHealthyScan(readAndScanPath(targetPath))
+      const scan = refreshFromPath(targetPath)
       return Object.freeze(scan.records.map(toPublicRecordInfo))
     },
 
     async verify() {
       const targetPath = canonicalizeExistingPath(canonicalPath)
-      const scan = requireHealthyScan(readAndScanPath(targetPath))
+      // Always perform a full cold scan from byte 0 on explicit `verify()`.
+      const { scan: rawScan } = readAndScanPath(targetPath, null)
+      const scan = requireHealthyScan(rawScan)
       let scratchLedger = createHistoryLedger(scan.baseLedger.baseline, {
         checkpointInterval: scan.baseLedger.checkpointInterval,
         shape: scan.baseLedger.shape,
@@ -1682,13 +1782,14 @@ export async function openLedgerFile(filePath, options) {
     lockTimeoutMs = parseTimeoutMs(rawLockTimeout, DEFAULT_LOCK_TIMEOUT_MS)
   }
   const canonicalPath = canonicalizeExistingPath(filePath)
-  requireHealthyScan(readAndScanPath(canonicalPath))
-  return createHandle(canonicalPath, lockTimeoutMs)
+  const res = readAndScanPath(canonicalPath)
+  const scan = requireHealthyScan(res.scan)
+  return createHandle(canonicalPath, lockTimeoutMs, { dev: res.dev, ino: res.ino, scan })
 }
 
 export async function inspectLedgerFile(filePath) {
   const canonicalPath = canonicalizeExistingPath(filePath)
-  const scan = readAndScanPath(canonicalPath)
+  const { scan } = readAndScanPath(canonicalPath)
   const lockInfo = inspectLockFile(lockPathOf(canonicalPath), DEFAULT_STALE_AFTER_MS)
 
   if (scan.status === 'ok') {
@@ -1899,7 +2000,7 @@ export async function recoverLedgerFile(filePath, options) {
   const canonicalPath = canonicalizeExistingPath(filePath)
 
   if (mode === 'ignore') {
-    const scan = readAndScanPath(canonicalPath)
+    const { scan } = readAndScanPath(canonicalPath)
     if (scan.status === 'corrupt') throw new Error('corrupt ledger file')
     return deepFreeze({
       recovered: scan.status === 'tornTail',
