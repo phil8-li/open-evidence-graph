@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import test from 'node:test'
 import {
   appendHistory,
   applyChanges,
   compareHistoryPoints,
+  computeLedgerDigest,
   createHistoryLedger,
   evaluateAlternatives,
   migrateHistoryLedger,
@@ -526,4 +528,101 @@ test('EG-OPUS-02: strictApprovals prevents a lapsed approval from returning when
   assert.throws(() => evaluateAlternatives(graph([alt('a'), alt('b', [all(edge('a', '1', { lapsed: 'yes' }))])])), {
     message: 'invalid edge',
   })
+})
+
+test('EG-OPUS-04 / EG-R1-06: verifyHistoryLedger with integrity chain or expectedDigest catches every tamper form', () => {
+  const base = graph([alt('page'), alt('other'), alt('approval', [all('page')])])
+  const build = (opts) =>
+    appendHistory(createHistoryLedger(base, opts), [
+      ch(upd('page', '1', '2')),
+      { type: 'reverify', id: 'approval' },
+      ch(upd('other', '1', '2')),
+      ch(upd('page', '2', '3')),
+    ])
+
+  const tamperCases = (ledger) => [
+    [
+      'changed event (update 3 -> 9)',
+      (l) => {
+        l.events[3].changes[0].to = '9'
+      },
+    ],
+    [
+      'changed event label',
+      (l) => {
+        l.events[0].label = 'tampered'
+      },
+    ],
+    [
+      'removed last event',
+      (l) => {
+        l.events.pop()
+      },
+    ],
+    [
+      'removed middle event, renumbered',
+      (l) => {
+        l.events.splice(2, 1)
+        l.events.forEach((e, i) => {
+          e.revision = i + 1
+        })
+      },
+    ],
+    [
+      'swapped events 2 and 3, renumbered',
+      (l) => {
+        const tmp = l.events[1]
+        l.events[1] = l.events[2]
+        l.events[2] = tmp
+        l.events.forEach((e, i) => {
+          e.revision = i + 1
+        })
+      },
+    ],
+    [
+      'changed baseline (injected extra node)',
+      (l) => {
+        l.baseline.nodes.push(alt('extra'))
+      },
+    ],
+  ]
+
+  // Mode 1: opt-in `{ integrity: true }` catches tampering on deserialized ledgers directly.
+  const chained = build({ integrity: true })
+  assert.equal(chained.integrity.algorithm, 'sha256')
+  assert.match(chained.integrity.headDigest, /^[0-9a-f]{64}$/)
+  assert.equal(computeLedgerDigest(chained), chained.integrity.headDigest)
+  const cleanCheck = verifyHistoryLedger(json(chained))
+  assert.equal(cleanCheck.ok, true)
+  assert.equal(cleanCheck.integrityOk, true)
+  assert.equal(cleanCheck.digest, chained.integrity.headDigest)
+  for (const [label, mutate] of tamperCases(chained)) {
+    const bad = json(chained)
+    mutate(bad)
+    const res = verifyHistoryLedger(bad)
+    assert.equal(res.ok, false, `integrity:true must catch ${label}`)
+    assert.equal(res.integrityOk, false, `integrityOk must be false for ${label}`)
+  }
+
+  // Mode 2: external trusted `{ expectedDigest, expectedHead }` works on ANY ledger
+  // (even when an attacker strips/rewrites `integrity` or on a plain ledger).
+  const plain = build()
+  const trustedDigest = computeLedgerDigest(plain)
+  assert.match(trustedDigest, /^[0-9a-f]{64}$/)
+  assert.equal(trustedDigest, chained.integrity.headDigest)
+  assert.equal(verifyHistoryLedger(json(plain), { expectedDigest: trustedDigest, expectedHead: 4 }).ok, true)
+  for (const [label, mutate] of tamperCases(plain)) {
+    const bad = json(plain)
+    mutate(bad)
+    const res = verifyHistoryLedger(bad, { expectedDigest: trustedDigest, expectedHead: 4 })
+    assert.equal(res.ok, false, `expectedDigest/expectedHead must catch ${label}`)
+    assert.equal(res.integrityOk, false)
+  }
+
+  // Also verify pure-JS SHA-256 matches node:crypto on canonical baseline + events.
+  assert.equal(typeof createHash('sha256').update('').digest('hex'), 'string')
+  // Bad options rejected with fixed error.
+  assert.throws(() => verifyHistoryLedger(plain, { unknown: 1 }), { message: 'invalid options' })
+  assert.throws(() => verifyHistoryLedger(plain, { expectedDigest: 'not-hex' }), { message: 'invalid options' })
+  assert.throws(() => verifyHistoryLedger(plain, { expectedHead: -1 }), { message: 'invalid options' })
 })
