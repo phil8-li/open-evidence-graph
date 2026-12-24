@@ -18,6 +18,12 @@
 // Trust boundary: never include caller identifiers or input values in Error messages.
 
 import { evaluateAlternatives } from './alternatives.js'
+import {
+  computeBaselineDigest,
+  computeIntegrityChain,
+  isSha256Hex,
+  nextEventDigest,
+} from './digest.js'
 import { impact } from './impact.js'
 import {
   LINEAGE_RULES,
@@ -392,10 +398,35 @@ function applyEvent(ws, event, rules = LINEAGE_RULES.current, afterCorrection = 
   }
 }
 
-const LEDGER_KEYS = new Set(['format', 'checkpointInterval', 'shape', 'baseline', 'events'])
+const LEDGER_KEYS = new Set(['format', 'checkpointInterval', 'shape', 'baseline', 'events', 'integrity'])
+const INTEGRITY_KEYS = new Set(['algorithm', 'baselineDigest', 'headDigest', 'eventDigests'])
+
+function readStoredIntegrity(raw) {
+  if (raw === undefined) return null
+  if (!isRecord(raw)) throw new Error('invalid ledger')
+  for (const key of Object.keys(raw)) {
+    if (!INTEGRITY_KEYS.has(key)) throw new Error('invalid ledger')
+  }
+  const { algorithm, baselineDigest, headDigest, eventDigests: rawDigests } = raw
+  if (algorithm !== 'sha256' || !isSha256Hex(baselineDigest) || !isSha256Hex(headDigest) || !Array.isArray(rawDigests)) {
+    throw new Error('invalid ledger')
+  }
+  const eventDigests = readArray(rawDigests)
+  for (let i = 0; i < eventDigests.length; i++) {
+    if (!isSha256Hex(eventDigests[i])) throw new Error('invalid ledger')
+  }
+  return { algorithm: 'sha256', baselineDigest, headDigest, eventDigests }
+}
 
 function readLedgerFields(fields, known) {
-  const { format, checkpointInterval, shape, baseline: rawBaseline, events: rawEvents } = fields
+  const {
+    format,
+    checkpointInterval,
+    shape,
+    baseline: rawBaseline,
+    events: rawEvents,
+    integrity: rawIntegrity,
+  } = fields
   // Known, but recorded by a rule that lost dependencies. Refused until the
   // caller migrates it, so nobody reads its answers as if 0.3 had given them.
   if (format === FORMAT_V1) throw new Error('ledger needs migration')
@@ -415,12 +446,14 @@ function readLedgerFields(fields, known) {
       shape,
       baseline: rawBaseline,
       events: rawEvents,
+      integrity: rawIntegrity ?? null,
       head: rawEvents.length,
       cache: known,
     }
   }
   const baseline = cloneJson(rawBaseline, 'invalid ledger')
   const events = readArray(rawEvents).map((e, i) => readStoredEvent(e, i + 1, shape))
+  const integrity = readStoredIntegrity(rawIntegrity)
   const cache = { checkpoints: new Map(), corrections: [], migratedAt: null }
   // Corrections in revision order.
   for (const e of events) {
@@ -435,7 +468,7 @@ function readLedgerFields(fields, known) {
       cache.migratedAt = e.revision
     }
   }
-  return { checkpointInterval, shape, baseline, events, head: events.length, cache }
+  return { checkpointInterval, shape, baseline, events, integrity, head: events.length, cache }
 }
 
 // Apply a newly appended event to `ws` and record what it approved/observed.
@@ -477,8 +510,8 @@ function readLedger(ledger) {
       if (!LEDGER_KEYS.has(key)) throw new Error('invalid ledger')
     }
   }
-  const { format, checkpointInterval, shape, baseline, events } = ledger
-  return readLedgerFields({ format, checkpointInterval, shape, baseline, events }, known)
+  const { format, checkpointInterval, shape, baseline, events, integrity } = ledger
+  return readLedgerFields({ format, checkpointInterval, shape, baseline, events, integrity }, known)
 }
 
 // The view (revision, knownAt) sees corrections recorded at or before `knownAt`.
@@ -706,18 +739,24 @@ function pointAt(L, revision, knownAt, useCache) {
   return point
 }
 
-const LEDGER_OPTION_KEYS = new Set(['checkpointInterval', 'shape', 'strictApprovals'])
+const LEDGER_OPTION_KEYS = new Set(['checkpointInterval', 'shape', 'strictApprovals', 'integrity'])
 
 export function createHistoryLedger(baseline, options) {
   let checkpointInterval = DEFAULT_CHECKPOINT_INTERVAL
   let shapeHint
   let strictApprovals
+  let withIntegrity = false
   if (options !== undefined) {
     if (!isRecord(options)) throw new Error('invalid options')
     for (const key of Object.keys(options)) {
       if (!LEDGER_OPTION_KEYS.has(key)) throw new Error('invalid options')
     }
-    const { checkpointInterval: rawInterval, shape, strictApprovals: rawStrict } = options
+    const {
+      checkpointInterval: rawInterval,
+      shape,
+      strictApprovals: rawStrict,
+      integrity: rawIntegrity,
+    } = options
     if (rawInterval !== undefined) {
       if (!isBudgetInteger(rawInterval) || rawInterval < 1) throw new Error('invalid options')
       checkpointInterval = rawInterval
@@ -730,6 +769,10 @@ export function createHistoryLedger(baseline, options) {
       if (typeof rawStrict !== 'boolean') throw new Error('invalid options')
       strictApprovals = rawStrict
     }
+    if (rawIntegrity !== undefined) {
+      if (typeof rawIntegrity !== 'boolean') throw new Error('invalid options')
+      withIntegrity = rawIntegrity
+    }
   }
   const ws = readSnapshot(
     baseline,
@@ -741,7 +784,17 @@ export function createHistoryLedger(baseline, options) {
   const snapshot = writeSnapshot(ws)
   // Fail now, with the evaluator's own fixed error, if the baseline cannot be analysed.
   summarize(ws.shape, snapshot)
-  return own({ format: FORMAT, checkpointInterval, shape: ws.shape, baseline: snapshot, events: [] })
+  const record = { format: FORMAT, checkpointInterval, shape: ws.shape, baseline: snapshot, events: [] }
+  if (withIntegrity) {
+    const baselineDigest = computeBaselineDigest(FORMAT, checkpointInterval, ws.shape, snapshot)
+    record.integrity = {
+      algorithm: 'sha256',
+      baselineDigest,
+      headDigest: baselineDigest,
+      eventDigests: [],
+    }
+  }
+  return own(record)
 }
 
 // Freeze a ledger that this module built from checked data, and remember it.
@@ -752,16 +805,15 @@ function own(ledger, cache = { checkpoints: new Map(), corrections: [], migrated
 }
 
 function ownFromRead(L) {
-  return own(
-    {
-      format: FORMAT,
-      checkpointInterval: L.checkpointInterval,
-      shape: L.shape,
-      baseline: L.baseline,
-      events: L.events,
-    },
-    L.cache,
-  )
+  const record = {
+    format: FORMAT,
+    checkpointInterval: L.checkpointInterval,
+    shape: L.shape,
+    baseline: L.baseline,
+    events: L.events,
+  }
+  if (L.integrity !== null) record.integrity = L.integrity
+  return own(record, L.cache)
 }
 
 // Append events and return a new ledger. Either every event is appended or
@@ -835,14 +887,29 @@ function appendTo(L, ledger, events) {
   // Every revision of a ledger must be analysable.
   summarize(L.shape, writeSnapshot(ws))
 
+  const nextRecord = {
+    format: FORMAT,
+    checkpointInterval: L.checkpointInterval,
+    shape: L.shape,
+    baseline: L.baseline,
+    events: stored,
+  }
+  if (L.integrity !== null) {
+    const eventDigests = L.integrity.eventDigests.slice()
+    let headDigest = L.integrity.headDigest
+    for (let i = L.events.length; i < stored.length; i++) {
+      headDigest = nextEventDigest(headDigest, stored[i])
+      eventDigests.push(headDigest)
+    }
+    nextRecord.integrity = {
+      algorithm: 'sha256',
+      baselineDigest: L.integrity.baselineDigest,
+      headDigest,
+      eventDigests,
+    }
+  }
   return own(
-    {
-      format: FORMAT,
-      checkpointInterval: L.checkpointInterval,
-      shape: L.shape,
-      baseline: L.baseline,
-      events: stored,
-    },
+    nextRecord,
     { checkpoints: new Map(L.cache.checkpoints), corrections, migratedAt: L.cache.migratedAt },
   )
 }
@@ -860,12 +927,12 @@ export function migrateHistoryLedger(ledger) {
       if (!LEDGER_KEYS.has(key)) throw new Error('invalid ledger')
     }
   }
-  const { format, checkpointInterval, shape, baseline, events: rawEvents } = ledger
+  const { format, checkpointInterval, shape, baseline, events: rawEvents, integrity } = ledger
   if (format !== FORMAT_V1) {
-    const L = readLedgerFields({ format, checkpointInterval, shape, baseline, events: rawEvents }, known)
+    const L = readLedgerFields({ format, checkpointInterval, shape, baseline, events: rawEvents, integrity }, known)
     return known !== undefined ? ledger : ownFromRead(L)
   }
-  if (!Array.isArray(rawEvents)) throw new Error('invalid ledger')
+  if (integrity !== undefined || !Array.isArray(rawEvents)) throw new Error('invalid ledger')
   const events = readArray(rawEvents)
   const head = events.length
   events.push({ revision: head + 1, type: 'migration', from: FORMAT_V1 })
@@ -1060,10 +1127,41 @@ export function replayCorrections(ledger, corrections) {
   return { ledger: next, appended, firstCorrectedRevision: first, revisions }
 }
 
+const VERIFY_OPTION_KEYS = new Set(['expectedDigest', 'expectedHead'])
+
+// Compute the deterministic, browser-safe chained SHA-256 head digest over a
+// ledger's baseline and every stored event in revision order. A host can store
+// `(head, digest)` apart and pass it to `verifyHistoryLedger` on reload.
+export function computeLedgerDigest(ledger) {
+  const L = readLedger(ledger)
+  if (caches.has(ledger) && L.integrity !== null) return L.integrity.headDigest
+  return computeIntegrityChain(FORMAT, L.checkpointInterval, L.shape, L.baseline, L.events).headDigest
+}
+
 // Compare the checkpointed reconstruction of every revision, as recorded and
 // as corrected today, with a full replay from the baseline that uses no cache.
-export function verifyHistoryLedger(ledger) {
+// When the ledger carries an opt-in `integrity` chain or the caller supplies
+// `{ expectedDigest, expectedHead }`, also verify the chained SHA-256 digest so
+// changed events, removed events, swapped pairs and baseline edits are caught.
+export function verifyHistoryLedger(ledger, options) {
   const L = readLedger(ledger)
+  let expectedDigest
+  let expectedHead
+  if (options !== undefined) {
+    if (!isRecord(options)) throw new Error('invalid options')
+    for (const key of Object.keys(options)) {
+      if (!VERIFY_OPTION_KEYS.has(key)) throw new Error('invalid options')
+    }
+    const { expectedDigest: rawDigest, expectedHead: rawHead } = options
+    if (rawDigest !== undefined) {
+      if (!isSha256Hex(rawDigest)) throw new Error('invalid options')
+      expectedDigest = rawDigest
+    }
+    if (rawHead !== undefined) {
+      if (!isBudgetInteger(rawHead)) throw new Error('invalid options')
+      expectedHead = rawHead
+    }
+  }
   const mismatches = []
   let checked = 0
   for (let r = 0; r <= L.head; r++) {
@@ -1074,5 +1172,26 @@ export function verifyHistoryLedger(ledger) {
       if (JSON.stringify(cached) !== JSON.stringify(scratch)) mismatches.push({ revision: r, knownAt })
     }
   }
-  return { ok: mismatches.length === 0, checked, mismatches }
+  if (L.integrity === null && options === undefined) {
+    return { ok: mismatches.length === 0, checked, mismatches }
+  }
+  const actual = computeIntegrityChain(FORMAT, L.checkpointInterval, L.shape, L.baseline, L.events)
+  let chainMatches = true
+  if (L.integrity !== null) {
+    chainMatches =
+      L.integrity.baselineDigest === actual.baselineDigest &&
+      L.integrity.headDigest === actual.headDigest &&
+      L.integrity.eventDigests.length === actual.eventDigests.length &&
+      L.integrity.eventDigests.every((h, i) => h === actual.eventDigests[i])
+  }
+  const digestMatches = expectedDigest === undefined || actual.headDigest === expectedDigest
+  const headMatches = expectedHead === undefined || L.head === expectedHead
+  const integrityOk = chainMatches && digestMatches && headMatches
+  return {
+    ok: mismatches.length === 0 && integrityOk,
+    checked,
+    mismatches,
+    digest: actual.headDigest,
+    integrityOk,
+  }
 }

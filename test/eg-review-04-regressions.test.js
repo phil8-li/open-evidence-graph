@@ -530,7 +530,7 @@ test('EG-OPUS-02: strictApprovals prevents a lapsed approval from returning when
   })
 })
 
-test('EG-OPUS-04 / EG-R1-06: verifyHistoryLedger with integrity chain or expectedDigest catches every tamper form', () => {
+test('EG-OPUS-04 / EG-R1-06: verifyHistoryLedger with integrity chain or expectedDigest catches every tamper form', async () => {
   const base = graph([alt('page'), alt('other'), alt('approval', [all('page')])])
   const build = (opts) =>
     appendHistory(createHistoryLedger(base, opts), [
@@ -619,8 +619,11 @@ test('EG-OPUS-04 / EG-R1-06: verifyHistoryLedger with integrity chain or expecte
     assert.equal(res.integrityOk, false)
   }
 
-  // Also verify pure-JS SHA-256 matches node:crypto on canonical baseline + events.
-  assert.equal(typeof createHash('sha256').update('').digest('hex'), 'string')
+  // Also verify pure-JS SHA-256 matches node:crypto on edge-case lengths and UTF-8.
+  const { sha256Hex } = await import('../src/digest.js')
+  for (const sample of ['', 'abc', 'a'.repeat(55), 'a'.repeat(56), 'a'.repeat(64), 'a'.repeat(128), 'héllo 🚀']) {
+    assert.equal(sha256Hex(sample), createHash('sha256').update(sample, 'utf8').digest('hex'))
+  }
   // Bad options rejected with fixed error.
   assert.throws(() => verifyHistoryLedger(plain, { unknown: 1 }), { message: 'invalid options' })
   assert.throws(() => verifyHistoryLedger(plain, { expectedDigest: 'not-hex' }), { message: 'invalid options' })

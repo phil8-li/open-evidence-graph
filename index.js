@@ -16,6 +16,7 @@ export {
 export {
   appendHistory,
   compareHistoryPoints,
+  computeLedgerDigest,
   createHistoryLedger,
   migrateHistoryLedger,
   reconstructAsOf,

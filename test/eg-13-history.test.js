@@ -557,7 +557,7 @@ test('EG-13: invalid events are refused and a failed batch appends nothing', () 
   }
 })
 
-test('EG-13: a ledger survives a JSON round trip, and tampering is detected, never trusted', () => {
+test('EG-13: a ledger survives a JSON round trip, and malformed or unreplayable ledgers are rejected', () => {
   let ledger = createHistoryLedger(pipeline(), { checkpointInterval: 2 })
   ledger = appendHistory(ledger, [
     change(del('primary')),
