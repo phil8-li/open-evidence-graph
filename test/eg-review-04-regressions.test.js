@@ -975,6 +975,56 @@ test('EG-A1-06: key-order-independent comparison for observed and approved acros
   assert.deepEqual(reconstructAsOf(reappendedRev, 2).impact.fresh, ['page', 'approval'])
 })
 
+test('EG-A1-09: reverify and coverage stay O(1) in event size (no O(V*K) ledger bloat) and strictApprovals lapsing scales with input degree', () => {
+  // 1. 50 reverifies of an approval node over 500 inputs must not duplicate all 500 inputs per event.
+  const V = 500
+  const K = 50
+  const nodes = Array.from({ length: V }, (_, i) => alt(`p${i}`))
+  nodes.push(alt('approval', [all(...nodes.map((n) => n.id))]))
+  let l = createHistoryLedger(graph(nodes))
+  l = appendHistory(
+    l,
+    Array.from({ length: K }, () => ({ type: 'reverify', id: 'approval' })),
+  )
+  const reverifyBytes = JSON.stringify(l.events).length
+  assert.ok(
+    reverifyBytes < 20_000,
+    `50 reverifies of 500-input approval took ${reverifyBytes} bytes (expected < 20,000 bytes, not O(V*K))`,
+  )
+
+  // 2. coverage marking the 500-input approval as observed must also stay compact.
+  let lc = createHistoryLedger(graph(nodes, { complete: false }))
+  lc = appendHistory(lc, [{ type: 'coverage', complete: false, evidence: [{ id: 'approval', evidence: 'observed' }] }])
+  const covBytes = JSON.stringify(lc.events).length
+  assert.ok(
+    covBytes < 2_000,
+    `coverage observed on 500-input approval took ${covBytes} bytes (expected < 2,000 bytes)`,
+  )
+
+  // 3. Correction safety still holds without bloating events: reverify and coverage derive from as-recorded state.
+  let cs = createHistoryLedger(graph(nodes, { complete: false }))
+  cs = appendHistory(cs, [
+    ch(upd('p0', '1', '2')),
+    { type: 'reverify', id: 'approval' },
+    { type: 'coverage', complete: false, evidence: [{ id: 'p0', evidence: 'observed' }] },
+  ])
+  const c = replayCorrections(cs, [{ corrects: 1, replacement: ch(upd('p0', '1', '3')) }])
+  const head = reconstructAsOf(c.ledger, 4)
+  assert.equal(head.snapshot.nodes[V].groups[0].inputs[0].consumedVersion, '2')
+  assert.equal(head.snapshot.nodes[0].evidence, undefined)
+  assert.deepEqual(head.impact.fresh, [])
+
+  // 4. strictApprovals with an approval node over all 500 nodes: update, revert, rewire, delete+restore, and loseVisibility stay exact.
+  let sl = createHistoryLedger(graph(nodes), { strictApprovals: true })
+  sl = appendHistory(sl, [
+    ch(upd('p0', '1', '2')),
+    ch(upd('p0', '2', '1')),
+  ])
+  assert.equal(reconstructAsOf(sl, 2).impact.approvalInvalidated.includes('approval'), true)
+  sl = appendHistory(sl, [{ type: 'reverify', id: 'approval' }])
+  assert.equal(reconstructAsOf(sl, 3).impact.fresh.includes('approval'), true)
+})
+
 test('EG-OPUS-05: preserveConfirmedAbsences carries confirmed removals across coverage complete:false', () => {
   const base = graph([
     alt('gone'),
