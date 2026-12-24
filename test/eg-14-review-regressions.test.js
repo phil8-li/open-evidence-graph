@@ -384,6 +384,7 @@ test('R1-05: no API reads a property of its input twice', () => {
     replayCorrections: [replayCorrections, grown, [{ corrects: 5, replacement: null, reason: 'r', label: 'l' }]],
     verifyHistoryLedger: [verifyHistoryLedger, grown],
     'migrateHistoryLedger v1': [migrateHistoryLedger, old],
+    'migrateHistoryLedger v2': [migrateHistoryLedger, grown],
   }
   for (const [name, [fn, ...args]] of Object.entries(calls)) {
     const expected = JSON.stringify(fn(...args))
