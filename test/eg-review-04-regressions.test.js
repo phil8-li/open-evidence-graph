@@ -70,3 +70,271 @@ test('EG-R1-07 / EG-OPUS-09: deserialized ledgers are never aliased on no-op cal
     assert.throws(call, { message: 'invalid ledger' })
   }
 })
+
+test('EG-R1-01 / EG-OPUS-03 / EG-OPUS-06a: satisfied any-of groups never hijack via, origin, deletedUpstream, or tombstone affected', () => {
+  // Case C / A1: fact = any-of(old deleted, mirror fresh) + all-of(law updated); Y = all-of(fact)
+  const g1 = graph([
+    tomb('old', { formerGroups: [] }),
+    alt('mirror'),
+    alt('law'),
+    alt('fact', [any('old', 'mirror'), all('law')]),
+    alt('Y', [all('fact')]),
+  ])
+  const r1 = evaluateAlternatives(g1, [upd('law', '1', '2')])
+  const byId1 = new Map(r1.affected.map((a) => [a.id, a]))
+  assert.equal(byId1.has('old'), false, 'tombstone in satisfied group must not be pulled into affected')
+  assert.equal(byId1.get('fact').via, 'law')
+  assert.equal(byId1.get('fact').origin, null)
+  assert.deepEqual(byId1.get('fact').unsatisfiedGroups, [1])
+  assert.equal(byId1.get('fact').reasons.includes('deletedInput'), false)
+  assert.equal(byId1.get('Y').via, 'fact')
+  assert.equal(byId1.get('Y').reasons.includes('deletedUpstream'), false)
+
+  // Case C2 (0.1-shaped and lifecycle-aware): c = any-of(s stale, m fresh) + all-of(mid), mid stale on root
+  const g2 = graph([
+    alt('s', [], { version: '2' }),
+    alt('m'),
+    alt('root', [], { version: '2' }),
+    alt('mid', [all(edge('root', '1'))]),
+    alt('c', [any(edge('s', '1'), 'm'), all('mid')]),
+  ])
+  for (const snap of [g2, { ...g2, lifecycle: true }]) {
+    const r2 = evaluateAlternatives(snap)
+    const byId2 = new Map(r2.affected.map((a) => [a.id, a]))
+    // EG-OPUS-06a: exact stale origin points at upstream 'root', not 'mid' itself.
+    assert.deepEqual(byId2.get('mid').origin, { kind: 'staleEdge', from: 'root' })
+    assert.equal(byId2.get('c').via, 'mid')
+    assert.equal(byId2.get('c').origin, null)
+    assert.deepEqual(byId2.get('c').unsatisfiedGroups, [1])
+  }
+})
+
+test('EG-R1-02: provenInvalid entries trace via only through provenInvalid predecessors', () => {
+  // Case A9: complete: true, danglingReferences: 'report', Y = all-of(U updated, X dangling)
+  const altA9 = graph(
+    [
+      alt('U'),
+      alt('X', [all('MISSING')]),
+      alt('Y', [all('U', 'X')]),
+    ],
+    { danglingReferences: 'report' },
+  )
+  const verA9 = graph(
+    [
+      ver('U'),
+      ver('X', ['MISSING']),
+      ver('Y', ['U', 'X']),
+    ],
+    { danglingReferences: 'report' },
+  )
+  for (const res of [
+    evaluateAlternatives(altA9, [upd('U', '1', '2')]),
+    validateSnapshot(verA9, [upd('U', '1', '2')]),
+  ]) {
+    const byId = new Map(res.affected.map((a) => [a.id, a]))
+    assert.equal(byId.get('X').provenInvalid, true)
+    assert.deepEqual(byId.get('X').origin, { kind: 'danglingReference', from: 'MISSING' })
+    assert.equal(byId.get('Y').provenInvalid, true)
+    assert.equal(byId.get('Y').via, 'X')
+  }
+
+  // Case A10: complete: false, observed X = all-of(dead_confirmed), observed Y = all-of(dead_unconfirmed, X)
+  const altA10 = graph(
+    [
+      tomb('dead_unconfirmed', { formerGroups: [] }),
+      tomb('dead_confirmed', { evidence: 'confirmedAbsent', formerGroups: [] }),
+      alt('X', [all('dead_confirmed')], { evidence: 'observed' }),
+      alt('Y', [all('dead_unconfirmed', 'X')], { evidence: 'observed' }),
+    ],
+    { complete: false },
+  )
+  const verA10 = graph(
+    [
+      tomb('dead_unconfirmed', { formerInputs: [] }),
+      tomb('dead_confirmed', { evidence: 'confirmedAbsent', formerInputs: [] }),
+      ver('X', ['dead_confirmed'], { evidence: 'observed' }),
+      ver('Y', ['dead_unconfirmed', 'X'], { evidence: 'observed' }),
+    ],
+    { complete: false },
+  )
+  for (const res of [evaluateAlternatives(altA10), validateSnapshot(verA10)]) {
+    const byId = new Map(res.affected.map((a) => [a.id, a]))
+    assert.equal(byId.get('Y').provenInvalid, true)
+    assert.equal(byId.get('Y').via, 'X')
+    assert.equal(byId.get('X').provenInvalid, true)
+    assert.equal(byId.get('X').via, 'dead_confirmed')
+  }
+})
+
+test('EG-R1-03 / EG-OPUS-08: unresolved cycles seed true cycle members before downstream nodes', () => {
+  // Incomplete manifest: p0 declared before cycA <-> cycB must not become an orphan root.
+  const g1 = graph(
+    [
+      alt('obs_fresh', [], { evidence: 'observed' }),
+      alt('p0', [any('obs_fresh', 'cycA')]),
+      alt('p1', [all('cycA')]),
+      alt('cycA', [all('cycB')]),
+      alt('cycB', [all('cycA')]),
+    ],
+    { complete: false },
+  )
+  const r1 = evaluateAlternatives(g1)
+  const byId1 = new Map(r1.affected.map((a) => [a.id, a]))
+  assert.equal(byId1.get('cycA').via, null)
+  assert.deepEqual(byId1.get('cycA').origin, { kind: 'unresolvedCycle', from: 'cycB' })
+  assert.equal(byId1.get('p0').via, 'cycA')
+  assert.equal(byId1.get('p1').via, 'cycA')
+  assert.equal(byId1.get('cycB').via, 'cycA')
+
+  // Complete manifest: reverse topological order leaf -> mid -> cycA <-> cycB.
+  const g2 = graph([
+    alt('leaf', [all('mid')]),
+    alt('mid', [all('cycA')]),
+    alt('cycA', [all('cycB')]),
+    alt('cycB', [all('cycA')]),
+  ])
+  const r2 = evaluateAlternatives(g2)
+  const byId2 = new Map(r2.affected.map((a) => [a.id, a]))
+  assert.equal(byId2.get('cycA').via, null)
+  assert.deepEqual(byId2.get('cycA').origin, { kind: 'unresolvedCycle', from: 'cycB' })
+  assert.equal(byId2.get('cycB').via, 'cycA')
+  assert.equal(byId2.get('mid').via, 'cycA')
+  assert.equal(byId2.get('leaf').via, 'mid')
+
+  // Host recipe: walking via then origin on mutually stale nodes stops on a seen node.
+  const mutual = graph([
+    alt('a', [all(edge('b', '1'))], { version: '2' }),
+    alt('b', [all(edge('a', '1'))], { version: '2' }),
+  ])
+  const rm = evaluateAlternatives(mutual)
+  const mapM = new Map(rm.affected.map((x) => [x.id, x]))
+  const traceCause = (startId) => {
+    const path = []
+    const seen = new Set()
+    let cur = startId
+    while (cur !== null && !seen.has(cur)) {
+      seen.add(cur)
+      path.push(cur)
+      const entry = mapM.get(cur)
+      if (entry === undefined) break
+      cur = entry.via ?? entry.origin?.from ?? null
+    }
+    return path
+  }
+  assert.deepEqual(traceCause('a'), ['a', 'b'])
+})
+
+test('EG-R1-01/02/03 witness oracle: 300 seeded multi-group graphs obey causal witness invariants', () => {
+  let state = 0x20260401
+  const rng = () => {
+    state = (state + 0x6d2b79f5) | 0
+    let t = Math.imul(state ^ (state >>> 15), 1 | state)
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+  const pick = (arr) => arr[Math.floor(rng() * arr.length)]
+  let checkedEntries = 0
+  for (let i = 0; i < 300; i++) {
+    const complete = i % 3 !== 0
+    const reportDangling = i % 4 === 0
+    const nCount = 5 + Math.floor(rng() * 4)
+    const ids = Array.from({ length: nCount }, (_, k) => `n${k}`)
+    const nodes = []
+    const changes = []
+    for (const id of ids) {
+      const dead = rng() < 0.18
+      if (dead) {
+        const ev = !complete && rng() < 0.5 ? { evidence: 'confirmedAbsent' } : {}
+        nodes.push(tomb(id, { formerGroups: [], ...ev }))
+        continue
+      }
+      const version = !complete && rng() < 0.15 ? null : pick(['1', '2'])
+      const gCount = rng() < 0.25 ? 0 : 1 + Math.floor(rng() * 3)
+      const groups = []
+      const usedConsumed = new Map()
+      for (let g = 0; g < gCount; g++) {
+        const mode = rng() < 0.55 ? 'any-of' : 'all-of'
+        const size = 1 + Math.floor(rng() * 2)
+        const gInputs = []
+        const seen = new Set()
+        for (let m = 0; m < size; m++) {
+          const target = reportDangling && rng() < 0.12 ? 'MISSING' : pick(ids)
+          if (seen.has(target)) continue
+          seen.add(target)
+          const cv = usedConsumed.has(target) ? usedConsumed.get(target) : pick(['1', '2'])
+          usedConsumed.set(target, cv)
+          gInputs.push(edge(target, cv))
+        }
+        groups.push({ mode, inputs: gInputs })
+      }
+      const extra = { version }
+      if (!complete && version !== null && rng() < 0.5) extra.evidence = 'observed'
+      nodes.push(alt(id, groups, extra))
+      if (version !== null && rng() < 0.15) {
+        changes.push(upd(id, version, version === '1' ? '2' : '1'))
+      }
+    }
+    const snap = graph(nodes, {
+      complete,
+      lifecycle: true,
+      ...(reportDangling ? { danglingReferences: 'report' } : {}),
+    })
+    const res = evaluateAlternatives(snap, changes)
+    const byId = new Map(res.affected.map((a) => [a.id, a]))
+    const nodeById = new Map(nodes.map((n) => [n.id, n]))
+    const freshSet = new Set(res.fresh)
+    const changedSet = new Set(changes.map((c) => c.id))
+    for (const a of res.affected) {
+      checkedEntries++
+      const n = nodeById.get(a.id)
+      // 1. provenInvalid node must trace via only through provenInvalid nodes.
+      if (a.provenInvalid && a.via !== null) {
+        assert.equal(
+          byId.get(a.via).provenInvalid,
+          true,
+          `graph #${i} ${a.id}: provenInvalid via ${a.via} must also be provenInvalid`,
+        )
+      }
+      // 2. When unsatisfiedGroups is non-empty, via and origin.from must belong to an unsatisfied group.
+      if (a.unsatisfiedGroups.length > 0 && (a.via !== null || a.origin !== null)) {
+        const unsatInputs = new Set()
+        for (const gi of a.unsatisfiedGroups) {
+          for (const inp of n.groups[gi].inputs) unsatInputs.add(inp.id)
+        }
+        if (a.via !== null) {
+          assert.ok(
+            unsatInputs.has(a.via),
+            `graph #${i} ${a.id}: via ${a.via} not in unsatisfiedGroups ${JSON.stringify(a.unsatisfiedGroups)}`,
+          )
+        }
+        if (a.origin !== null) {
+          assert.ok(
+            unsatInputs.has(a.origin.from),
+            `graph #${i} ${a.id}: origin.from ${a.origin.from} not in unsatisfiedGroups`,
+          )
+          // Origin input must not itself be fresh with a fresh edge.
+          if (nodeById.has(a.origin.from)) {
+            const up = nodeById.get(a.origin.from)
+            const edgeObj = n.groups.flatMap((g) => g.inputs).find((x) => x.id === a.origin.from)
+            const locallyFresh = up.state !== 'deleted' && up.version !== null && up.version === edgeObj.consumedVersion
+            assert.equal(
+              locallyFresh && freshSet.has(a.origin.from),
+              false,
+              `graph #${i} ${a.id}: origin ${a.origin.from} is satisfied`,
+            )
+          }
+        }
+      }
+      // 3. No orphan root (via === null && origin === null) unless it is a genuine root.
+      if (a.via === null && a.origin === null) {
+        const genuine =
+          changedSet.has(a.id) ||
+          n.state === 'deleted' ||
+          n.lineage === 'unresolved' ||
+          n.version === null
+        assert.ok(genuine, `graph #${i} ${a.id}: orphan root with via=null, origin=null, reasons=${JSON.stringify(a.reasons)}`)
+      }
+    }
+  }
+  assert.ok(checkedEntries > 500)
+})
