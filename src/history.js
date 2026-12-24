@@ -895,9 +895,9 @@ function parseView(L, ref, options) {
   return { revision, knownAt }
 }
 
-function pointAt(L, revision, knownAt, useCache) {
+function pointAt(L, revision, knownAt, useCache, derivedMemo = undefined) {
   const view = viewOf(L, knownAt)
-  const snapshot = writeSnapshot(stateAt(L, view, revision, useCache))
+  const snapshot = writeSnapshot(stateAt(L, view, revision, useCache, derivedMemo))
   let summary
   try {
     summary = summarize(L.shape, snapshot)
@@ -1180,9 +1180,10 @@ export function migrateHistoryLedger(ledger) {
   // ledger. A correction starts a new one, so each has to be read up to the event
   // before the next correction: an event that a later correction voided is still
   // part of the earlier answers. The last one is the migrated reading.
-  for (const { revision } of L.cache.corrections) pointAt(L, revision - 1, revision - 1, false)
-  pointAt(L, head, head, false)
-  pointAt(L, head + 1, head + 1, false)
+  const scratchMemo = new Map()
+  for (const { revision } of L.cache.corrections) pointAt(L, revision - 1, revision - 1, false, scratchMemo)
+  pointAt(L, head, head, false, scratchMemo)
+  pointAt(L, head + 1, head + 1, false, scratchMemo)
   return ownFromRead(L)
 }
 
@@ -1403,10 +1404,13 @@ export function verifyHistoryLedger(ledger, options) {
   }
   const mismatches = []
   let checked = 0
+  // Keep one call-local memo for scratch replays across the whole verify call,
+  // separate from `L.cache.derivedApprovals` so cached-vs-scratch checks stay independent.
+  const scratchMemo = new Map()
   for (let r = 0; r <= L.head; r++) {
     for (const knownAt of r === L.head ? [r] : [r, L.head]) {
       const cached = pointAt(L, r, knownAt, true)
-      const scratch = pointAt(L, r, knownAt, false)
+      const scratch = pointAt(L, r, knownAt, false, scratchMemo)
       checked++
       if (JSON.stringify(cached) !== JSON.stringify(scratch)) mismatches.push({ revision: r, knownAt })
     }
