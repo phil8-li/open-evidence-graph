@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -1479,16 +1479,16 @@ test('EG-A1-08: direct regression and countable cache tests covering every 0.4 b
         const v = await h.verify()
         assert.equal(v.ok, true)
         assert.equal(parses, 11, `verify() must bypass prefix cache and parse all 11 records (got ${parses})`)
+        // Replacing the file with an identical-byte copy at a new inode invalidates the handle cache.
+        copyFileSync(f1, f2)
+        renameSync(f2, f1)
+        parses = 0
+        const afterInodeSwap = await h.load()
+        assert.equal(afterInodeSwap.sequence, 10)
+        assert.equal(parses, 11, `new inode with identical bytes must bypass prefix cache (got ${parses})`)
       } finally {
         JSON.parse = origParse
       }
-      // Replacing the file at the same path with a different inode invalidates the handle cache.
-      const hOther = await createLedgerFile(f2, graph([alt('p', [], { version: '99' })]))
-      await hOther.append([ch(upd('p', '99', '100'))], { expectedSequence: 0 })
-      renameSync(f2, f1)
-      const reloaded = await h.load()
-      assert.equal(reloaded.sequence, 1)
-      assert.equal(reconstructAsOf(reloaded.ledger, 1).snapshot.nodes[0].version, '100')
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
