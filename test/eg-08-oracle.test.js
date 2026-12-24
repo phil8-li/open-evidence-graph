@@ -446,7 +446,7 @@ function checkAlternatives(graph, changes, label) {
         ? []
         : a.unsatisfiedGroups.length > 0
           ? a.unsatisfiedGroups.flatMap((gi) => node.groups[gi].inputs)
-          : !graph.complete && !d.updates.includes(a.id) && !d.deleted.has(a.id) && node.version !== null
+          : !graph.complete && !d.updates.includes(a.id) && !d.deleted.has(a.id)
             ? uniqueInputs(node)
             : []
     assert.equal(

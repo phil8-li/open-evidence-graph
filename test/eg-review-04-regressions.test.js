@@ -339,13 +339,32 @@ test('EG-R1-01/02/03 witness oracle: 300 seeded multi-group graphs obey causal w
         const genuine =
           changedSet.has(a.id) ||
           n.state === 'deleted' ||
-          n.lineage === 'unresolved' ||
-          n.version === null
+          n.lineage === 'unresolved'
         assert.ok(genuine, `graph #${i} ${a.id}: orphan root with via=null, origin=null, reasons=${JSON.stringify(a.reasons)}`)
       }
     }
   }
   assert.ok(checkedEntries > 500)
+})
+
+test('EG-A1-03: incomplete-manifest node of unknown version with satisfied group still reports disturbed input as origin/reasons', () => {
+  // Case P3: p observed @1, q observed @2, fact (version null) = any-of(p@1, q@1), para = all-of(fact).
+  const g = graph(
+    [
+      alt('p', [], { evidence: 'observed' }),
+      alt('q', [], { version: '2', evidence: 'observed' }),
+      alt('fact', [any('p', 'q')], { version: null }),
+      alt('para', [all('fact')]),
+    ],
+    { complete: false },
+  )
+  const r = evaluateAlternatives(g)
+  const byId = new Map(r.affected.map((a) => [a.id, a]))
+  assert.equal(byId.get('fact').via, null)
+  assert.deepEqual(byId.get('fact').origin, { kind: 'staleEdge', from: 'q' })
+  assert.deepEqual(byId.get('fact').reasons, ['staleEdge'])
+  assert.deepEqual(byId.get('fact').unsatisfiedGroups, [])
+  assert.deepEqual(byId.get('para').origin, { kind: 'unknownVersionEdge', from: 'fact' })
 })
 
 test('EG-OPUS-01: corrections never turn an old reverify or observed coverage into an approval nobody gave', () => {
