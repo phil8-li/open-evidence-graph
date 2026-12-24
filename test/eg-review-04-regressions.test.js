@@ -897,6 +897,84 @@ test('EG-A1-04: computeLedgerDigest never returns an unchecked stored headDigest
   assert.equal(verifyHistoryLedger(forgedGrown).ok, false)
 })
 
+test('EG-A1-06: key-order-independent comparison for observed and approved across replay and re-append', () => {
+  const sortKeys = (x) =>
+    Array.isArray(x)
+      ? x.map(sortKeys)
+      : x !== null && typeof x === 'object'
+        ? Object.fromEntries(Object.keys(x).sort().map((k) => [k, sortKeys(x[k])]))
+        : x
+
+  // 1. P2: stored ledger with sorted keys keeps `observed` and certifies ['a', 'b'].
+  let l = createHistoryLedger(
+    graph([alt('a', [], { evidence: 'observed' }), alt('b', [all('a')])], { complete: false }),
+    { integrity: true },
+  )
+  l = appendHistory(l, [{ type: 'coverage', complete: false, evidence: [{ id: 'b', evidence: 'observed' }] }])
+  const sorted = sortKeys(json(l))
+  assert.deepEqual(reconstructAsOf(l, 1).impact.fresh, ['a', 'b'])
+  assert.deepEqual(reconstructAsOf(sorted, 1).impact.fresh, ['a', 'b'])
+  assert.equal(
+    verifyHistoryLedger(sorted, { expectedDigest: computeLedgerDigest(l), expectedHead: 1 }).ok,
+    true,
+  )
+
+  // 2. Stored ledger with explicit sorted-key `observed` (even if future default omits it) keeps `observed`.
+  const explicitObserved = sortKeys({
+    ...json(l),
+    events: [
+      {
+        revision: 1,
+        type: 'coverage',
+        complete: false,
+        evidence: [{ id: 'b', evidence: 'observed' }],
+        observed: [
+          {
+            id: 'b',
+            version: '1',
+            generation: 0,
+            groups: [{ mode: 'all-of', inputs: [{ id: 'a', consumedVersion: '1' }] }],
+          },
+        ],
+      },
+    ],
+  })
+  delete explicitObserved.integrity
+  assert.deepEqual(reconstructAsOf(explicitObserved, 1).impact.fresh, ['a', 'b'])
+
+  // 3. Re-appending stored `reverify` (with sorted-key `approved`) and `coverage` (with sorted-key `observed`) succeeds.
+  const base2 = createHistoryLedger(
+    graph([alt('a', [], { evidence: 'observed' }), alt('b', [all('a')])], { complete: false }),
+  )
+  const reappendedCov = appendHistory(base2, [
+    sortKeys({
+      type: 'coverage',
+      complete: false,
+      evidence: [{ id: 'b', evidence: 'observed' }],
+      observed: [
+        {
+          id: 'b',
+          version: '1',
+          generation: 0,
+          groups: [{ mode: 'all-of', inputs: [{ id: 'a', consumedVersion: '1' }] }],
+        },
+      ],
+    }),
+  ])
+  assert.deepEqual(reconstructAsOf(reappendedCov, 1).impact.fresh, ['a', 'b'])
+
+  const base3 = createHistoryLedger(graph([alt('page'), alt('approval', [all('page')])]))
+  const reappendedRev = appendHistory(base3, [
+    ch(upd('page', '1', '2')),
+    sortKeys({
+      type: 'reverify',
+      id: 'approval',
+      approved: [{ id: 'page', consumedVersion: '2', consumedGeneration: 0 }],
+    }),
+  ])
+  assert.deepEqual(reconstructAsOf(reappendedRev, 2).impact.fresh, ['page', 'approval'])
+})
+
 test('EG-OPUS-05: preserveConfirmedAbsences carries confirmed removals across coverage complete:false', () => {
   const base = graph([
     alt('gone'),
