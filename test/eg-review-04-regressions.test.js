@@ -1652,3 +1652,130 @@ test('EG-A2-01: interleaved reverify/coverage and corrections memoize derived va
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('EG-A2-02: strictApprovals indexes edges added by declare and rewire within one replay batch (both shapes)', () => {
+  for (const shape of ['alternatives', 'versioned']) {
+    const mkNode = (id, withDep) =>
+      shape === 'alternatives'
+        ? alt(id, withDep ? [all('page')] : [])
+        : ver(id, withDep ? [edge('page')] : [])
+    const rewireEv =
+      shape === 'alternatives'
+        ? { type: 'rewire', id: 'approval', groups: [all('page')] }
+        : { type: 'rewire', id: 'approval', inputs: [edge('page')] }
+    const cases = [
+      ['declare', [mkNode('page', false), mkNode('x', false)], { type: 'declare', nodes: [mkNode('approval', true)] }],
+      ['rewire', [mkNode('page', false), mkNode('x', false), mkNode('approval', false)], rewireEv],
+    ]
+    for (const [kind, baseNodes, addDepEvent] of cases) {
+      const base = createHistoryLedger(graph(baseNodes), { shape, strictApprovals: true })
+      // Event 1 lazily builds `ws.edgesByInput`; event 2 adds the edge via declare/rewire;
+      // events 3 & 4 revert `page` 1 -> 2 -> 1 in the same replay batch.
+      const ledger = appendHistory(base, [
+        ch(upd('x', '1', '2')),
+        addDepEvent,
+        ch(upd('page', '1', '2')),
+        ch(upd('page', '2', '1')),
+      ])
+      for (const [label, candidate] of [
+        ['kept', ledger],
+        ['json', json(ledger)],
+      ]) {
+        const pt = reconstructAsOf(candidate, 4)
+        assert.ok(
+          pt.impact.affected.includes('approval'),
+          `${shape}/${kind}/${label}: approval must stay affected after 1->2->1 reversion`,
+        )
+        assert.ok(
+          pt.impact.approvalInvalidated.includes('approval'),
+          `${shape}/${kind}/${label}: approval must carry approvalInvalidated`,
+        )
+        const appNode = pt.snapshot.nodes.find((n) => n.id === 'approval')
+        const pageEdge =
+          shape === 'alternatives' ? appNode.groups[0].inputs[0] : appNode.inputs[0]
+        assert.equal(pageEdge.lapsed, true, `${shape}/${kind}/${label}: edge to page must be lapsed`)
+        if (shape === 'alternatives') {
+          assert.deepEqual(pt.impact.fresh, ['page', 'x'])
+        } else {
+          const vRes = validateSnapshot(pt.snapshot, [])
+          const appEntry = vRes.affected.find((a) => a.id === 'approval')
+          assert.ok(appEntry !== undefined && appEntry.approvalInvalidated === true)
+        }
+      }
+    }
+  }
+})
+
+test('EG-A2-02: replacement reverify derives at its correction sourceKnownAt and memoizes per (revision, sourceKnownAt)', () => {
+  // 1. Replacement reverify at rev 2 created by correction at rev 4 after rev 3 corrected rev 1,
+  // followed by a later correction of rev 1 at rev 5 back to '2'.
+  // At knownAt=4, rev 2 approved p@3 (NOT p@2 from viewOf(L, 2)).
+  let repLedger = createHistoryLedger(graph([alt('p'), alt('q'), alt('app', [all('p')])]))
+  repLedger = appendHistory(repLedger, [
+    ch(upd('p', '1', '2')), // rev 1
+    ch(upd('q', '1', '2')), // rev 2
+    { type: 'correction', corrects: 1, replacement: ch(upd('p', '1', '3')) }, // rev 3
+    { type: 'correction', corrects: 2, replacement: { type: 'reverify', id: 'app' } }, // rev 4 (approves p@3)
+    { type: 'correction', corrects: 1, replacement: ch(upd('p', '1', '2')) }, // rev 5
+  ])
+  for (const [label, candidate] of [
+    ['kept', repLedger],
+    ['json', json(repLedger)],
+  ]) {
+    for (const targetRev of [2, 5]) {
+      const pt = reconstructAsOf(candidate, targetRev, { knownAt: 5 })
+      const pNode = pt.snapshot.nodes.find((n) => n.id === 'p')
+      const appNode = pt.snapshot.nodes.find((n) => n.id === 'app')
+      assert.equal(pNode.version, '2', `${label}/rev ${targetRev}: p must be '2'`)
+      assert.equal(
+        appNode.groups[0].inputs[0].consumedVersion,
+        '3',
+        `${label}/rev ${targetRev}: replacement reverify must derive p@3 at sourceKnownAt=4, not p@2 at revision=2`,
+      )
+      assert.deepEqual(pt.impact.fresh, ['p', 'q'], `${label}/rev ${targetRev}: app must not get false clearance`)
+    }
+  }
+  assert.equal(verifyHistoryLedger(repLedger).ok, true)
+
+  // 2. Same revision (rev 2) read under two different sourceKnownAt values (2 and 4)
+  // on ONE kept ledger in both orders. If the derived memo key omits sourceKnownAt,
+  // the second read reuses the first read's derived approval and falsely clears `app`.
+  let keyLedger = createHistoryLedger(graph([alt('p'), alt('app', [all('p')])]))
+  keyLedger = appendHistory(keyLedger, [
+    ch(upd('p', '1', '2')), // rev 1
+    { type: 'reverify', id: 'app' }, // rev 2 (sourceKnownAt=2 -> approves p@2)
+    { type: 'correction', corrects: 1, replacement: ch(upd('p', '1', '3')) }, // rev 3
+    { type: 'correction', corrects: 2, replacement: { type: 'reverify', id: 'app' } }, // rev 4 (sourceKnownAt=4 -> approves p@3)
+    { type: 'correction', corrects: 1, replacement: ch(upd('p', '1', '2')) }, // rev 5
+  ])
+
+  const checkBothViews = (candidate, order, label) => {
+    const readView = (knownAt) => reconstructAsOf(candidate, 2, { knownAt })
+    const results = new Map()
+    for (const k of order) results.set(k, readView(k))
+
+    const at3 = results.get(3)
+    assert.equal(at3.snapshot.nodes.find((n) => n.id === 'p').version, '3', `${label} knownAt=3 p`)
+    assert.equal(
+      at3.snapshot.nodes.find((n) => n.id === 'app').groups[0].inputs[0].consumedVersion,
+      '2',
+      `${label} knownAt=3: rev 2 at sourceKnownAt=2 must keep consumedVersion '2'`,
+    )
+    assert.deepEqual(at3.impact.fresh, ['p'], `${label} knownAt=3: app must be stale`)
+
+    const at5 = results.get(5)
+    assert.equal(at5.snapshot.nodes.find((n) => n.id === 'p').version, '2', `${label} knownAt=5 p`)
+    assert.equal(
+      at5.snapshot.nodes.find((n) => n.id === 'app').groups[0].inputs[0].consumedVersion,
+      '3',
+      `${label} knownAt=5: rev 2 at sourceKnownAt=4 must keep consumedVersion '3'`,
+    )
+    assert.deepEqual(at5.impact.fresh, ['p'], `${label} knownAt=5: app must be stale`)
+  }
+
+  checkBothViews(keyLedger, [3, 5], 'kept[3->5]')
+  checkBothViews(keyLedger, [5, 3], 'kept[5->3]')
+  checkBothViews(json(keyLedger), [3, 5], 'json[3->5]')
+  checkBothViews(json(keyLedger), [5, 3], 'json[5->3]')
+  assert.equal(verifyHistoryLedger(keyLedger).ok, true)
+})
