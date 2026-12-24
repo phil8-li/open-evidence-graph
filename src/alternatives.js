@@ -881,8 +881,7 @@ export function evaluateAlternatives(graph, changes = []) {
       !observedNow.has(id) &&
       !changedSet.has(id) &&
       !deletedSet.has(id) &&
-      !unresolvedSet.has(id) &&
-      versions.get(id) !== null
+      !unresolvedSet.has(id)
     ) {
       for (const g of groups) {
         for (const inp of g.inputs) {
