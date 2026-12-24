@@ -34,7 +34,7 @@ An explorer under `demo/` shows all of it in a browser, locally. It can also edi
 
 - It does not decide. Every result is evidence for a human or a calling system. Nothing it returns authorizes an action.
 - It does not fetch, watch files, or call a network. Input is JSON you give it; output is JSON.
-- It does not guess. An incomplete manifest certifies nothing beyond the nodes that carry their own evidence. A missing node is never assumed deleted. A version label is never taken as proof that content is unchanged.
+- It does not guess. An incomplete manifest certifies nothing beyond the nodes that carry their own evidence. A missing node is never assumed deleted. A version label is never taken as proof that content is unchanged: proposed reversions stay flagged, and with `strictApprovals: true` applied reversions (`1 -> 2 -> 1`) stay lapsed until `reverifyInputs` or `rewireInputs` (without `strictApprovals`, only the latest version is stored per edge, so an applied reversion clears the stale edge).
 - It does not store anything. A history ledger is a value you keep.
 - It has no runtime dependencies.
 
@@ -48,4 +48,4 @@ An explorer under `demo/` shows all of it in a browser, locally. It can also edi
 
 ## Status
 
-Version `0.3.0`, tickets EG-01 to EG-16. MIT licensed. The package is marked `private` so it cannot be published by accident; nothing is on a registry. See the [handoff](HANDOFF.md) for the current state and limits, and the [roadmap](ROADMAP.md) for open tickets.
+Version `0.4.0`, tickets EG-01 to EG-16 plus long-lived host hardening. MIT licensed. The package is marked `private` so it cannot be published by accident; nothing is on a registry. See the [handoff](HANDOFF.md) for the current state and limits, and the [roadmap](ROADMAP.md) for open tickets.

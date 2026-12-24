@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.4.0 — unreleased
+
+Not tagged, not published. Long-lived host hardening from two independent reviews of `0.3.0`. Steps to upgrade and rollback notes are in [docs/MIGRATION.md](docs/MIGRATION.md#03-to-04-long-lived-host-hardening).
+
+### Fixed
+
+- **Corrections no longer fabricate approvals or `observed` certificates (EG-OPUS-01).** `reverify` events now record the exact `approved` input versions and generations at append time, and `coverage` events with `evidence: 'observed'` record the `observed` version, generation, and dependency list. When an earlier event is corrected, replaying the old `reverify` writes the recorded values (leaving a changed input stale or restored) and replaying the old `coverage` drops `'observed'` when the node no longer matches. Legacy 0.3 stored events without those records read conservatively after an earlier correction.
+- **Causal witnesses in `evaluateAlternatives` and `validateSnapshot` (EG-R1-01, EG-OPUS-03, EG-R1-02, EG-R1-03, EG-OPUS-08).**
+  - A disturbed edge inside a *satisfied* `any-of` group no longer hijacks `via`, `origin`, `reasons`, `deletedUpstream`, or tombstone `affected` membership when the node is affected by a different unsatisfied group.
+  - Every `provenInvalid: true` entry now traces `via` exclusively through `provenInvalid: true` predecessors (fixing both dangling-reference vs. update ties on complete manifests and unconfirmed vs. confirmed tombstone ties on incomplete manifests).
+  - Unresolved cycles now seed source SCC members (iterative Kosaraju, O(V + E)) before downstream nodes, eliminating orphan `via: null, origin: null` roots on incomplete manifests and disconnected roots on reverse-ordered cycles.
+- **Single-read, no-aliasing, and strict top-level ledger validation (EG-OPUS-09, EG-R1-07, EG-R1-06).** `migrateHistoryLedger` reads a `history@2` ledger's top fields once; `appendHistory(deserialized, [])`, `replayCorrections(deserialized, [])`, and `migrateHistoryLedger(deserializedV2)` return frozen copies that share no structure with mutable caller inputs; unknown top-level ledger keys are rejected with `invalid ledger`.
+- **Append latency at 2,000–4,000 nodes and 5,000–10,000 events (EG-R1-04, EG-OPUS-07).** Pinned head snapshot and LRU checkpoint eviction in `src/history.js`, skipped wasted intermediate checkpoints during long replays, eliminated redundant `cloneJson`/`Object.defineProperty` overhead and O(N) `deepFreeze` on appends, and added a handle-local SHA-256 verified prefix cache + incremental delta scan in `open-evidence-graph/ledger-file`. Single-event appends dropped from 280–1,658 ms to 32–162 ms at 2k/5k and 57–114 ms at 4k/10k on Node 24.
+- **Explorer preview (`demo/`):** clicking `#edit-complete` while a typed edit in `#edit-version` or `#edit-approved-*` is still pending now flushes the typed edit instead of discarding it (EG-R1-05); `demo/preview.js` matches exact declared whitespace node IDs before trimming and reports missing `formerGroups` dependencies in `problemOf` before `perform` throws (EG-R1-08).
+
+### Added
+
+- **`strictApprovals: true` opt-in and edge `lapsed: true` tracking (EG-OPUS-02).** On a snapshot or `createHistoryLedger(baseline, { strictApprovals: true })`, any known version change (`update`, or `regainVisibility` at a different version) marks approvals targeting that node as `lapsed: true` (including edges remembered on tombstones), so a later reversion (`1 -> 2 -> 1`, or `1 -> 2 -> loseVisibility -> regainVisibility(1)`) never silently reinstates an approval until `reverifyInputs` or `rewireInputs`. Clean `loseVisibility -> regainVisibility` at an unchanged version keeps its approval.
+- **Browser-safe chained SHA-256 ledger integrity (EG-OPUS-04, EG-R1-06).** New export `computeLedgerDigest(ledger)` (pure-JS FIPS 180-4 SHA-256 in `src/digest.js`, zero `node:*` imports), opt-in `createHistoryLedger(baseline, { integrity: true })`, and `verifyHistoryLedger(ledger, { expectedDigest?, expectedHead? })` to detect changed events, removed events, swapped pairs, and baseline edits on deserialized ledgers.
+- **`preserveConfirmedAbsences: true` opt-in on `coverage` events (EG-OPUS-05).** Carries `evidence: 'confirmedAbsent'` onto existing confirmed tombstones when transitioning from `complete: true` to `complete: false`.
+
 ## 0.3.0 — unreleased
 
 Not tagged, not published. Steps to upgrade are in [docs/MIGRATION.md](docs/MIGRATION.md#02-to-03-dependencies-of-a-node-that-comes-back-eg-14b).

@@ -77,7 +77,22 @@ ledger-file: open + load (51 records): 16.30 ms | head revision 50
 ledger-file: verify (51 prefixes, 101 views): 412.25 ms | ok=true
 ~~~
 
-Commit latency (~28 ms/commit on this local SSD) is dominated by real `fsync` calls (lock metadata `fsync` plus record `fsync` per commit). Opening and verifying 51 records takes 16.30 ms; each `append` re-scans the file under the exclusive lock so corruption or torn tails introduced externally are caught before any new bytes are written.
+Commit latency (~28 ms/commit on this local SSD) is dominated by real `fsync` calls (lock metadata `fsync` plus record `fsync` per commit). Opening and verifying 51 records takes 16.30 ms; since 0.4, an open `LedgerFileHandle` caches its SHA-256 verified prefix and scans only newly appended bytes (falling back to a full scan from byte 0 if any prefix byte changes), keeping single-event appends well under 250 ms even at 4,000 nodes and 10,000 events.
+
+## Version 0.4 (long-lived host scale: 2k/5k and 4k/10k)
+
+macOS `darwin` `arm64`, Node.js `v24.22.3`, 2026-12-24, solo run on a host-shaped alternatives graph (`p0`, `p1`, and `N - 2` derived `all-of` consumers) after 5,000 and 10,000 single-node update events:
+
+| Operation | 2,000 nodes / 5,000 events | 4,000 nodes / 10,000 events |
+| --- | --- | --- |
+| `appendHistory` (warm, median of 15) | 59.35 ms | 68.05 ms |
+| `appendHistory` after reading 20 historical revisions (cache-evicted) | 32.27 ms | 67.01 ms |
+| `appendHistory(JSON.parse(serialized), [event])` | 162.07 ms | 114.38 ms |
+| `reconstructAsOf(ledger, head)` (median of 7) | 29.11 ms | 48.78 ms |
+| `evaluateAlternatives(headSnapshot)` (median of 7) | 23.88 ms | 34.48 ms |
+| `ledger-file` `handle.append([event])` (median of 5, fsynced) | 67.44 ms | 57.05 ms |
+
+Host guidance: keep the frozen `HistoryLedger` object returned by `appendHistory` (or reuse the `LedgerFileHandle`) across user actions rather than re-parsing stored JSON on every click. `verifyHistoryLedger` intentionally replays every revision from the baseline without cache, so its cost is O(R^2) in revision count plus O(R * (V + E)) evaluations — run it on load or audit, not on every append.
 
 ## Two-prototype experiment
 

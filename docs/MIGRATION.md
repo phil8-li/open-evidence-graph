@@ -7,9 +7,62 @@
 | `0.1.0` | tag `v0.1.0` at `597447f` | EG-01..EG-04 |
 | `0.1.0` (unreleased) | `c232beb` on `main`, no tag | EG-05..EG-07 were merged without a version bump |
 | `0.2.0` | `3ec04fd` on `main`, no tag | EG-05..EG-13 |
-| `0.3.0` | not tagged yet | EG-14b, EG-14, EG-15 |
+| `0.3.0` | `7717a3a` | EG-14b, EG-14, EG-15, EG-16 |
+| `0.4.0` | not tagged yet | Long-lived host hardening (correction-safe reverify/coverage, causal witnesses, `strictApprovals`, browser-safe ledger integrity, `preserveConfirmedAbsences`, append performance, explorer preview fixes) |
 
 `package.json` said `0.1.0` both at the tag and two commits later, with five more exports. `0.2.0` ends that ambiguity: the tag `v0.1.0` stays where it is, no history is rewritten, and everything after it is `0.2.0`. A maintainer creates the tag `v0.2.0` at release.
+
+## 0.3 to 0.4: long-lived host hardening
+
+### Defect fixes that change output (on by default)
+
+1. **Correction-safe `reverify` and `coverage` (`observed`).**
+   - Stored `reverify` events now include `approved: [{ id, consumedVersion, consumedGeneration }]`, recorded at append time. Stored `coverage` events with `evidence: 'observed'` include `observed: [{ id, version, generation, inputs | groups }]`.
+   - When an earlier event is corrected, replaying the old `reverify` writes the recorded approvals (so a corrected input stays stale or restored instead of silently approving an unreviewed version) and replaying the old `coverage` drops `'observed'` when the node's state no longer matches.
+   - **Stored 0.3 ledgers without `approved` / `observed`:** still load without migration. Views with no earlier correction replay identically to 0.3; views where an earlier revision was corrected read conservatively (old `reverify` does not refresh edges; old `'observed'` is dropped).
+   - **Re-appending stored events:** stripping `{ revision, ...event }` still works; `appendHistory` validates caller-supplied `approved`/`observed` against the live state at append time and rejects forged or mismatched values with `invalid event`.
+2. **Causal witnesses in `evaluateAlternatives` and `validateSnapshot`.**
+   - In `evaluateAlternatives`, a disturbed edge in a *satisfied* `any-of` group no longer hijacks `via`, `origin`, `reasons` (`deletedInput`, `danglingReference`, `staleEdge`, `unknownVersionEdge`, `restoredInput`), `deletedUpstream`, or tombstone `affected` membership when the node is affected by a different unsatisfied group. This applies to both lifecycle-aware and 0.1-shaped multi-group calls (for single-group nodes or satisfied-free nodes, output is unchanged).
+   - In both `evaluateAlternatives` and `validateSnapshot`, every `provenInvalid: true` entry now traces `via` exclusively through `provenInvalid: true` predecessors.
+   - In `evaluateAlternatives`, unresolved cycles seed source SCC members before nodes downstream of the cycle, eliminating orphan `via: null, origin: null` roots on incomplete manifests and disconnected roots on reverse-ordered cycles.
+3. **Strict ledger top-level keys and no-aliasing.** Unknown top-level keys on a stored ledger now throw `invalid ledger`. `appendHistory(deserialized, [])`, `replayCorrections(deserialized, [])`, and `migrateHistoryLedger(deserializedV2)` now return frozen copies rather than the caller's mutable object reference.
+
+### Opt-in additions (off by default)
+
+- **`strictApprovals: true`** on a snapshot or `createHistoryLedger(baseline, { strictApprovals: true })`: any known version change (`update`, or `regainVisibility` at a different version) marks approvals targeting that node as `lapsed: true` (including `formerInputs`/`formerGroups` on tombstones), so a version reversion (`1 -> 2 -> 1`) stays stale (`approvalInvalidated: true`) until `reverifyInputs` or `rewireInputs`. Clean `loseVisibility -> regainVisibility` at an unchanged version keeps its approval.
+- **Browser-safe ledger integrity:** new export `computeLedgerDigest(ledger)`, opt-in `createHistoryLedger(baseline, { integrity: true })`, and `verifyHistoryLedger(ledger, { expectedDigest?, expectedHead? })`. Store `{ head: ledger.events.length, digest: computeLedgerDigest(ledger) }` apart from the ledger JSON and pass both on reload to detect any changed event, removed event, swapped pair, or baseline edit.
+- **`preserveConfirmedAbsences: true`** on a `coverage` event: carries `evidence: 'confirmedAbsent'` onto existing tombstones when transitioning from `complete: true` to `complete: false` (alternatively, put `evidence: 'confirmedAbsent'` directly on every confirmed `delete` change even while `complete: true`).
+
+### Reserved keys added in 0.4
+
+| Key | Where | Accepted values | Otherwise |
+| --- | --- | --- | --- |
+| `strictApprovals` | graph | absent, `false`, `true` | `invalid graph` |
+| `lapsed` | edge | absent, `false`, `true` | `invalid edge` |
+| `integrity` | stored `history@2` ledger | absent, `{ algorithm: 'sha256', baselineDigest, headDigest, eventDigests }` | `invalid ledger` |
+| `approved` | `reverify` event | absent, or matching `RecordedApproval[]` | `invalid event` / `invalid ledger` |
+| `observed` | `coverage` event | absent, or matching `RecordedObservation[]` | `invalid event` / `invalid ledger` |
+| `preserveConfirmedAbsences` | `coverage` event | absent, `false`, `true` | `invalid event` / `invalid ledger` |
+
+### Rollback (0.4 to 0.3)
+
+- If you have **not** enabled `strictApprovals`, `integrity`, or `preserveConfirmedAbsences`: snapshots are wire-compatible with 0.3. For stored `history@2` ledgers written by 0.4 that contain `reverify` or `coverage` events, strip `approved` from stored `reverify` events and `observed` from stored `coverage` events (and inside `correction.replacement`) before passing the JSON back to 0.3, because 0.3 rejects unknown event keys with `invalid ledger`.
+- If you enabled `strictApprovals` or `integrity`, strip `strictApprovals` from snapshots, `lapsed` from edges, and `integrity` from ledgers before rolling back to 0.3 (noting that rolling back re-exposes the applied-reversion and correction-replay defects).
+
+### Old assertions that changed (0.4)
+
+These assertions in this repository pinned the old defective behavior. Nothing else in earlier test files changed.
+
+| File, test | Before | After |
+| --- | --- | --- |
+| `test/eg-08-oracle.test.js`, `oracleAlternatives` & `checkAlternatives` | pulled tombstones into `affected` and expected `deletedInput`/`danglingReference` in `reasons` even when the input belonged only to a *satisfied* `any-of` group | checks inputs in unsatisfied groups (or all inputs on an incomplete unobserved node with no unsatisfied group) |
+| `test/eg-13-history.test.js`, helper `fromScratch` | replayed `reverify` after an earlier correction by re-approving whatever version existed in the corrected timeline | applies recorded `e.approved` when present |
+| `test/eg-13-history.test.js`, test title at line 536 | `"tampering is detected, never trusted"` | `"malformed or unreplayable ledgers are rejected"` (honest scope for default `verifyHistoryLedger` without `integrity`/`expectedDigest`) |
+| `test/eg-11-demo.test.js`, `as-recorded and as-corrected views` | `corrected.explanation.status === 'fresh'` for `billing` in `correction` scenario | `'possible'` (revision 2 re-verified `dedupe` against `raw-events@2`, which is now stale against `raw-events@1` after revision 1 is corrected) |
+
+### Fixtures
+
+[`test/eg-review-04-regressions.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-review-04-regressions.test.js) and the added check in [`scripts/browser-check.mjs`](https://github.com/phil8-li/open-evidence-graph/blob/main/scripts/browser-check.mjs).
 
 ## 0.2 to 0.3: dependencies of a node that comes back (EG-14b)
 

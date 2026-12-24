@@ -9,6 +9,7 @@ import {
   applyChanges,
   applyDeletion,
   compareHistoryPoints,
+  computeLedgerDigest,
   createHistoryLedger,
   evaluateAlternatives,
   explainImpact,
@@ -383,6 +384,7 @@ test('R1-05: no API reads a property of its input twice', () => {
     compareHistoryPoints: [compareHistoryPoints, grown, { revision: 1, knownAt: 2 }, { revision: 6 }],
     replayCorrections: [replayCorrections, grown, [{ corrects: 5, replacement: null, reason: 'r', label: 'l' }]],
     verifyHistoryLedger: [verifyHistoryLedger, grown],
+    computeLedgerDigest: [computeLedgerDigest, grown],
     'migrateHistoryLedger v1': [migrateHistoryLedger, old],
     'migrateHistoryLedger v2': [migrateHistoryLedger, grown],
   }

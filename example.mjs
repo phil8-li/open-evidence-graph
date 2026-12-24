@@ -6,6 +6,7 @@ import {
   applyChanges,
   applyDeletion,
   compareHistoryPoints,
+  computeLedgerDigest,
   createHistoryLedger,
   evaluateAlternatives,
   explainImpact,
@@ -16,6 +17,7 @@ import {
   reverifyInputs,
   rewireInputs,
   validateSnapshot,
+  verifyHistoryLedger,
 } from './index.js'
 import { createLedgerFile, inspectLedgerFile, openLedgerFile } from './ledger-file.js'
 
@@ -254,3 +256,19 @@ try {
 } finally {
   rmSync(tmpDir, { recursive: true, force: true })
 }
+
+// 11. Long-lived host hardening (0.4.0): strictApprovals, browser-safe SHA-256
+// ledger integrity, and preserveConfirmedAbsences on incomplete coverage.
+let hardLedger = createHistoryLedger(strictGraph, { strictApprovals: true, integrity: true })
+hardLedger = appendHistory(hardLedger, [
+  { type: 'change', changes: [{ scope: 'demo', id: 'primaryFeed', from: '1', to: '2' }] },
+  { type: 'change', changes: [{ scope: 'demo', id: 'primaryFeed', from: '2', to: '1' }] },
+])
+const trustedDigest = computeLedgerDigest(hardLedger)
+console.log('strictApprovals + integrity:', {
+  approvalInvalidatedAfterReversion: reconstructAsOf(hardLedger, 2).impact.approvalInvalidated,
+  digestOk: verifyHistoryLedger(JSON.parse(JSON.stringify(hardLedger)), {
+    expectedDigest: trustedDigest,
+    expectedHead: 2,
+  }).ok,
+})

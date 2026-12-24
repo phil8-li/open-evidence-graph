@@ -381,7 +381,11 @@ test('EG-11: as-recorded and as-corrected views, comparison and replay match the
   assert.equal(recorded.history.knownAt, 3)
   assert.equal(corrected.history.knownAt, 5)
   assert.equal(recorded.explanation.status, 'invalid')
-  assert.equal(corrected.explanation.status, 'fresh')
+  // Revision 2 re-verified `dedupe` against `raw-events@2`; once revision 1 is
+  // corrected to `reference-data`, `raw-events` stays at `1`, so `dedupe`
+  // (and `billing` downstream) is no longer proven invalid but still `possible`
+  // until the stale approval is voided or re-verified.
+  assert.equal(corrected.explanation.status, 'possible')
   assert.deepEqual(recorded.history.appliedCorrections, [])
   assert.deepEqual(
     corrected.history.appliedCorrections.map((item) => [item.revision, item.corrects, item.voided]),

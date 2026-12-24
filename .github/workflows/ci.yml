@@ -76,6 +76,7 @@ jobs:
             applyChanges,
             applyDeletion,
             compareHistoryPoints,
+            computeLedgerDigest,
             createHistoryLedger,
             evaluateAlternatives,
             explainImpact,
@@ -250,6 +251,26 @@ jobs:
           const verification = verifyHistoryLedger(replay.ledger)
           assert.equal(verification.ok, true)
 
+          // 0.4.0: strictApprovals, chained SHA-256 integrity, preserveConfirmedAbsences, correction-safe reverify.
+          let strictLedger = createHistoryLedger(agraph, { strictApprovals: true, integrity: true })
+          strictLedger = appendHistory(strictLedger, [
+            { type: 'change', changes: [{ scope: 'demo', id: 'p', from: '1', to: '2' }] },
+            { type: 'change', changes: [{ scope: 'demo', id: 'p', from: '2', to: '1' }] },
+          ])
+          assert.equal(evaluateAlternatives(reconstructAsOf(strictLedger, 2).snapshot).staleEdges[0].lapsed, true)
+          const strictDigest = computeLedgerDigest(strictLedger)
+          const strictVerify = verifyHistoryLedger(JSON.parse(JSON.stringify(strictLedger)), {
+            expectedDigest: strictDigest,
+            expectedHead: 2,
+          })
+          assert.equal(strictVerify.ok, true)
+          assert.equal(strictVerify.integrityOk, true)
+          strictLedger = appendHistory(strictLedger, [
+            { type: 'change', changes: [{ scope: 'demo', id: 'p', kind: 'delete', from: '1' }] },
+            { type: 'coverage', complete: false, preserveConfirmedAbsences: true },
+          ])
+          assert.equal(reconstructAsOf(strictLedger, 4).snapshot.nodes[0].evidence, 'confirmedAbsent')
+
           // EG-14b: a derived node that comes back is never a source.
           const stored = JSON.stringify(applyChanges(vgraph, [{ scope: 'demo', id: 'plot', kind: 'delete', from: '1' }]))
           const again = applyChanges(JSON.parse(stored), [{ scope: 'demo', id: 'plot', kind: 'restore', to: '1' }])
@@ -418,6 +439,8 @@ jobs:
               `export const ht3: HistoryComparison = ${JSON.stringify(comparison)}`,
               `export const ht4: CorrectionReplay = ${JSON.stringify(replay)}`,
               `export const ht5: HistoryVerification = ${JSON.stringify(verification)}`,
+              `export const ht6: HistoryLedger = ${JSON.stringify(strictLedger)}`,
+              `export const ht7: HistoryVerification = ${JSON.stringify(strictVerify)}`,
               `export const lft1: LedgerFileState = ${JSON.stringify(lfState)}`,
               `export const lft2: LedgerCommitResult = ${JSON.stringify(lfCommit)}`,
               `export const lft3: LedgerCommitResult = ${JSON.stringify(lfDup)}`,
@@ -491,6 +514,7 @@ jobs:
             applyChanges,
             applyDeletion,
             compareHistoryPoints,
+            computeLedgerDigest,
             createHistoryLedger,
             evaluateAlternatives,
             explainImpact,
@@ -673,11 +697,12 @@ jobs:
             { type: 'coverage', complete: false },
             { type: 'correction', corrects: 1, replacement: null, reason: 'mistake' },
           ]
-          const ledger: HistoryLedger = appendHistory(createHistoryLedger(lag, { checkpointInterval: 8, shape: undefined }), events)
+          const ledger: HistoryLedger = appendHistory(createHistoryLedger(lag, { checkpointInterval: 8, shape: undefined, strictApprovals: true, integrity: true }), events)
           const fresh: string[] | null = reconstructAsOf(ledger, 0, { knownAt: undefined }).impact.fresh
           const restoredIds: string[] = compareHistoryPoints(ledger, 0, { revision: 1, knownAt: 1 }).nodes.restored
           const changed: boolean | undefined = replayCorrections(ledger, [{ corrects: 1, replacement: null }]).revisions[0]?.changed
-          const ok: boolean = verifyHistoryLedger(ledger).ok
+          const digest: string = computeLedgerDigest(ledger)
+          const ok: boolean = verifyHistoryLedger(ledger, { expectedDigest: digest, expectedHead: undefined }).ok
           // EG-14b types
           const remembered: Tombstone = { scope: 'demo', id: 'gone', state: 'deleted', deletedFromVersion: '1', formerInputs: [{ id: 'a', consumedVersion: '1' }], formerGroups: undefined }
           // @ts-expect-error a tombstone has no lineage state: a missing record says it

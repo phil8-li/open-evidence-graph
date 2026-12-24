@@ -68,6 +68,8 @@ export type StaleEdge = {
   readonly consumedVersion: string
   readonly currentVersion: string
   readonly status: 'stale'
+  /** Present and `true` when an earlier approval lapsed under `strictApprovals`. */
+  readonly lapsed?: true
 }
 
 export type UnknownVersionEdge = {
@@ -303,6 +305,7 @@ export function explainImpact(
 export type LegacySnapshotPolicy = {
   readonly danglingReferences?: 'reject' | undefined
   readonly lifecycle?: false | undefined
+  readonly strictApprovals?: false | undefined
   /** A node that carries a lifecycle field makes the call lifecycle-aware. */
   readonly nodes: readonly LegacyNodeShape[]
 }
@@ -453,6 +456,8 @@ export type LifecycleGraph = {
   readonly danglingReferences?: DanglingReferencePolicy | undefined
   /** `true` asks for lifecycle-aware results even with no tombstone present. */
   readonly lifecycle?: boolean | undefined
+  /** `true` lapses earlier approvals on any known version change until `reverifyInputs` or `rewireInputs`. */
+  readonly strictApprovals?: boolean | undefined
   readonly nodes: readonly ((GraphNode & LiveNodeState) | Tombstone)[]
 }
 
@@ -470,6 +475,8 @@ export type LifecycleVersionedGraph = {
   readonly danglingReferences?: DanglingReferencePolicy | undefined
   /** `true` asks for lifecycle-aware results even with no tombstone present. */
   readonly lifecycle?: boolean | undefined
+  /** `true` lapses earlier approvals on any known version change until `reverifyInputs` or `rewireInputs`. */
+  readonly strictApprovals?: boolean | undefined
   readonly nodes: readonly (LifecycleVersionedGraphNode | Tombstone)[]
 }
 
@@ -491,6 +498,8 @@ export type LifecycleAlternativeGraph = {
   readonly danglingReferences?: DanglingReferencePolicy | undefined
   /** `true` asks for lifecycle-aware results even with no tombstone present. */
   readonly lifecycle?: boolean | undefined
+  /** `true` lapses earlier approvals on any known version change until `reverifyInputs` or `rewireInputs`. */
+  readonly strictApprovals?: boolean | undefined
   readonly nodes: readonly (LifecycleAlternativeGraphNode | Tombstone)[]
 }
 
@@ -916,6 +925,8 @@ export type RestoredInputEdge = {
 export type VersionedLifecycleInput = VersionedInput & {
   /** Generation of the input this edge was approved against. Absent means 0. */
   readonly consumedGeneration?: number | undefined
+  /** `true` when an earlier approval lapsed under `strictApprovals` and has not yet been re-verified. */
+  readonly lapsed?: boolean | undefined
 }
 
 /**
@@ -984,15 +995,36 @@ export function rewireInputs(graph: LifecycleGraph, request: RewireRequest): Lif
 
 export type HistorySnapshot = LifecycleGraph | LifecycleVersionedGraph | LifecycleAlternativeGraph
 
+/** One input approval recorded on a stored `reverify` event at append time. */
+export type RecordedApproval = {
+  readonly id: string
+  readonly consumedVersion: string
+  readonly consumedGeneration: number
+}
+
+/** One node state recorded on a stored `coverage` event for an `'observed'` statement. */
+export type RecordedObservation = {
+  readonly id: string
+  readonly version: string
+  readonly generation: number
+  readonly inputs?: readonly (string | VersionedLifecycleInput)[] | undefined
+  readonly groups?: readonly LifecycleDependencyGroup[] | undefined
+}
+
 /** An event that changes the state of the snapshot. */
 export type HistoryStateEventInput =
   /** Apply changes to node versions and lifecycle state. */
   | { readonly type: 'change'; readonly changes: readonly GraphChange[]; readonly label?: string | undefined }
-  /** A consumer was re-verified against its current inputs. */
+  /**
+   * A consumer was re-verified against its current inputs. The ledger records
+   * `approved` at append time so an earlier correction never turns the event
+   * into an approval of a version nobody reviewed.
+   */
   | {
       readonly type: 'reverify'
       readonly id: string
       readonly inputs?: readonly string[] | undefined
+      readonly approved?: readonly RecordedApproval[] | undefined
       readonly label?: string | undefined
     }
   /** New nodes were declared. Their ids must be unused. */
@@ -1012,7 +1044,10 @@ export type HistoryStateEventInput =
   /**
    * The manifest became complete or incomplete, or single nodes were observed,
    * lost, or confirmed absent (EG-14). `evidence: null` withdraws a statement.
-   * An item takes no other key than `id` and `evidence`.
+   * An item takes no other key than `id` and `evidence`. Set
+   * `preserveConfirmedAbsences: true` when transitioning from `complete: true`
+   * to `complete: false` to carry `evidence: 'confirmedAbsent'` onto existing
+   * confirmed tombstones.
    */
   | {
       readonly type: 'coverage'
@@ -1020,6 +1055,8 @@ export type HistoryStateEventInput =
       readonly evidence?:
         | readonly { readonly id: string; readonly evidence: NodeEvidence | AbsenceEvidence | null }[]
         | undefined
+      readonly observed?: readonly RecordedObservation[] | undefined
+      readonly preserveConfirmedAbsences?: boolean | undefined
       readonly label?: string | undefined
     }
 
@@ -1048,6 +1085,14 @@ export type HistoryMigrationEvent = {
 
 export type HistoryEvent = (HistoryEventInput | HistoryMigrationEvent) & { readonly revision: number }
 
+/** Opt-in chained SHA-256 digests over baseline and every stored event. */
+export type HistoryIntegrity = {
+  readonly algorithm: 'sha256'
+  readonly baselineDigest: string
+  readonly headDigest: string
+  readonly eventDigests: readonly string[]
+}
+
 /** Plain frozen JSON. Revision 0 is the baseline; event `n` produces revision `n`. */
 export type HistoryLedger = {
   readonly format: 'open-evidence-graph/history@2'
@@ -1055,6 +1100,8 @@ export type HistoryLedger = {
   readonly shape: 'standard' | 'versioned' | 'alternatives'
   readonly baseline: HistorySnapshot
   readonly events: readonly HistoryEvent[]
+  /** Present when created with `{ integrity: true }`. Verified by `verifyHistoryLedger`. */
+  readonly integrity?: HistoryIntegrity | undefined
 }
 
 /** A ledger stored by 0.2. Every history function but `migrateHistoryLedger` refuses it. */
@@ -1081,6 +1128,10 @@ export type HistoryLedgerOptions = {
   readonly checkpointInterval?: number | undefined
   /** Needed only when the baseline declares no edge yet. Default then: `versioned`. */
   readonly shape?: 'standard' | 'versioned' | 'alternatives' | undefined
+  /** When `true`, sets `strictApprovals: true` on the baseline so version reversions never silently reinstate lapsed approvals. */
+  readonly strictApprovals?: boolean | undefined
+  /** When `true`, maintains a browser-safe chained SHA-256 `integrity` record verified by `verifyHistoryLedger`. */
+  readonly integrity?: boolean | undefined
 }
 
 export function createHistoryLedger(
@@ -1218,16 +1269,41 @@ export function replayCorrections(
   corrections: readonly Omit<HistoryCorrectionInput, 'type'>[],
 ): CorrectionReplay
 
+export type HistoryVerificationOptions = {
+  /** Trusted head digest previously obtained from `computeLedgerDigest(ledger)`. */
+  readonly expectedDigest?: string | undefined
+  /** Trusted head revision count stored apart from the ledger JSON. */
+  readonly expectedHead?: number | undefined
+}
+
 export type HistoryVerification = {
   readonly ok: boolean
   /** Number of (revision, knownAt) views compared. */
   readonly checked: number
   readonly mismatches: { readonly revision: number; readonly knownAt: number }[]
+  /** Computed chained SHA-256 head digest. Present when `ledger.integrity` or verification options are used. */
+  readonly digest?: string
+  /** `true` when the integrity chain and any supplied expected digest/head match. Present with `digest`. */
+  readonly integrityOk?: boolean
 }
 
 /**
- * Compare the checkpointed reconstruction of every revision, as recorded and
- * as corrected, with a full replay from the baseline. Equality is exact:
- * the serialized snapshots must be identical.
+ * Compute the deterministic, browser-safe chained SHA-256 head digest over a
+ * ledger's baseline and every stored event in revision order. Store
+ * `(head, digest)` apart and pass it to `verifyHistoryLedger` on reload to
+ * detect changed events, removed events, swapped pairs, or baseline edits.
  */
-export function verifyHistoryLedger(ledger: HistoryLedger): HistoryVerification
+export function computeLedgerDigest(ledger: HistoryLedger): string
+
+/**
+ * Compare the checkpointed reconstruction of every revision, as recorded and
+ * as corrected, with a full replay from the baseline. Without `ledger.integrity`
+ * or `options`, this checks schema, event validity, and cache-vs-scratch
+ * reconstruction consistency only. Pass `{ expectedDigest, expectedHead }`
+ * and/or create the ledger with `{ integrity: true }` to detect altered,
+ * removed, or swapped events on a deserialized ledger.
+ */
+export function verifyHistoryLedger(
+  ledger: HistoryLedger,
+  options?: HistoryVerificationOptions | undefined,
+): HistoryVerification
