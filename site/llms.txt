@@ -1,0 +1,39 @@
+# Open Evidence Graph
+
+> Open Evidence Graph by Phil Li (Haoyang Li, phil8-li) is an open-source, MIT-licensed, zero-dependency JavaScript and TypeScript library for Node.js 22.12+ and browsers that traces which derived artifacts need review when versioned inputs change, are deleted, or return.
+
+Version 0.4.0 (MIT, `private: true`, unreleased on `main` — install from GitHub checkout or `npm pack` tarball; not published to npm). 249 passing tests (2026-12-25), 0 runtime dependencies, Node.js >=22.12.0 and modern browsers.
+
+Note on GitHub Pages: canonical URLs below target `https://phil8-li.github.io/open-evidence-graph/` (pending GitHub Pages enablement; all docs and demos also run locally via `node demo/serve.mjs`).
+
+## Start here
+
+- [Homepage Markdown mirror](https://phil8-li.github.io/open-evidence-graph/index.md): capabilities, verified install, minimal code example, compatibility matrix, and limitations.
+- [Comparison and FAQ (Markdown)](https://phil8-li.github.io/open-evidence-graph/compare/index.md): comparison against generic graph libraries and build/data DAG tools plus 8 Q&As.
+- [Complete single-file Markdown docs](https://phil8-li.github.io/open-evidence-graph/llms-full.txt): combined `index.md` and `compare/index.md` for coding agents and answer engines.
+- [Interactive Evidence Graph Explorer](https://phil8-li.github.io/open-evidence-graph/demo/): plain-ESM graph and list explorer with scenarios, as-of revision scrubber, and Edit-a-copy live preview.
+
+## Verified install (not on npm)
+
+```sh
+git clone https://github.com/phil8-li/open-evidence-graph.git
+cd open-evidence-graph
+npm test
+npm pack
+npm install /absolute/path/to/open-evidence-graph-0.4.0.tgz
+```
+
+## Project references
+
+- [README and quick start](https://github.com/phil8-li/open-evidence-graph#readme)
+- [About](https://github.com/phil8-li/open-evidence-graph/blob/main/docs/ABOUT.md)
+- [Requirements](https://github.com/phil8-li/open-evidence-graph/blob/main/docs/REQUIREMENTS.md)
+- [Architecture and reuse assessment](https://github.com/phil8-li/open-evidence-graph/blob/main/docs/ARCHITECTURE.md)
+- [Benchmarks](https://github.com/phil8-li/open-evidence-graph/blob/main/docs/BENCHMARKS.md)
+- [Testing](https://github.com/phil8-li/open-evidence-graph/blob/main/docs/TESTING.md)
+- [Migration](https://github.com/phil8-li/open-evidence-graph/blob/main/docs/MIGRATION.md)
+- [Roadmap](https://github.com/phil8-li/open-evidence-graph/blob/main/docs/ROADMAP.md)
+- [Explorer guide (demo/README.md)](https://github.com/phil8-li/open-evidence-graph/blob/main/demo/README.md)
+- [Contributor contract (AGENTS.md)](https://github.com/phil8-li/open-evidence-graph/blob/main/AGENTS.md)
+- [Issues](https://github.com/phil8-li/open-evidence-graph/issues)
+- [MIT License](https://github.com/phil8-li/open-evidence-graph/blob/main/LICENSE)

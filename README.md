@@ -6,16 +6,18 @@ Data teams refresh reports after a dataset update. Build engineers identify down
 
 ## Run locally
 
-Node.js 22.12 or later. Zero runtime dependencies. No accounts, paid APIs, or model calls. The `private` npm flag prevents accidental registry publication.
+Node.js 22.12 or later. Zero runtime dependencies. No accounts, paid APIs, or model calls. The `"private": true` npm flag prevents accidental registry publication (version `0.4.0` is unreleased on `main`).
 
 ~~~sh
+git clone https://github.com/phil8-li/open-evidence-graph.git
+cd open-evidence-graph
 npm test
 node example.mjs
-node demo/serve.mjs     # explorer at http://127.0.0.1:4173/
+node demo/serve.mjs     # explorer at http://127.0.0.1:4173/demo/
 npm pack
 ~~~
 
-Install the resulting tarball in a separate ESM project with `npm install /absolute/path/to/open-evidence-graph-0.4.0.tgz`. Import using the package name. No npm registry availability is implied.
+Install the resulting tarball in a separate ESM project with `npm install /absolute/path/to/open-evidence-graph-0.4.0.tgz`. Import using the package name. No npm registry availability is implied. A static documentation and landing site is staged in `site/` targeting `https://phil8-li.github.io/open-evidence-graph/` once GitHub Pages is enabled.
 
 ~~~js
 import { applyChanges, evaluateAlternatives, impact, reverifyInputs, rewireInputs, validateSnapshot } from 'open-evidence-graph'
@@ -136,6 +138,31 @@ result.uncertifiedNodes // -> ['dark']
 - EG-05 (`validateSnapshot`), EG-06 (`evaluateAlternatives`), and EG-07 (`iterateCausalPaths`, `explainImpact`, `DEFAULT_EXPLAIN_LIMITS`) are additive named exports from `'open-evidence-graph'`.
 - **EG-08..EG-13:** every `{ scope, id, from, to }` call to `impact`, `validateSnapshot`, `explainImpact`, or `iterateCausalPaths` returns a result deep-equal to the previous release (for the 0.4 causal-witness and cycle-seed fixes in `evaluateAlternatives`, see [docs/MIGRATION.md](docs/MIGRATION.md)). Lifecycle fields appear only when a call uses a tombstone, a change `kind`, a `generation` field, `lineage`, `evidence`, `lifecycle: true`, or `danglingReferences: 'report'`. `kind`, `state`, `generation`, `restoration`, `consumedGeneration`, `lifecycle`, and `danglingReferences` are now reserved keys. Details, the version and tag history, and old-snapshot fixtures: [docs/MIGRATION.md](docs/MIGRATION.md).
 
-## Start contributing
+## Maturity and limitations
 
-Read [AGENTS.md](https://github.com/phil8-li/open-evidence-graph/blob/main/AGENTS.md), [handoff](docs/HANDOFF.md), [requirements](docs/REQUIREMENTS.md), [architecture](docs/ARCHITECTURE.md), [testing](docs/TESTING.md), [benchmarks](docs/BENCHMARKS.md), [migration](docs/MIGRATION.md) and [roadmap](docs/ROADMAP.md). Changes are listed in the [changelog](CHANGELOG.md). See the [API declarations](index.d.ts). [MIT](LICENSE).
+Version `0.4.0` (unreleased and untagged on `main`; `v0.1.0` tagged; EG-01 through EG-16 plus 0.4 long-lived host hardening implemented; `"private": true`, verified 2026-12-25 with 249 passing tests and 0 runtime dependencies).
+
+- Pure JSON evidence computation: does not watch files, fetch remote inputs, run tasks, or authorize actions.
+- Standard 0.1 snapshot shape (`inputs: string[]`) does not persist edge approvals across calls; use versioned or alternatives shapes when approvals must persist.
+- Without `strictApprovals: true`, reverting `1 -> 2 -> 1` clears a stale edge because only the latest version is stored per edge; opt into `strictApprovals: true` to keep reversions lapsed until `reverifyInputs`.
+- Ungrounded cyclic feedback loops stay flagged as `unresolvedCycle` in `evaluateAlternatives` even with zero changes.
+- `open-evidence-graph/ledger-file` targets local POSIX filesystems only (not NFS/SMB/FUSE, not disks that lie about `fsync`, not multi-host writers); whole-record truncation at an exact frame boundary requires external `(sequence, headHash)` storage to detect.
+- `verifyHistoryLedger` replays from baseline without cache (`O(R^2)` in revisions); run it on load or audit and use `computeLedgerDigest` with `(expectedHead, expectedDigest)` for fast reload integrity checks.
+
+## Documentation map
+
+| Document | Purpose |
+| --- | --- |
+| [docs/ABOUT.md](docs/ABOUT.md) | Problem statement, scope, and non-goals |
+| [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md) | Ticket contracts EG-01 through EG-16 |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Semantics, boundaries, and reuse assessment |
+| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | 20k-node chain, ledger-file, and 2k/5k & 4k/10k host-scale runs |
+| [docs/TESTING.md](docs/TESTING.md) | Test suites and browser verification |
+| [docs/MIGRATION.md](docs/MIGRATION.md) | 0.1 -> 0.4 compatibility and migration notes |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | Completed and planned work |
+| [docs/HANDOFF.md](docs/HANDOFF.md) | Maintainer handoff notes |
+| [demo/README.md](demo/README.md) | Interactive Evidence Graph Explorer guide |
+| [CHANGELOG.md](CHANGELOG.md) | Release history |
+| [index.d.ts](index.d.ts) | Core TypeScript declarations |
+| [AGENTS.md](https://github.com/phil8-li/open-evidence-graph/blob/main/AGENTS.md) | Contributor contract |
+| [LICENSE](LICENSE) | MIT license |

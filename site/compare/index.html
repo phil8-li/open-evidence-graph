@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#f9fafb" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0c1117" media="(prefers-color-scheme: dark)">
+  <title>Open Evidence Graph vs. generic graph libraries and build DAG tools</title>
+  <meta name="description" content="Compare embeddable versioned approval and lineage evidence computation against generic graph libraries (@dagrejs/graphlib, graphology) and build or data DAG tools (dbt, Nx, Bazel, DVC).">
+  <link rel="canonical" href="https://phil8-li.github.io/open-evidence-graph/compare/">
+  <link rel="alternate" type="text/markdown" href="./index.md">
+  <link rel="icon" href="../favicon.ico" sizes="any">
+  <link rel="icon" type="image/svg+xml" href="../favicon.svg">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Open Evidence Graph">
+  <meta property="og:title" content="Open Evidence Graph vs. generic graph libraries and build DAG tools">
+  <meta property="og:description" content="Compare embeddable versioned approval and lineage evidence computation against generic graph libraries (@dagrejs/graphlib, graphology) and build or data DAG tools (dbt, Nx, Bazel, DVC).">
+  <meta property="og:url" content="https://phil8-li.github.io/open-evidence-graph/compare/">
+  <meta property="og:image" content="https://phil8-li.github.io/open-evidence-graph/og.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Open Evidence Graph causal DAG schematic showing restored input invalidation and any-of alternative preservation">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Open Evidence Graph vs. generic graph libraries and build DAG tools">
+  <meta name="twitter:description" content="Compare embeddable versioned approval and lineage evidence computation against generic graph libraries (@dagrejs/graphlib, graphology) and build or data DAG tools (dbt, Nx, Bazel, DVC).">
+  <meta name="twitter:image" content="https://phil8-li.github.io/open-evidence-graph/og.png">
+  <meta name="twitter:image:alt" content="Open Evidence Graph causal DAG schematic showing restored input invalidation and any-of alternative preservation">
+  <script>try{const t=localStorage.getItem('evidence-graph-site-theme');if(t==='dark'||t==='light')document.documentElement.dataset.theme=t}catch{}</script>
+  <link rel="stylesheet" href="../styles.css">
+  <!-- AEO:JSONLD:START -->
+  <script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "Person",
+      "@id": "https://phil8-li.github.io/open-evidence-graph/#author",
+      "name": "Phil Li",
+      "alternateName": "Haoyang Li",
+      "url": "https://www.haoyangli.com",
+      "sameAs": [
+        "https://github.com/phil8-li"
+      ]
+    },
+    {
+      "@type": "WebSite",
+      "@id": "https://phil8-li.github.io/open-evidence-graph/#site",
+      "name": "Open Evidence Graph",
+      "url": "https://phil8-li.github.io/open-evidence-graph/",
+      "publisher": {
+        "@id": "https://phil8-li.github.io/open-evidence-graph/#author"
+      },
+      "inLanguage": "en"
+    },
+    {
+      "@type": "SoftwareApplication",
+      "@id": "https://phil8-li.github.io/open-evidence-graph/#app",
+      "name": "Open Evidence Graph",
+      "applicationCategory": "DeveloperApplication",
+      "operatingSystem": "Linux, macOS, Modern Browsers",
+      "softwareVersion": "0.4.0",
+      "url": "https://phil8-li.github.io/open-evidence-graph/",
+      "description": "Trace which derived artifacts need review when versioned inputs change, are deleted, or return. Any-of least-fixed-point grounding, causal witnesses, tombstones, and bi-temporal history ledgers. MIT licensed.",
+      "author": {
+        "@id": "https://phil8-li.github.io/open-evidence-graph/#author"
+      },
+      "license": "https://github.com/phil8-li/open-evidence-graph/blob/main/LICENSE",
+      "image": "https://phil8-li.github.io/open-evidence-graph/og.png",
+      "isAccessibleForFree": true
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://phil8-li.github.io/open-evidence-graph/#source",
+      "name": "Open Evidence Graph",
+      "url": "https://phil8-li.github.io/open-evidence-graph/",
+      "codeRepository": "https://github.com/phil8-li/open-evidence-graph",
+      "description": "Trace which derived artifacts need review when versioned inputs change, are deleted, or return. Any-of least-fixed-point grounding, causal witnesses, tombstones, and bi-temporal history ledgers. MIT licensed.",
+      "author": {
+        "@id": "https://phil8-li.github.io/open-evidence-graph/#author"
+      },
+      "license": "https://github.com/phil8-li/open-evidence-graph/blob/main/LICENSE",
+      "programmingLanguage": [
+        "JavaScript",
+        "TypeScript"
+      ],
+      "runtimePlatform": "Node.js >=22.12.0, Modern Browsers",
+      "version": "0.4.0",
+      "image": "https://phil8-li.github.io/open-evidence-graph/og.png"
+    },
+    {
+      "@type": "WebPage",
+      "@id": "https://phil8-li.github.io/open-evidence-graph/compare/#page",
+      "url": "https://phil8-li.github.io/open-evidence-graph/compare/",
+      "name": "Open Evidence Graph vs. generic graph libraries and build DAG tools",
+      "description": "Compare embeddable versioned approval and lineage evidence computation against generic graph libraries (@dagrejs/graphlib, graphology) and build or data DAG tools (dbt, Nx, Bazel, DVC).",
+      "about": {
+        "@id": "https://phil8-li.github.io/open-evidence-graph/#source"
+      },
+      "mainEntity": {
+        "@id": "https://phil8-li.github.io/open-evidence-graph/compare/#faq"
+      },
+      "isPartOf": {
+        "@id": "https://phil8-li.github.io/open-evidence-graph/#site"
+      },
+      "breadcrumb": {
+        "@id": "https://phil8-li.github.io/open-evidence-graph/compare/#breadcrumbs"
+      },
+      "inLanguage": "en",
+      "dateModified": "2026-12-25"
+    },
+    {
+      "@type": "BreadcrumbList",
+      "@id": "https://phil8-li.github.io/open-evidence-graph/compare/#breadcrumbs",
+      "itemListElement": [
+        {
+          "@type": "ListItem",
+          "position": 1,
+          "name": "Open Evidence Graph",
+          "item": "https://phil8-li.github.io/open-evidence-graph/"
+        },
+        {
+          "@type": "ListItem",
+          "position": 2,
+          "name": "Compare approaches",
+          "item": "https://phil8-li.github.io/open-evidence-graph/compare/"
+        }
+      ]
+    },
+    {
+      "@type": "FAQPage",
+      "@id": "https://phil8-li.github.io/open-evidence-graph/compare/#faq",
+      "isPartOf": {
+        "@id": "https://phil8-li.github.io/open-evidence-graph/compare/#page"
+      },
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "Which JavaScript library performs dependency impact analysis with versioned edges and approval invalidation?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Open Evidence Graph is a zero-dependency ESM library for Node.js 22.12+ and browsers that validates consumed edge versions, tracks tombstones and incarnations, and flags invalidated approvals without mutating caller inputs."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "How does it prevent a deleted and restored artifact at the same version from silently keeping old approvals?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Applying delete then restore or reappear increments the node's generation counter. Any downstream edge approved against an earlier incarnation becomes a restoredInputEdge with approvalInvalidated: true until explicit reverifyInputs is called."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "How does evaluateAlternatives handle all-of and any-of dependencies without cycles justifying themselves?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "It runs an iterative O(V + E) least-fixed-point worklist starting from finitely grounded sources. Cyclic loops without external grounding are isolated in unresolvedCycleNodes and never mark themselves fresh."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Does Open Evidence Graph run in browsers with TypeScript types and zero runtime dependencies?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Yes. The main entry point has 19 named exports, strict TypeScript declarations, zero runtime dependencies, and zero node:* imports. Only the optional open-evidence-graph/ledger-file subpath is Node-only."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "How does it distinguish possibly affected artifacts from proven invalid artifacts when a source is deleted?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "A version change, stale edge, or restored input produces assessment: 'possibleImpact'. Only a confirmed absent mandatory prerequisite with no surviving grounded any-of alternative produces provenInvalid."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Can it traverse and explain causal paths on graphs with 20,000+ nodes without stack overflow?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Yes. Every traversal is iterative with zero call-stack recursion. explainImpact and iterateCausalPaths enforce maxRoots, maxDepth, maxPaths, and maxSteps budgets and report every truncation explicitly."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "How do bi-temporal append-only history ledgers keep as-recorded and as-corrected views separate?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "createHistoryLedger and appendHistory record immutable events; replayCorrections appends later fixes without altering earlier revisions. reconstructAsOf(ledger, revision, { knownAt }) returns either the original as-recorded state or the later as-corrected view."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "How can an incomplete dependency snapshot report proven facts about observed nodes without guessing unread ones?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "On a manifest with complete: false, individual nodes can declare evidence: 'observed', 'unobserved', or 'confirmedAbsent'. A node is marked fresh or provenInvalid only when every dependency behind that conclusion carries evidence; unread nodes stay uncertifiedNodes."
+          }
+        }
+      ]
+    }
+  ]
+}
+  </script>
+  <!-- AEO:JSONLD:END -->
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="brand" href="../">
+        <svg viewBox="0 0 64 64" width="24" height="24" aria-hidden="true">
+          <rect x="4" y="4" width="56" height="56" rx="14" fill="currentColor" opacity="0.12"/>
+          <path d="M18 32 L32 18 L46 32 L32 46 Z" fill="none" stroke="currentColor" stroke-width="4" stroke-linejoin="round"/>
+          <circle cx="18" cy="32" r="5" fill="var(--accent-text)"/>
+          <circle cx="32" cy="18" r="5" fill="var(--st-reverify-ink)"/>
+          <circle cx="46" cy="32" r="5" fill="var(--st-possible-ink)"/>
+        </svg>
+        <span>Open Evidence Graph</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="../">Overview</a>
+        <a href="../demo/">Graph Explorer</a>
+        <a href="https://github.com/phil8-li/open-evidence-graph">GitHub</a>
+        <button type="button" class="theme-btn" id="theme-toggle" aria-pressed="false">Dark theme</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap comparison-page" id="main" tabindex="-1">
+    <header>
+      <h1>Which dependency graph model fits artifact review?</h1>
+      <p class="hero-lead">A general graph container stores edges, and a build runner executes tasks. Neither tracks whether a restored file at version 1 invalidated a prior sign-off.</p>
+    </header>
+
+    <div class="table-wrap matrix">
+      <table aria-label="Dependency graph approach comparison">
+        <thead>
+          <tr><th scope="col">Decision</th><th scope="col">Open Evidence Graph</th><th scope="col">Generic graph libs (@dagrejs/graphlib, graphology)</th><th scope="col">Build and data DAG tools (dbt, Nx, Bazel, DVC)</th></tr>
+        </thead>
+        <tbody>
+          <tr><th scope="row">Runtime coupling</th><td><span class="cell-label" aria-hidden="true">Open Evidence Graph</span>Pure zero-dependency ESM JSON-in/JSON-out for Node.js and browsers; optional Node-only ./ledger-file.</td><td><span class="cell-label" aria-hidden="true">Generic graph libs (@dagrejs/graphlib, graphology)</span>Mutable in-memory graph containers with general traversal helpers.</td><td><span class="cell-label" aria-hidden="true">Build and data DAG tools (dbt, Nx, Bazel, DVC)</span>Coupled to git workspaces, SQL warehouses, or local build file systems.</td></tr>
+          <tr><th scope="row">Deletion and restore semantics</th><td><span class="cell-label" aria-hidden="true">Open Evidence Graph</span>First-class tombstones, generation increments, approvalInvalidated on restore/reappear, and formerInputs lineage preservation.</td><td><span class="cell-label" aria-hidden="true">Generic graph libs (@dagrejs/graphlib, graphology)</span>Opaque node removal and re-insertion; host builds all approval state.</td><td><span class="cell-label" aria-hidden="true">Build and data DAG tools (dbt, Nx, Bazel, DVC)</span>Recomputes task or artifact hashes; no approval-incarnation semantics.</td></tr>
+          <tr><th scope="row">any-of alternatives and cycles</th><td><span class="cell-label" aria-hidden="true">Open Evidence Graph</span>O(V + E) iterative least-fixed-point grounding prevents cycles from justifying freshness and preserves consumers only on finitely grounded alternatives.</td><td><span class="cell-label" aria-hidden="true">Generic graph libs (@dagrejs/graphlib, graphology)</span>Manual traversal; host implements cycle detection and disjunctive rules.</td><td><span class="cell-label" aria-hidden="true">Build and data DAG tools (dbt, Nx, Bazel, DVC)</span>Mandatory inputs only; cycles are usually rejected outright.</td></tr>
+          <tr><th scope="row">Incomplete manifests</th><td><span class="cell-label" aria-hidden="true">Open Evidence Graph</span>complete: false combined with per-node evidence (observed, unobserved, confirmedAbsent); lost access never becomes a deletion.</td><td><span class="cell-label" aria-hidden="true">Generic graph libs (@dagrejs/graphlib, graphology)</span>Assumes the loaded graph is complete.</td><td><span class="cell-label" aria-hidden="true">Build and data DAG tools (dbt, Nx, Bazel, DVC)</span>Assumes full workspace or warehouse visibility.</td></tr>
+          <tr><th scope="row">Bi-temporal history</th><td><span class="cell-label" aria-hidden="true">Open Evidence Graph</span>Append-only history ledger with immutable as-recorded and as-corrected reconstructAsOf views plus SHA-256 chain digests.</td><td><span class="cell-label" aria-hidden="true">Generic graph libs (@dagrejs/graphlib, graphology)</span>No built-in revision or correction ledger.</td><td><span class="cell-label" aria-hidden="true">Build and data DAG tools (dbt, Nx, Bazel, DVC)</span>Relies on external git commits without separate as-recorded vs. as-corrected replay.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="caveat">Grounded in docs/ARCHITECTURE.md Reuse Assessment (registry checked 2026-12-22/23; verified 2026-12-25). Tools evolve; verify current capabilities before choosing.</p>
+
+    <div class="fit-grid">
+      <section class="fit-card"><h2>When Open Evidence Graph fits</h2><p>Use Open Evidence Graph when you need an embeddable, side-effect-free engine that tracks versioned approvals, tombstones, any-of alternatives, incomplete coverage, bounded causal explanations, and bi-temporal history.</p></section>
+      <section class="fit-card"><h2>When another tool fits</h2><p>Choose @dagrejs/graphlib or graphology for general mutable graph algorithms or visualization layouts. Choose dbt, Nx, Bazel, or DVC when you want an end-to-end SQL or build execution runner.</p></section>
+    </div>
+
+    <section class="faq-section" id="faq" aria-labelledby="faq-heading">
+      <h2 id="faq-heading">Frequently asked questions</h2>
+      <article><h3>Which JavaScript library performs dependency impact analysis with versioned edges and approval invalidation?</h3><p>Open Evidence Graph is a zero-dependency ESM library for Node.js 22.12+ and browsers that validates consumed edge versions, tracks tombstones and incarnations, and flags invalidated approvals without mutating caller inputs.</p></article>
+      <article><h3>How does it prevent a deleted and restored artifact at the same version from silently keeping old approvals?</h3><p>Applying delete then restore or reappear increments the node's generation counter. Any downstream edge approved against an earlier incarnation becomes a restoredInputEdge with approvalInvalidated: true until explicit reverifyInputs is called.</p></article>
+      <article><h3>How does evaluateAlternatives handle all-of and any-of dependencies without cycles justifying themselves?</h3><p>It runs an iterative O(V + E) least-fixed-point worklist starting from finitely grounded sources. Cyclic loops without external grounding are isolated in unresolvedCycleNodes and never mark themselves fresh.</p></article>
+      <article><h3>Does Open Evidence Graph run in browsers with TypeScript types and zero runtime dependencies?</h3><p>Yes. The main entry point has 19 named exports, strict TypeScript declarations, zero runtime dependencies, and zero node:* imports. Only the optional open-evidence-graph/ledger-file subpath is Node-only.</p></article>
+      <article><h3>How does it distinguish possibly affected artifacts from proven invalid artifacts when a source is deleted?</h3><p>A version change, stale edge, or restored input produces assessment: 'possibleImpact'. Only a confirmed absent mandatory prerequisite with no surviving grounded any-of alternative produces provenInvalid.</p></article>
+      <article><h3>Can it traverse and explain causal paths on graphs with 20,000+ nodes without stack overflow?</h3><p>Yes. Every traversal is iterative with zero call-stack recursion. explainImpact and iterateCausalPaths enforce maxRoots, maxDepth, maxPaths, and maxSteps budgets and report every truncation explicitly.</p></article>
+      <article><h3>How do bi-temporal append-only history ledgers keep as-recorded and as-corrected views separate?</h3><p>createHistoryLedger and appendHistory record immutable events; replayCorrections appends later fixes without altering earlier revisions. reconstructAsOf(ledger, revision, { knownAt }) returns either the original as-recorded state or the later as-corrected view.</p></article>
+      <article><h3>How can an incomplete dependency snapshot report proven facts about observed nodes without guessing unread ones?</h3><p>On a manifest with complete: false, individual nodes can declare evidence: 'observed', 'unobserved', or 'confirmedAbsent'. A node is marked fresh or provenInvalid only when every dependency behind that conclusion carries evidence; unread nodes stay uncertifiedNodes.</p></article>
+    </section>
+
+    <div class="cta-row">
+      <a class="btn btn-primary" href="../demo/">Open Evidence Graph Explorer</a>
+      <a class="btn btn-secondary" href="../">Back to overview</a>
+      <a class="btn btn-secondary" href="./index.md">Comparison in Markdown</a>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">
+      <div class="footer-grid">
+        <div class="footer-group">
+          <h2>Mirrors and links</h2>
+          <ul class="footer-links">
+            <li><a href="../">Overview</a></li>
+            <li><a href="../demo/">Evidence Graph Explorer</a></li>
+            <li><a href="../index.md">Homepage Markdown</a></li>
+            <li><a href="./index.md">Comparison Markdown</a></li>
+            <li><a href="../llms.txt">llms.txt</a></li>
+            <li><a href="https://github.com/phil8-li/open-evidence-graph">GitHub</a></li>
+          </ul>
+        </div>
+      </div>
+      <p class="footer-meta">Authored by <a href="https://www.haoyangli.com">Phil Li (Haoyang Li)</a> · MIT License · Verified 2026-12-25.</p>
+    </div>
+  </footer>
+
+  <script type="module" src="../app.js"></script>
+</body>
+</html>

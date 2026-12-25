@@ -1,0 +1,176 @@
+{
+  "name": "Open Evidence Graph",
+  "packageName": "open-evidence-graph",
+  "version": "0.4.0",
+  "license": "MIT",
+  "private": true,
+  "pagesStatus": "pending_pages_enablement",
+  "url": "https://phil8-li.github.io/open-evidence-graph/",
+  "codeRepository": "https://github.com/phil8-li/open-evidence-graph",
+  "owner": {
+    "name": "Phil Li",
+    "alternateName": "Haoyang Li",
+    "githubHandle": "phil8-li",
+    "url": "https://www.haoyangli.com",
+    "sameAs": [
+      "https://github.com/phil8-li"
+    ]
+  },
+  "updatedDate": "2026-12-25",
+  "title": "Open Evidence Graph — Versioned dependency impact, grounding, and history ledgers",
+  "description": "Trace which derived artifacts need review when versioned inputs change, are deleted, or return. Any-of least-fixed-point grounding, causal witnesses, tombstones, and bi-temporal history ledgers. MIT licensed.",
+  "headline": "Trace derived artifact impact without false clearance",
+  "audience": "For data pipeline engineers, build engineers, and audit system builders tracking approvals, deletions, and dependency lineage across versioned artifacts.",
+  "maturity": {
+    "status": "Version 0.4.0 (unreleased and untagged on main; v0.1.0 tagged; EG-01 to EG-16 plus 0.4 long-lived host hardening implemented; private: true, not published to npm).",
+    "verifiedDate": "2026-12-25"
+  },
+  "facts": {
+    "tests": 249,
+    "dependencies": 0,
+    "nodeEngine": ">=22.12.0",
+    "coreExports": 19,
+    "ledgerFileExports": 6,
+    "iterativeChainNodes": 20000,
+    "chainImpactMs": "54.42 ms"
+  },
+  "install": {
+    "note": "Not published to npm (package.json sets private: true; version 0.4.0 is unreleased on main). Clone from GitHub, pack a local tarball, and install it in an ESM project.",
+    "clone": "git clone https://github.com/phil8-li/open-evidence-graph.git\ncd open-evidence-graph\nnpm test",
+    "tarball": "npm pack\nnpm install /absolute/path/to/open-evidence-graph-0.4.0.tgz"
+  },
+  "compatibility": [
+    {
+      "surface": "Node.js 22.12.0, 22.x, 24.x (Ubuntu Linux)",
+      "status": "Verified",
+      "source": "CI workflow (.github/workflows/ci.yml) with strict TypeScript ~5.8.0 NodeNext exactOptionalPropertyTypes"
+    },
+    {
+      "surface": "Node.js 24.x (macOS arm64)",
+      "status": "Verified locally",
+      "source": "npm test 249/249 passing on 2026-12-25; 2k/5k and 4k/10k host-scale benchmarks on Node 24.22.3"
+    },
+    {
+      "surface": "Browsers: Chromium, Firefox, WebKit (core . and demo/)",
+      "status": "Verified on Linux",
+      "source": "Browser CI workflow (.github/workflows/browsers.yml) with Playwright 1.53.0 and axe-core 4.10.3; zero node:* imports enforced"
+    },
+    {
+      "surface": "open-evidence-graph/ledger-file",
+      "status": "Node.js local POSIX filesystem only",
+      "source": "Excluded from browser bundle; uses fsync, canonical-path lock file, and POSIX 0o600 permissions"
+    },
+    {
+      "surface": "Windows",
+      "status": "Untested in CI",
+      "source": "Not in .github/workflows/ci.yml; POSIX lock and 0o600 permission caveats documented"
+    }
+  ],
+  "limitations": [
+    "Does not watch files, fetch remote inputs, execute builds, or authorize actions — pure JSON-in/JSON-out evidence computation.",
+    "Standard snapshot shape (inputs: string[]) does not persist edge approvals across calls; use versioned or alternatives shapes when approvals must persist.",
+    "Without strictApprovals: true, an applied version reversion (1 -> 2 -> 1) clears the stale edge because only the latest version is stored per edge; opt into strictApprovals: true to keep reversions lapsed until reverifyInputs.",
+    "Ungrounded cyclic feedback loops stay flagged as unresolvedCycle in evaluateAlternatives even with zero changes.",
+    "open-evidence-graph/ledger-file targets local POSIX filesystems only (not NFS/SMB/FUSE, not disks that lie about fsync, not multi-host writers; whole-record truncation at an exact frame boundary requires external sequence and headHash checks).",
+    "verifyHistoryLedger replays from baseline without cache (O(R^2) in revisions); run it on load or audit and use computeLedgerDigest with expectedHead and expectedDigest for fast reload integrity checks."
+  ],
+  "queries": [
+    "JavaScript library for dependency impact analysis with versioned edges and approval invalidation",
+    "How to prevent a deleted and restored artifact at the same version from silently keeping old approvals",
+    "How to evaluate all-of and any-of dependency alternatives without cycles justifying themselves",
+    "Zero-dependency TypeScript/ESM evidence graph library for browser and Node.js",
+    "How to distinguish possibly affected artifacts from proven invalid artifacts when a source is deleted",
+    "Iterative non-recursive graph impact traversal and bounded causal path explanation for 20,000+ nodes",
+    "Bi-temporal append-only history ledger in JavaScript with as-recorded and as-corrected views",
+    "How to track partial coverage and per-node evidence in an incomplete dependency snapshot"
+  ],
+  "comparison": {
+    "title": "Open Evidence Graph vs. generic graph libraries and build DAG tools",
+    "description": "Compare embeddable versioned approval and lineage evidence computation against generic graph libraries (@dagrejs/graphlib, graphology) and build or data DAG tools (dbt, Nx, Bazel, DVC).",
+    "headline": "Which dependency graph model fits artifact review?",
+    "intro": "A general graph container stores edges, and a build runner executes tasks. Neither tracks whether a restored file at version 1 invalidated a prior sign-off.",
+    "columns": [
+      "Decision",
+      "Open Evidence Graph",
+      "Generic graph libs (@dagrejs/graphlib, graphology)",
+      "Build and data DAG tools (dbt, Nx, Bazel, DVC)"
+    ],
+    "rows": [
+      [
+        "Runtime coupling",
+        "Pure zero-dependency ESM JSON-in/JSON-out for Node.js and browsers; optional Node-only ./ledger-file.",
+        "Mutable in-memory graph containers with general traversal helpers.",
+        "Coupled to git workspaces, SQL warehouses, or local build file systems."
+      ],
+      [
+        "Deletion and restore semantics",
+        "First-class tombstones, generation increments, approvalInvalidated on restore/reappear, and formerInputs lineage preservation.",
+        "Opaque node removal and re-insertion; host builds all approval state.",
+        "Recomputes task or artifact hashes; no approval-incarnation semantics."
+      ],
+      [
+        "any-of alternatives and cycles",
+        "O(V + E) iterative least-fixed-point grounding prevents cycles from justifying freshness and preserves consumers only on finitely grounded alternatives.",
+        "Manual traversal; host implements cycle detection and disjunctive rules.",
+        "Mandatory inputs only; cycles are usually rejected outright."
+      ],
+      [
+        "Incomplete manifests",
+        "complete: false combined with per-node evidence (observed, unobserved, confirmedAbsent); lost access never becomes a deletion.",
+        "Assumes the loaded graph is complete.",
+        "Assumes full workspace or warehouse visibility."
+      ],
+      [
+        "Bi-temporal history",
+        "Append-only history ledger with immutable as-recorded and as-corrected reconstructAsOf views plus SHA-256 chain digests.",
+        "No built-in revision or correction ledger.",
+        "Relies on external git commits without separate as-recorded vs. as-corrected replay."
+      ]
+    ],
+    "note": "Grounded in docs/ARCHITECTURE.md Reuse Assessment (registry checked 2026-12-22/23; verified 2026-12-25). Tools evolve; verify current capabilities before choosing.",
+    "fit": [
+      [
+        "When Open Evidence Graph fits",
+        "Use Open Evidence Graph when you need an embeddable, side-effect-free engine that tracks versioned approvals, tombstones, any-of alternatives, incomplete coverage, bounded causal explanations, and bi-temporal history."
+      ],
+      [
+        "When another tool fits",
+        "Choose @dagrejs/graphlib or graphology for general mutable graph algorithms or visualization layouts. Choose dbt, Nx, Bazel, or DVC when you want an end-to-end SQL or build execution runner."
+      ]
+    ],
+    "faq": [
+      [
+        "Which JavaScript library performs dependency impact analysis with versioned edges and approval invalidation?",
+        "Open Evidence Graph is a zero-dependency ESM library for Node.js 22.12+ and browsers that validates consumed edge versions, tracks tombstones and incarnations, and flags invalidated approvals without mutating caller inputs."
+      ],
+      [
+        "How does it prevent a deleted and restored artifact at the same version from silently keeping old approvals?",
+        "Applying delete then restore or reappear increments the node's generation counter. Any downstream edge approved against an earlier incarnation becomes a restoredInputEdge with approvalInvalidated: true until explicit reverifyInputs is called."
+      ],
+      [
+        "How does evaluateAlternatives handle all-of and any-of dependencies without cycles justifying themselves?",
+        "It runs an iterative O(V + E) least-fixed-point worklist starting from finitely grounded sources. Cyclic loops without external grounding are isolated in unresolvedCycleNodes and never mark themselves fresh."
+      ],
+      [
+        "Does Open Evidence Graph run in browsers with TypeScript types and zero runtime dependencies?",
+        "Yes. The main entry point has 19 named exports, strict TypeScript declarations, zero runtime dependencies, and zero node:* imports. Only the optional open-evidence-graph/ledger-file subpath is Node-only."
+      ],
+      [
+        "How does it distinguish possibly affected artifacts from proven invalid artifacts when a source is deleted?",
+        "A version change, stale edge, or restored input produces assessment: 'possibleImpact'. Only a confirmed absent mandatory prerequisite with no surviving grounded any-of alternative produces provenInvalid."
+      ],
+      [
+        "Can it traverse and explain causal paths on graphs with 20,000+ nodes without stack overflow?",
+        "Yes. Every traversal is iterative with zero call-stack recursion. explainImpact and iterateCausalPaths enforce maxRoots, maxDepth, maxPaths, and maxSteps budgets and report every truncation explicitly."
+      ],
+      [
+        "How do bi-temporal append-only history ledgers keep as-recorded and as-corrected views separate?",
+        "createHistoryLedger and appendHistory record immutable events; replayCorrections appends later fixes without altering earlier revisions. reconstructAsOf(ledger, revision, { knownAt }) returns either the original as-recorded state or the later as-corrected view."
+      ],
+      [
+        "How can an incomplete dependency snapshot report proven facts about observed nodes without guessing unread ones?",
+        "On a manifest with complete: false, individual nodes can declare evidence: 'observed', 'unobserved', or 'confirmedAbsent'. A node is marked fresh or provenInvalid only when every dependency behind that conclusion carries evidence; unread nodes stay uncertifiedNodes."
+      ]
+    ]
+  }
+}
