@@ -824,3 +824,17 @@ test('EG-13: versioned ledgers agree with validateSnapshot at every revision', (
   )
   assertBitForBit(ledger, 'versioned chain')
 })
+
+test('EG-13: voiding a change withdraws the lapse without re-verifying a stale approval', () => {
+  const b = ver('B', 'A')
+  b.inputs[0].consumedVersion = '0'
+  const base = createHistoryLedger(graphOf([ver('A'), b]), { strictApprovals: true })
+  const ledger = appendHistory(base, [
+    change(upd('A', '1', '2')),
+    { type: 'correction', corrects: 1, replacement: null },
+  ])
+  const { impact } = compareHistoryPoints(ledger, 1, { revision: 1, knownAt: 2 })
+  assert.deepEqual(impact.stillAffected, ['B'])
+  assert.deepEqual(impact.approvalReverified, [])
+  assert.deepEqual(impact.approvalEvidenceRemoved, ['B'])
+})
