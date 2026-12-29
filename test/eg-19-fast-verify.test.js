@@ -345,3 +345,36 @@ test('EG-19 (5.3): ledger files are byte-for-byte what 0.4 wrote, for every even
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('EG-19: restore or reappear that would reach Number.MAX_SAFE_INTEGER is rejected independently', () => {
+  const maxAllowed = Number.MAX_SAFE_INTEGER - 1
+  for (const kind of ['restore', 'reappear']) {
+    for (const [label, nodes] of [
+      ['node generation', [alt('page', [], { generation: maxAllowed })]],
+      ['live edge consumedGeneration', [alt('page'), alt('consumer', [all(edge('page', '1', { consumedGeneration: maxAllowed }))])]],
+      [
+        'former edge consumedGeneration',
+        [
+          alt('page'),
+          {
+            scope: S,
+            id: 'gone',
+            state: 'deleted',
+            deletedFromVersion: '1',
+            groups: [],
+            formerGroups: [all(edge('page', '1', { consumedGeneration: maxAllowed }))],
+          },
+        ],
+      ],
+    ]) {
+      const base = createHistoryLedger(graph(nodes))
+      const crafted = json(base)
+      crafted.events = [
+        { revision: 1, ...ch({ scope: S, id: 'page', kind: 'delete', from: '1' }) },
+        { revision: 2, ...ch({ scope: S, id: 'page', kind, to: '1' }) },
+      ]
+      assert.throws(() => replayLedger(crafted).recorded(2), { message: 'invalid ledger' }, `${kind} (${label})`)
+      assert.throws(() => verifyHistoryLedger(crafted), { message: 'invalid ledger' }, `${kind} (${label})`)
+    }
+  }
+})

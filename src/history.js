@@ -1611,7 +1611,12 @@ function findMismatches(L) {
   const sameCorrections = (knownAt, expected) =>
     JSON.stringify(viewOf(L, knownAt).applied) === JSON.stringify(expected)
   const correctedAsKnownToday = sameCorrections(L.head, independent.correctedBy())
-  let correctedAsRecorded = true
+  let correctedAsRecorded = sameCorrections(0, independent.recordedBy())
+  const cachedCorrections = L.cache.corrections
+  let cachedCorrIndex = 0
+  while (cachedCorrIndex < cachedCorrections.length && cachedCorrections[cachedCorrIndex].revision <= 0) {
+    cachedCorrIndex++
+  }
   const mismatches = []
   let expected = null
   const views = L.head <= MAX_UNCACHED_REVISIONS ? readViews(L) : walkViews(L)
@@ -1619,7 +1624,12 @@ function findMismatches(L) {
     const isRecorded = knownAt === revision
     if (isRecorded) {
       expected = independent.recorded(revision)
-      if (revision > 0 && L.events[revision - 1].type === 'correction') {
+      let cacheSawCorrection = false
+      while (cachedCorrIndex < cachedCorrections.length && cachedCorrections[cachedCorrIndex].revision <= revision) {
+        cacheSawCorrection = true
+        cachedCorrIndex++
+      }
+      if ((revision > 0 && L.events[revision - 1].type === 'correction') || cacheSawCorrection) {
         correctedAsRecorded = sameCorrections(revision, independent.recordedBy())
       }
     } else {

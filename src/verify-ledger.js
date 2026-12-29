@@ -449,6 +449,7 @@ class State {
       if (c.kind !== 'restore' && c.kind !== 'reappear') continue
       const { node } = c
       c.generation = Math.max(node.generation, this.highestApproval(c.id)) + 1
+      need(c.generation < Number.MAX_SAFE_INTEGER)
       // Only the version that was deleted has known dependencies.
       const known = c.kind === 'restore' && node.former !== null && c.to === node.deletedFrom
       if (known) this.checkReferences(node.former)
