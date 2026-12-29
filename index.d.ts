@@ -1209,8 +1209,10 @@ export type HistoryPointRef = number | { readonly revision: number; readonly kno
 export type HistoryComparison = {
   readonly from: { readonly revision: number; readonly knownAt: number }
   readonly to: { readonly revision: number; readonly knownAt: number }
+  /** A declaration voided at `to` leaves no node to list in these deltas. */
   readonly nodes: {
     readonly added: string[]
+    /** Live at `from` and a tombstone at `to`. */
     readonly deleted: string[]
     /** Came back between the two points, by restoration or reappearance. */
     readonly restored: string[]
@@ -1226,15 +1228,14 @@ export type HistoryComparison = {
     readonly noLongerProvenInvalid: string[]
     readonly approvalNewlyInvalidated: string[]
     /**
-     * Flagged at `from`, and at `to` every such approval stands against the
-     * input's current incarnation. Nothing else is called a re-verification.
+     * No longer flagged at `to`. Every previously flagged input has an effective
+     * `reverify` newly visible at `to` and an unlapsed edge matching the input's
+     * current known version and generation. Separate checks can cover different inputs.
      */
     readonly approvalReverified: string[]
     /**
-     * Flagged at `from` and no longer flagged at `to` for another reason: the
-     * input was deleted again, the consumer was deleted, the edge was dropped,
-     * another alternative now carries the node, or `to` is an earlier state.
-     * No approval was given.
+     * All other flags that disappeared, including withdrawn lapses, dropped
+     * edges, deletions and backward comparisons. The node may still be stale.
      */
     readonly approvalEvidenceRemoved: string[]
   }

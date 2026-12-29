@@ -258,6 +258,15 @@ jobs:
             { type: 'change', changes: [{ scope: 'demo', id: 'p', from: '2', to: '1' }] },
           ])
           assert.equal(evaluateAlternatives(reconstructAsOf(strictLedger, 2).snapshot).staleEdges[0].lapsed, true)
+          const changed = appendHistory(createHistoryLedger(vgraph, { strictApprovals: true }), [
+            { type: 'change', changes: [{ scope: 'demo', id: 'data', from: '1', to: '2' }] },
+          ])
+          const withdrawn = appendHistory(changed, [{ type: 'correction', corrects: 1, replacement: null }])
+          const cleared = compareHistoryPoints(withdrawn, 1, 2).impact
+          assert.deepEqual(cleared.approvalReverified, [])
+          assert.deepEqual(cleared.approvalEvidenceRemoved, ['plot'])
+          const checked = appendHistory(changed, [{ type: 'reverify', id: 'plot' }])
+          assert.deepEqual(compareHistoryPoints(checked, 1, 2).impact.approvalReverified, ['plot'])
           const strictDigest = computeLedgerDigest(strictLedger)
           const strictVerify = verifyHistoryLedger(JSON.parse(JSON.stringify(strictLedger)), {
             expectedDigest: strictDigest,
