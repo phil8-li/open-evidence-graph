@@ -299,3 +299,43 @@ test('EG-18: incomplete manifests with observed evidence and confirmedAbsent mat
   check(h, cur)
   assert.deepEqual(h.evaluate().provenInvalidNodes, ['s1', 's2', 'm', 'out'])
 })
+
+test('EG-18: reaching MAX_SAFE_INTEGER generation rejects subsequent mutators and evaluate across all shapes', () => {
+  const maxGen = Number.MAX_SAFE_INTEGER - 1
+  for (const [shape, nodes] of [
+    [
+      'standard',
+      [
+        { scope, id: 'a', state: 'deleted', deletedFromVersion: '1', generation: maxGen, inputs: [] },
+        { scope, id: 'b', version: '1', inputs: ['a'] },
+      ],
+    ],
+    [
+      'versioned',
+      [
+        { scope, id: 'a', state: 'deleted', deletedFromVersion: '1', generation: maxGen, inputs: [] },
+        { scope, id: 'b', version: '1', inputs: [{ id: 'a', consumedVersion: '1' }] },
+      ],
+    ],
+    [
+      'alternatives',
+      [
+        { scope, id: 'a', state: 'deleted', deletedFromVersion: '1', generation: maxGen, groups: [] },
+        { scope, id: 'b', version: '1', groups: [{ mode: 'all-of', inputs: [{ id: 'a', consumedVersion: '1' }] }] },
+      ],
+    ],
+  ]) {
+    const g = { scope, complete: true, nodes }
+    const h = createIncrementalGraph(g, { shape })
+    const restore = [{ scope, id: 'a', kind: 'restore', to: '1' }]
+    const afterRestore = applyChanges(g, restore)
+    h.applyChanges(restore)
+    assert.deepEqual(h.snapshot(), afterRestore)
+    assert.throws(() => h.evaluate([]), { message: 'invalid node' })
+    assert.throws(() => h.applyChanges([change('b')]), { message: 'invalid node' })
+    assert.throws(() => h.reverifyInputs({ id: 'b' }), { message: 'invalid node' })
+    const rewireReq = shape === 'alternatives' ? { id: 'b', groups: [] } : { id: 'b', inputs: [] }
+    assert.throws(() => h.rewireInputs(rewireReq), { message: 'invalid node' })
+    assert.deepEqual(h.snapshot(), afterRestore)
+  }
+})

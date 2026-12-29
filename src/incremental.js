@@ -2584,7 +2584,7 @@ export function createIncrementalGraph(graph, options = {}) {
   function applyChangesOp(changes) {
     if (!Array.isArray(changes)) throw new Error('invalid change')
     const rawChanges = readChangesOnce(changes)
-    if (state.driftSnapshot !== null) {
+    if (state.driftSnapshot !== null || state.hasInvalidGeneration) {
       enterDriftAndRun((snap) => {
         const ws = readSnapshot(snap, rawChanges, 'invalid change')
         applyChangesInPlace(ws, rawChanges)
@@ -2843,6 +2843,9 @@ export function createIncrementalGraph(graph, options = {}) {
   }
 
   function reverifyInputsOp(request) {
+    if (state.hasInvalidGeneration) {
+      readSnapshot(buildSnapshotFromState(state), [], 'invalid options')
+    }
     if (!isRecord(request)) throw new Error('invalid options')
     for (const key of Object.keys(request)) {
       if (!REVERIFY_KEYS.has(key)) throw new Error('invalid options')
@@ -2919,7 +2922,7 @@ export function createIncrementalGraph(graph, options = {}) {
     const inputs = readArray(rawInputs)
     const groups = readArray(rawGroups)
 
-    if (state.driftSnapshot !== null) {
+    if (state.driftSnapshot !== null || state.hasInvalidGeneration) {
       enterDriftAndRun((snap) => {
         const ws = readSnapshot(snap, [], 'invalid options', {
           defaultShape: shapeOfRawNode({ inputs, groups }),
