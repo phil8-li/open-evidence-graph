@@ -14,7 +14,7 @@
 
 For data pipeline engineers, build engineers, and audit system builders tracking approvals, deletions, and dependency lineage across versioned artifacts.
 
-The suite contains **255 tests**. Verified facts (2026-12-25): **0 runtime dependencies**, **20,000-node iterative traversal** (54.42 ms cold `impact` benchmark), **19 pure browser-safe core exports**, and **6 optional Node-only `ledger-file` exports**.
+The suite contains **288 tests**. Verified facts (2026-12-29): **0 runtime dependencies**, **20,000-node iterative traversal** (54.42 ms cold `impact` benchmark), **20 pure browser-safe core exports**, and **6 optional Node-only `ledger-file` exports**.
 
 ## Core capabilities
 
@@ -34,11 +34,13 @@ git clone https://github.com/phil8-li/open-evidence-graph.git
 cd open-evidence-graph
 npm test
 node example.mjs
-node demo/serve.mjs
 
 # Install into another ESM project via local tarball:
 npm pack
 npm install /absolute/path/to/open-evidence-graph-0.4.0.tgz
+
+# Launch the interactive explorer in a separate terminal (runs until stopped):
+node demo/serve.mjs
 ```
 
 ## Minimal working example
@@ -58,7 +60,7 @@ snapshot = reverifyInputs(snapshot, { id: 'plot' })
 console.log(validateSnapshot(snapshot).affected) // []
 ```
 
-## Compatibility matrix (verified 2026-12-25)
+## Compatibility matrix (verified 2026-12-29)
 
 | Surface | Support status | Verification source |
 | --- | --- | --- |
@@ -70,14 +72,14 @@ console.log(validateSnapshot(snapshot).affected) // []
 
 ## Maturity and limitations
 
-**Maturity (2026-12-25):** Version 0.4.0 (unreleased and untagged on main; v0.1.0 tagged; EG-01 to EG-16 plus 0.4 long-lived host hardening implemented; private: true, not published to npm).
+**Maturity (2026-12-29):** Version 0.4.0 (unreleased and untagged on main; v0.1.0 tagged; EG-01 to EG-16 plus 0.4 long-lived host hardening implemented; private: true, not published to npm).
 
 - Does not watch files, fetch remote inputs, execute builds, or authorize actions — pure JSON-in/JSON-out evidence computation.
 - Standard snapshot shape (inputs: string[]) does not persist edge approvals across calls; use versioned or alternatives shapes when approvals must persist.
 - Without strictApprovals: true, an applied version reversion (1 -> 2 -> 1) clears the stale edge because only the latest version is stored per edge; opt into strictApprovals: true to keep reversions lapsed until reverifyInputs.
 - Ungrounded cyclic feedback loops stay flagged as unresolvedCycle in evaluateAlternatives even with zero changes.
 - open-evidence-graph/ledger-file targets local POSIX filesystems only (not NFS/SMB/FUSE, not disks that lie about fsync, not multi-host writers; whole-record truncation at an exact frame boundary requires external sequence and headHash checks).
-- verifyHistoryLedger replays from baseline without cache (O(R^2) in revisions); run it on load or audit and use computeLedgerDigest with expectedHead and expectedDigest for fast reload integrity checks.
+- verifyHistoryLedger reads every revision against an independent replay (one pass over the events plus the distance from each correction back to its target); run it on load or audit and use computeLedgerDigest with expectedHead and expectedDigest for fast reload integrity checks.
 
 ## Documentation and source
 

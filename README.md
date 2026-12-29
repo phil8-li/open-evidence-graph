@@ -13,11 +13,64 @@ git clone https://github.com/phil8-li/open-evidence-graph.git
 cd open-evidence-graph
 npm test
 node example.mjs
-node demo/serve.mjs     # explorer at http://127.0.0.1:4173/demo/
 npm pack
 ~~~
 
-Install the resulting tarball in a separate ESM project with `npm install /absolute/path/to/open-evidence-graph-0.4.0.tgz`. Import using the package name. No npm registry availability is implied. A static documentation and landing site is staged in `site/` targeting `https://phil8-li.github.io/open-evidence-graph/` once GitHub Pages is enabled.
+To launch the interactive explorer in a separate terminal (it runs until stopped; open `http://127.0.0.1:4173/demo/`):
+
+~~~sh
+node demo/serve.mjs
+~~~
+
+Install the resulting tarball in a separate empty ESM project (`"type": "module"`) with `npm install /absolute/path/to/open-evidence-graph-0.4.0.tgz`. Import using the package name. No npm registry availability is implied. A static documentation and landing site is staged in `site/` targeting `https://phil8-li.github.io/open-evidence-graph/` once GitHub Pages is enabled.
+
+> **Approval persistence note:** The minimal 0.1 string-dependency shape (`inputs: string[]`) does not persist edge approvals across calls. Use versioned edges (`inputs: [{ id, consumedVersion }]`) or alternative groups (`groups`) whenever approvals must persist or be re-verified.
+
+### Change one file, see the checklist
+
+Run this verbatim in a separate empty ESM directory after installing the tarball (it creates and cleans up its own temporary folder):
+
+~~~js
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { planReview } from 'open-evidence-graph'
+import { discoverGraph } from 'open-evidence-graph/discover'
+
+const dir = mkdtempSync(join(tmpdir(), 'oeg-start-'))
+try {
+  writeFileSync(join(dir, 'source.md'), '# Release notes\n')
+  writeFileSync(join(dir, 'summary.md'), 'See [source](source.md).\n')
+  writeFileSync(join(dir, 'handbook.md'), 'See [summary](summary.md).\n')
+  writeFileSync(join(dir, 'memo.md'), 'Mentions source.md in prose.\n')
+
+  const { graph, inferredEdges } = discoverGraph(dir)
+  const source = graph.nodes.find((n) => n.id === 'source.md')
+  const plan = planReview(
+    graph,
+    [{ scope: graph.scope, id: 'source.md', from: source.version, to: 'v2' }],
+    { inferredEdges },
+  )
+
+  for (const item of plan.items) {
+    const flag = item.needsConfirmation ? ' (needs confirmation)' : ''
+    console.log(`${item.tier}: ${item.id}${flag} — ${item.action}`)
+  }
+} finally {
+  rmSync(dir, { recursive: true, force: true })
+}
+// -> mustCheck: summary.md — reverify
+// -> mustCheck: memo.md (needs confirmation) — confirmInput
+// -> afterUpstream: handbook.md — none
+~~~
+
+Or run the bundled CLI directly against any local folder:
+
+~~~sh
+npx --no-install open-evidence-graph checklist ./docs --changed source.md
+~~~
+
+### Low-level snapshot and lifecycle examples
 
 ~~~js
 import { applyChanges, evaluateAlternatives, impact, reverifyInputs, rewireInputs, validateSnapshot } from 'open-evidence-graph'
@@ -120,6 +173,8 @@ result.uncertifiedNodes // -> ['dark']
 - **Evidence about single nodes (EG-14):** on an incomplete manifest, a live node can state `evidence: 'observed'` (its version and full dependency list were seen) or `'unobserved'`, and a tombstone or a `delete` change `'confirmedAbsent'`. A node is certified, or proven invalid, only when everything the conclusion rests on carries evidence. Contradictions are refused. Lost access, an undeclared reference and an unread part never become a deletion.
 - **Complex alternatives (EG-10):** lifecycle-aware `evaluateAlternatives` results list every node exactly once in `fresh`, `possibleImpactNodes`, `provenInvalidNodes` or `uncertifiedNodes`, and give one `grounding` step per fresh node. Following `via` ends at a node with no dependencies, so a cycle can never support itself.
 - **History ledger (EG-13, hardened in 0.4):** `createHistoryLedger(baseline, options?)` and `appendHistory(ledger, events)` keep an append-only record. `reconstructAsOf(ledger, revision, { knownAt? })` returns the snapshot and impact as of any revision, as recorded or as corrected. `compareHistoryPoints` diffs two points. A cleared flag goes in `approvalReverified` only when new, effective checks cover every flagged input at its current version and generation. A withdrawn lapse goes in `approvalEvidenceRemoved` and the node can still be stale. `replayCorrections` appends corrections without changing any earlier as-recorded answer; replaying `reverify` or `coverage` (`observed`) after an earlier correction derives the exact as-recorded state (keeping stored events compact without duplicating covered inputs) so a correction never fabricates an approval or certificate. `verifyHistoryLedger(ledger, options?)` checks schema and event validity, and compares what the ledger gives for every revision with a second, independent replay. Creating the ledger with `{ integrity: true }` embeds a browser-safe SHA-256 chain that detects accidental damage only; to detect removed tail events, a stripped `integrity` block, or deliberate edits, store `{ head: ledger.events.length, digest: computeLedgerDigest(ledger) }` apart from the ledger JSON and pass `{ expectedDigest, expectedHead }` to `verifyHistoryLedger`. `createHistoryLedger(baseline, { strictApprovals: true })` (or `strictApprovals: true` on a snapshot) lapses approvals on `update`, `loseVisibility` of a stale version, or `regainVisibility` at a different version so a version reversion (`1 -> 2 -> 1`, or through lost visibility) never silently reinstates an approval without `reverifyInputs` or `rewireInputs`. `coverage` events accept `preserveConfirmedAbsences: true` when transitioning from `complete: true` to `complete: false`. `migrateHistoryLedger` upgrades a ledger recorded by 0.2 without changing any answer 0.2 gave.
+- **Review checklist planner (`planReview`, EG-17) and CLI (`open-evidence-graph checklist`):** Given a snapshot and proposed changes (plus optional `inferredEdges`), computes an upstream-first ordered review plan separating `mustCheck`, `afterUpstream` (with `clearsIfUnchanged` certified only when re-verifying the frontier and re-evaluating leaves the item fresh/observed), and `blocked`. Items reachable only through unconfirmed inferred edges carry `needsConfirmation: true`. See [docs/REVIEW.md](docs/REVIEW.md).
+- **Workspace discovery (EG-20, optional subpath `'open-evidence-graph/discover'`):** Node-only read-only directory scanner (`discoverGraph`, `confirmInferredEdges`) for Markdown, `package.json`, and `Makefile`. Keeps `inferredEdges` strictly outside `graph` until explicitly confirmed or rejected. See [docs/DISCOVERY.md](docs/DISCOVERY.md).
 - **Append-only ledger file adapter (EG-15, optional subpath `'open-evidence-graph/ledger-file'`):** Node-only optional entry point; the main entry stays browser-safe and usable alone. `createLedgerFile`, `openLedgerFile`, `inspectLedgerFile`, `recoverLedgerFile`, and `clearStaleLedgerLock` persist a history ledger in a local append-only file (`open-evidence-graph/ledger-file@1`, owner-only permissions `0o600`). Every record carries a monotonic sequence number, byte length, SHA-256 header and frame checksums, and the previous record's hash, and both new commits and duplicate retries call `fsync` before acknowledging. Supports optimistic concurrency (`expectedSequence`), an exclusive local lock file keyed on the canonical real path (hard links refused, while recovering an unfinished `createLedgerFile` temp link under the writer lock), mutually exclusive stale-lock recovery (with explicit `clearRecoveryLock` and `force` operator overrides, which are safe only when a person runs them after every other cleaner has stopped), idempotent `commitId` retries, deterministic prefix replay (`replayPrefix`, `verify`), and explicit recovery for a torn final record while refusing corruption anywhere else. Not for network file systems or disks that lie about `fsync`. See [architecture](docs/ARCHITECTURE.md#append-only-ledger-file-adapter-eg-15).
 
 ## Semantics & guarantees
@@ -140,7 +195,7 @@ result.uncertifiedNodes // -> ['dark']
 
 ## Maturity and limitations
 
-Version `0.4.0` (unreleased and untagged on `main`; `v0.1.0` tagged; EG-01 through EG-16 plus 0.4 long-lived host hardening implemented; `"private": true`, 255 tests and 0 runtime dependencies).
+Version `0.4.0` (unreleased and untagged on `main`; `v0.1.0` tagged; EG-01 through EG-16 plus 0.4 long-lived host hardening implemented; `"private": true`, 288 tests and 0 runtime dependencies).
 
 - Pure JSON evidence computation: does not watch files, fetch remote inputs, run tasks, or authorize actions.
 - Standard 0.1 snapshot shape (`inputs: string[]`) does not persist edge approvals across calls; use versioned or alternatives shapes when approvals must persist.
@@ -160,7 +215,9 @@ Version `0.4.0` (unreleased and untagged on `main`; `v0.1.0` tagged; EG-01 throu
 | [docs/TESTING.md](docs/TESTING.md) | Test suites and browser verification |
 | [docs/MIGRATION.md](docs/MIGRATION.md) | 0.1 -> 0.4 compatibility and migration notes |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | Completed and planned work |
-| [docs/HANDOFF.md](docs/HANDOFF.md) | Maintainer handoff notes |
+| [docs/REVIEW.md](docs/REVIEW.md) | Review checklist planner (`planReview`) and CLI |
+| [docs/DISCOVERY.md](docs/DISCOVERY.md) | Optional Node-only workspace discovery (`open-evidence-graph/discover`) |
+| [docs/HANDOFF.md](https://github.com/phil8-li/open-evidence-graph/blob/main/docs/HANDOFF.md) | Maintainer handoff notes (repository only, excluded from npm tarball) |
 | [demo/README.md](demo/README.md) | Interactive Evidence Graph Explorer guide |
 | [CHANGELOG.md](CHANGELOG.md) | Release history |
 | [index.d.ts](index.d.ts) | Core TypeScript declarations |

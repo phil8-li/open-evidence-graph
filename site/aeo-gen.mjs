@@ -166,10 +166,12 @@ ${install.note}
 \`\`\`sh
 ${install.clone}
 node example.mjs
-node demo/serve.mjs
 
 # Install into another ESM project via local tarball:
 ${install.tarball}
+
+# Launch the interactive explorer in a separate terminal (runs until stopped):
+node demo/serve.mjs
 \`\`\`
 
 ## Minimal working example

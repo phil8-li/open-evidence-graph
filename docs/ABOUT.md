@@ -48,4 +48,4 @@ An explorer under `demo/` shows all of it in a browser, locally. It can also edi
 
 ## Status
 
-Version `0.4.0`, tickets EG-01 to EG-16 plus long-lived host hardening. MIT licensed. The package is marked `private` so it cannot be published by accident; nothing is on a registry. See the [handoff](HANDOFF.md) for the current state and limits, and the [roadmap](ROADMAP.md) for open tickets.
+Version `0.4.0`, tickets EG-01 to EG-16 plus long-lived host hardening. MIT licensed. The package is marked `private` so it cannot be published by accident; nothing is on a registry. See the [handoff](https://github.com/phil8-li/open-evidence-graph/blob/main/docs/HANDOFF.md) for the current state and limits, and the [roadmap](ROADMAP.md) for open tickets.

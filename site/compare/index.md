@@ -42,7 +42,7 @@ It runs an iterative O(V + E) least-fixed-point worklist starting from finitely 
 
 ### Does Open Evidence Graph run in browsers with TypeScript types and zero runtime dependencies?
 
-Yes. The main entry point has 19 named exports, strict TypeScript declarations, zero runtime dependencies, and zero node:* imports. Only the optional open-evidence-graph/ledger-file subpath is Node-only.
+Yes. The main entry point has 20 named exports, strict TypeScript declarations, zero runtime dependencies, and zero node:* imports. Optional subpaths (open-evidence-graph/ledger-file and open-evidence-graph/discover) and the CLI are Node-only.
 
 ### How does it distinguish possibly affected artifacts from proven invalid artifacts when a source is deleted?
 

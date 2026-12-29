@@ -50,6 +50,7 @@ jobs:
           grep -q '^package/cli\.js$' "$WORK_DIR/files.txt"
           grep -q '^package/discover\.js$' "$WORK_DIR/files.txt"
           grep -q '^package/discover\.d\.ts$' "$WORK_DIR/files.txt"
+          if grep -q '^package/docs/HANDOFF\.md$' "$WORK_DIR/files.txt"; then exit 1; fi
 
           CONSUMER="$WORK_DIR/consumer"
           mkdir -p "$CONSUMER"
@@ -523,6 +524,24 @@ jobs:
           EOF
 
           node explorer.mjs
+
+          # Extract and execute the literal first JS example from README.md in a fresh empty directory.
+          README_DIR="$WORK_DIR/readme-empty"
+          mkdir -p "$README_DIR"
+          printf '{"name":"readme-example","private":true,"type":"module"}\n' > "$README_DIR/package.json"
+          (cd "$README_DIR" && npm install --no-audit --no-fund "$TARBALL")
+          node --input-type=module -e '
+            import { readFileSync, writeFileSync } from "node:fs"
+            const readme = readFileSync(process.argv[1], "utf8")
+            const match = readme.match(/(?:~~~|```)js\r?\n([\s\S]*?)\r?\n(?:~~~|```)/)
+            if (!match) throw new Error("No JS example found in README.md")
+            writeFileSync(process.argv[2], match[1] + "\n", "utf8")
+          ' "$CONSUMER/node_modules/open-evidence-graph/README.md" "$README_DIR/example.mjs"
+          README_OUT="$(cd "$README_DIR" && node example.mjs)"
+          echo "$README_OUT"
+          grep -q '^mustCheck: summary\.md ' <<< "$README_OUT"
+          grep -q '^mustCheck: memo\.md (needs confirmation) ' <<< "$README_OUT"
+          grep -q '^afterUpstream: handbook\.md ' <<< "$README_OUT"
 
           npm install --no-audit --no-fund --save-dev typescript@~5.8.0
           cat > tsconfig.json <<'EOF'

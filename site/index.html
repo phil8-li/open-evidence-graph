@@ -107,7 +107,7 @@
         "@id": "https://phil8-li.github.io/open-evidence-graph/#breadcrumbs"
       },
       "inLanguage": "en",
-      "dateModified": "2026-12-25"
+      "dateModified": "2026-12-29"
     },
     {
       "@type": "BreadcrumbList",
@@ -231,7 +231,7 @@
         <dl class="stats" aria-label="Verified repository metrics">
           <div class="stat">
             <dt class="stat-label">Test suite</dt>
-            <dd class="stat-value">255 tests</dd>
+            <dd class="stat-value">288 tests</dd>
           </div>
           <div class="stat">
             <dt class="stat-label">Runtime dependencies</dt>
@@ -252,7 +252,7 @@
     <section class="band band-alt" id="capabilities" aria-labelledby="capabilities-heading">
       <div class="wrap">
         <h2 id="capabilities-heading">Deterministic evidence semantics for versioned lineage</h2>
-        <p class="band-intro">The main entry exports 19 synchronous, immutable, browser-safe functions with strict TypeScript types. An optional Node-only subpath (<code>open-evidence-graph/ledger-file</code>) provides append-only local persistence.</p>
+        <p class="band-intro">The main entry exports 20 synchronous, immutable, browser-safe functions with strict TypeScript types. An optional Node-only subpath (<code>open-evidence-graph/ledger-file</code>) provides append-only local persistence.</p>
         <div class="cap-grid">
           <article class="cap-card">
             <h3>Possible impact vs. proven invalidity</h3>
@@ -296,11 +296,13 @@
 cd open-evidence-graph
 npm test
 node example.mjs
-node demo/serve.mjs
 
 # Install into another ESM project via local tarball:
 npm pack
-npm install /absolute/path/to/open-evidence-graph-0.4.0.tgz</code></pre>
+npm install /absolute/path/to/open-evidence-graph-0.4.0.tgz
+
+# Launch the interactive explorer in a separate terminal (runs until stopped):
+node demo/serve.mjs</code></pre>
             <p class="code-note">Try the plain-ESM <a href="./demo/">Evidence Graph Explorer</a> in your browser (9 built-in scenarios including a 20,000-node chain, as-of scrubber, and Edit-a-copy live preview).</p>
           </div>
 
@@ -329,7 +331,7 @@ console.log(validateSnapshot(snapshot).affected[0].approvalInvalidated)
 snapshot = reverifyInputs(snapshot, { id: 'plot' })
 console.log(validateSnapshot(snapshot).affected)
 // []</code></pre>
-            <p class="code-note">Exports: <code>open-evidence-graph</code> (19 pure browser-safe exports) and <code>open-evidence-graph/ledger-file</code> (6 Node-only file persistence exports).</p>
+            <p class="code-note">Exports: <code>open-evidence-graph</code> (20 pure browser-safe exports) and <code>open-evidence-graph/ledger-file</code> (6 Node-only file persistence exports).</p>
           </div>
         </div>
       </div>

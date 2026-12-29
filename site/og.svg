@@ -69,6 +69,6 @@
   </g>
 
   <!-- Verified footer bar -->
-  <text x="88" y="582" fill="#94a3b8" font-family="ui-monospace, monospace" font-size="16">255 tests · 0 runtime deps · 20,000+ node iterative · Node 22.12+ &amp; Browser · MIT</text>
+  <text x="88" y="582" fill="#94a3b8" font-family="ui-monospace, monospace" font-size="16">288 tests · 0 runtime deps · 20,000+ node iterative · Node 22.12+ &amp; Browser · MIT</text>
   <text x="1112" y="582" text-anchor="end" fill="#94a3b8" font-family="system-ui, -apple-system, sans-serif" font-size="16">Phil Li · phil8-li</text>
 </svg>

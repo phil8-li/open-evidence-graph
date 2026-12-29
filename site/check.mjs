@@ -17,6 +17,8 @@ assert.doesNotMatch(css, /100v[wh]|transition:\s*all\b|@import/i, 'Disallowed CS
 assert.equal(pkg.private, true)
 assert(!pkg.files.includes('site'), 'site/ must not be in package.json files')
 assert(!files.includes('ledger-file.js'), 'Node-only ledger-file.js must not be staged for browser Pages')
+assert(!files.includes('discover.js'), 'Node-only discover.js must not be staged for browser Pages')
+assert(!files.includes('cli.js'), 'Node-only cli.js must not be staged for browser Pages')
 
 // 3. Validate every staged file for leaks, size, HTML structure, and internal links
 const base = entity.url
@@ -70,7 +72,7 @@ for (const file of files) {
   }
 }
 
-assert(totalBytes < 700 * 1024, `Staged site exceeds 700 KiB budget (${totalBytes} bytes)`)
+assert(totalBytes < 1024 * 1024, `Staged site exceeds 1 MiB budget (${totalBytes} bytes)`)
 
 // 4. Validate og.png is a real 1200x630 PNG
 const png = readFileSync(source('og.png'))

@@ -16,20 +16,20 @@
       "https://github.com/phil8-li"
     ]
   },
-  "updatedDate": "2026-12-25",
+  "updatedDate": "2026-12-29",
   "title": "Open Evidence Graph — Versioned dependency impact, grounding, and history ledgers",
   "description": "Trace which derived artifacts need review when versioned inputs change, are deleted, or return. Any-of least-fixed-point grounding, causal witnesses, tombstones, and bi-temporal history ledgers. MIT licensed.",
   "headline": "Trace derived artifact impact without false clearance",
   "audience": "For data pipeline engineers, build engineers, and audit system builders tracking approvals, deletions, and dependency lineage across versioned artifacts.",
   "maturity": {
     "status": "Version 0.4.0 (unreleased and untagged on main; v0.1.0 tagged; EG-01 to EG-16 plus 0.4 long-lived host hardening implemented; private: true, not published to npm).",
-    "verifiedDate": "2026-12-25"
+    "verifiedDate": "2026-12-29"
   },
   "facts": {
-    "tests": 255,
+    "tests": 288,
     "dependencies": 0,
     "nodeEngine": ">=22.12.0",
-    "coreExports": 19,
+    "coreExports": 20,
     "ledgerFileExports": 6,
     "iterativeChainNodes": 20000,
     "chainImpactMs": "54.42 ms"
@@ -72,7 +72,7 @@
     "Without strictApprovals: true, an applied version reversion (1 -> 2 -> 1) clears the stale edge because only the latest version is stored per edge; opt into strictApprovals: true to keep reversions lapsed until reverifyInputs.",
     "Ungrounded cyclic feedback loops stay flagged as unresolvedCycle in evaluateAlternatives even with zero changes.",
     "open-evidence-graph/ledger-file targets local POSIX filesystems only (not NFS/SMB/FUSE, not disks that lie about fsync, not multi-host writers; whole-record truncation at an exact frame boundary requires external sequence and headHash checks).",
-    "verifyHistoryLedger replays from baseline without cache (O(R^2) in revisions); run it on load or audit and use computeLedgerDigest with expectedHead and expectedDigest for fast reload integrity checks."
+    "verifyHistoryLedger reads every revision against an independent replay (one pass over the events plus the distance from each correction back to its target); run it on load or audit and use computeLedgerDigest with expectedHead and expectedDigest for fast reload integrity checks."
   ],
   "queries": [
     "JavaScript library for dependency impact analysis with versioned edges and approval invalidation",
@@ -153,7 +153,7 @@
       ],
       [
         "Does Open Evidence Graph run in browsers with TypeScript types and zero runtime dependencies?",
-        "Yes. The main entry point has 19 named exports, strict TypeScript declarations, zero runtime dependencies, and zero node:* imports. Only the optional open-evidence-graph/ledger-file subpath is Node-only."
+        "Yes. The main entry point has 20 named exports, strict TypeScript declarations, zero runtime dependencies, and zero node:* imports. Optional subpaths (open-evidence-graph/ledger-file and open-evidence-graph/discover) and the CLI are Node-only."
       ],
       [
         "How does it distinguish possibly affected artifacts from proven invalid artifacts when a source is deleted?",

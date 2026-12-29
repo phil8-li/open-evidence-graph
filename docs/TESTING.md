@@ -4,7 +4,7 @@ Run these commands in a clean clone with Node.js 22.12 or later. No installation
 
 ~~~sh
 npm ci                 # installs nothing: there are no dependencies
-npm test               # 255 tests, about 20 to 80 s
+npm test               # 288 tests, about 20 to 80 s
 node example.mjs
 npm run bench
 npm pack --dry-run
@@ -70,7 +70,7 @@ Install the tarball in an empty ESM project, run the package-name smoke test, an
 
 ## Oracle & property verification
 
-`npm test` runs 255 tests in fifteen files: 36 in [`index.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/index.test.js) (EG-01..EG-07, unchanged since 0.1) and 219 under [`test/`](https://github.com/phil8-li/open-evidence-graph/blob/main/test) (EG-08..EG-16 plus 0.4.0 hardening, attack-1, attack-2, and attack-3 fixes). Test files are in the source repository and are not included in the consumer tarball.
+`npm test` runs 288 tests in nineteen files: 36 in [`index.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/index.test.js) (EG-01..EG-07, unchanged since 0.1) and 252 under [`test/`](https://github.com/phil8-li/open-evidence-graph/blob/main/test) (EG-08..EG-21 plus 0.4.0 hardening, attack-1, attack-2, and attack-3 fixes). Test files are in the source repository and are not included in the consumer tarball.
 
 - **EG-08 oracle (`test/eg-08-oracle.test.js`):** an independent reference that shares no code or algorithm with `src/`. It enumerates every subset of nodes to find fixed points (least fixed point = intersection of all closed subsets, greatest = union of all consistent ones), uses a Floyd-Warshall matrix for reachability and shortest distance, and plain recursion for simple paths. Four seeded sweeps cover 1,200 graphs of at most 6 nodes:
   - 400 complete manifests with tombstones, deletions, updates, `all-of`/`any-of` groups, and cycles;
@@ -98,7 +98,7 @@ Install the tarball in an empty ESM project, run the package-name smoke test, an
 - **EG-12 stress (`test/eg-12-stress.test.js`):** exact step counts, not timings, wherever possible. One wall-clock bound is asserted (bounded enumeration of dense diamonds under 2 s; it takes about 5 ms).
 - **Fault injection:** 21 deliberate faults were put into `src/` one at a time (9 for EG-08, 12 for EG-09..EG-13) and the suite was run against each. It caught 18. Two of the three misses are equivalent mutants in EG-08 that change no output (a redundant edge label and a redundant seed). The third was a real gap: two ledgers appended from the same parent sharing one checkpoint cache. That is now pinned as `EG-13 regression: ledgers forked from one parent never read each other's checkpoints`, and the suite catches the fault.
 
-- **Independent review (`test/eg-review-regressions.test.js`):** a separate reviewer agent attacked the public contract with its own oracles and reported nine findings, one of them a high-severity false clearance. Each is a minimized test or a documented limit; the table is in [handoff](HANDOFF.md#independent-review). The reviewer also reported no failure in 180,000 `evaluateAlternatives` graphs, 80,000 seeds each for `validateSnapshot` and `impact`, about 70,000 explanation cases, 900 random ledgers with 1.68 million `(revision, knownAt)` views, and 90,000 mutated calls. Those runs are the reviewer's, with scripts outside this repository; they are not part of `npm test` and were made before the fixes.
+- **Independent review (`test/eg-review-regressions.test.js`):** a separate reviewer agent attacked the public contract with its own oracles and reported nine findings, one of them a high-severity false clearance. Each is a minimized test or a documented limit; the table is in [handoff](https://github.com/phil8-li/open-evidence-graph/blob/main/docs/HANDOFF.md#independent-review). The reviewer also reported no failure in 180,000 `evaluateAlternatives` graphs, 80,000 seeds each for `validateSnapshot` and `impact`, about 70,000 explanation cases, 900 random ledgers with 1.68 million `(revision, knownAt)` views, and 90,000 mutated calls. Those runs are the reviewer's, with scripts outside this repository; they are not part of `npm test` and were made before the fixes.
 
 EG-01..EG-07 (`index.test.js`):
 
