@@ -1,6 +1,6 @@
 // Generates JSON-LD inside site/index.html plus static Markdown, comparison,
 // llms.txt, llms-full.txt, robots.txt, and sitemap.xml from site/entity.json.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync, realpathSync } from 'node:fs'
 import { parseArgs } from 'node:util'
 import entity from './entity.json' with { type: 'json' }
 import pkg from '../package.json' with { type: 'json' }
@@ -148,7 +148,7 @@ const indexMD = `# ${name}
 
 ${entity.audience}
 
-The suite contains **${facts.tests} tests**. Verified facts (${updatedDate}): **${facts.dependencies} runtime dependencies**, **${facts.iterativeChainNodes.toLocaleString('en-US')}-node iterative traversal** (${facts.chainImpactMs} cold \`impact\` benchmark), **${facts.coreExports} pure browser-safe core exports**, and **${facts.ledgerFileExports} optional Node-only \`ledger-file\` exports**.
+The suite contains **${facts.tests} tests**. Verified facts (${updatedDate}): **${facts.dependencies} runtime dependencies**, **${facts.iterativeChainNodes.toLocaleString('en-US')}-node iterative traversal** (${facts.chainImpactMs} cold \`impact\` benchmark), **${facts.coreExports} browser-safe core exports (20 functions and one limits object)**, and **${facts.ledgerFileExports} optional Node-only \`ledger-file\` exports**.
 
 ## Core capabilities
 
@@ -431,7 +431,7 @@ export function generatedPages() {
   }
 }
 
-if (import.meta.main) {
+if (realpathSync(process.argv[1] || '.') === import.meta.filename) {
   const { values } = parseArgs({ options: { check: { type: 'boolean' } } })
   for (const [rel, body] of Object.entries(generatedPages())) {
     const target = file(rel)

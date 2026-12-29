@@ -64,10 +64,13 @@ try {
 // -> afterUpstream: handbook.md — none
 ~~~
 
-Or run the bundled CLI directly against any local folder:
+After installing the tarball, create two example files in an empty project and propose a change to the source:
 
 ~~~sh
-npx --no-install open-evidence-graph checklist ./docs --changed source.md
+mkdir notes
+printf '# Release notes\n' > notes/source.md
+printf 'See [source](source.md).\n' > notes/summary.md
+npx --no-install open-evidence-graph checklist ./notes --changed source.md
 ~~~
 
 ### Low-level snapshot and lifecycle examples
@@ -196,7 +199,7 @@ result.uncertifiedNodes // -> ['dark']
 
 ## Maturity and limitations
 
-Version `0.4.0` (unreleased and untagged on `main`; `v0.1.0` tagged; EG-01 through EG-16 plus 0.4 long-lived host hardening implemented; `"private": true`, 299 tests and 0 runtime dependencies).
+Version `0.4.0` (unreleased and untagged on `main`; `v0.1.0` tagged; EG-01 through EG-16 plus 0.4 long-lived host hardening implemented; `"private": true`, 335 tests and 0 runtime dependencies).
 
 - Pure JSON evidence computation: does not watch files, fetch remote inputs, run tasks, or authorize actions.
 - Standard 0.1 snapshot shape (`inputs: string[]`) does not persist edge approvals across calls; use versioned or alternatives shapes when approvals must persist.

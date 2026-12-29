@@ -165,3 +165,121 @@ test('EG-17: CLI text, JSON, and failures do not leak a path', t => {
   assert.equal(bad.status, 2)
   assert(!bad.stderr.includes('secret'))
 })
+
+test('an inferred shortcut cannot promote an explicit review', () => {
+  const p = planReview(chain, updates, { inferredEdges: [{ from: 'book', to: 'guide' }] })
+  assert.equal(p.mustCheckFirstCount, 1)
+  assert.equal(p.items[1].tier, 'afterUpstream')
+  assert.deepEqual(p.items[1].shortestPath, ['book', 'notes', 'guide'])
+})
+
+test('cycle paths start at the changed input', () => {
+  const g = graph(alt('s'), alt('b', any(edge('s'), edge('d'))), alt('d', any(edge('b'))), alt('x', any(edge('d'))))
+  assert.deepEqual(planReview(g, [change('s')]).items.map(i => i.shortestPath),
+    [['s', 'b'], ['s', 'b', 'd'], ['s', 'b', 'd', 'x']])
+})
+
+test('a usable alternative avoids replacement', () => {
+  const g = graph(alt('s'), alt('t'), alt('b', any(edge('s'), edge('t'))), alt('x', any(edge('b'))))
+  const changes = [change('s'), deletion('t')]
+  assert.equal(planReview(g, changes).items[0].action, 'reverify')
+  assert.equal(planReview(reverifyInputs(applyChanges(g, changes), { id: 'b' })).totalCount, 0)
+})
+
+test('CLI labels the remaining count as an upper bound', t => {
+  const g = graph(alt('s'), alt('b', any(edge('s'))), alt('d', any(edge('s'))), alt('x', any(edge('b'), edge('d'))))
+  const changes = [change('s')]
+  assert.equal(planReview(g, changes).remainingIfChangedCount, 1)
+  let checked = applyChanges(g, changes)
+  for (const id of ['b', 'd']) checked = reverifyInputs(checked, { id })
+  assert.equal(planReview(checked, [change('b')]).totalCount, 0)
+  const tmp = mkdtempSync(join(tmpdir(), 'bound-'))
+  t.after(() => rmSync(tmp, { recursive: true, force: true }))
+  const file = join(tmp, 'graph.json')
+  writeFileSync(file, JSON.stringify(g))
+  assert.match(execFileSync(process.execPath, ['cli.js', 'checklist', file, '--changed', 's'], { encoding: 'utf8' }),
+    /up to 1 remaining/)
+})
+
+test('exhaustive review subsets match independent grounding', t => {
+  const ids = ['b', 'd', 'x']
+  let wrongClear = 0, missedReviews = 0, certified = 0, graphs = 0, missingPaths = 0
+  // Each consumer chooses any subset of the source and its two peers.
+  // Repeatedly admit nodes with a finite proof using only approved edges.
+  for (let code = 0; code < 512; code++) {
+    const rules = ids.map((id, i) => ({
+      id, all: i === 1,
+      deps: ['s', ...ids.filter(other => other !== id)].filter((_, j) => code & (1 << (3 * i + j))),
+    }))
+    const outcomes = Array.from({ length: 8 }, (_, mask) => {
+      const grounded = new Set(['s'])
+      for (let step = 0; step < ids.length; step++) {
+        rules.forEach(({ id, all, deps }, i) => {
+          const ok = dep => grounded.has(dep) && (dep !== 's' || Boolean(mask & (1 << i)))
+          if (!deps.length || (all ? deps.every(ok) : deps.some(ok))) grounded.add(id)
+        })
+      }
+      return grounded
+    })
+    const g = graph(alt('s'), ...rules.map(({ id, all, deps }) => alt(id,
+      ...(!deps.length ? [] : [{ mode: all ? 'all-of' : 'any-of', inputs: deps.map(d => edge(d)) }]))))
+    const p = planReview(g, [change('s')])
+    const mask = p.items.reduce((m, item) => item.mustCheckFirst ? m | (1 << ids.indexOf(item.id)) : m, 0)
+    const best = Math.max(...outcomes.map(set => set.size))
+    const optimal = outcomes.flatMap((set, m) => set.size === best ? [m] : [])
+    for (const [i, id] of ids.entries()) {
+      const item = p.items.find(n => n.id === id)
+      assert.equal(Boolean(item), !outcomes[0].has(id))
+      if (optimal.every(m => m & (1 << i)) && !item?.mustCheckFirst) missedReviews++
+      if (item?.clearsIfUnchanged) {
+        certified++
+        if (!outcomes[mask].has(id)) wrongClear++
+      }
+      if (item && outcomes[7].has(id) && item.shortestPath[0] !== 's') missingPaths++
+    }
+    assert.equal(outcomes[mask].size, best)
+    graphs++
+  }
+  t.diagnostic(JSON.stringify({ graphs, certified, wrongClear, missedReviews, missingPaths }))
+  assert.ok(certified > 0)
+  assert.deepEqual({ graphs, wrongClear, missedReviews, missingPaths },
+    { graphs: 512, wrongClear: 0, missedReviews: 0, missingPaths: 0 })
+})
+
+test('inferred descendants share the checklist counting budget', () => {
+  const g = graph(node('book'), node('notes', 'book'), node('guide'))
+  const inferredEdges = [{ from: 'notes', to: 'guide' }]
+  const p = planReview(g, updates, { inferredEdges })
+  assert.equal(p.items[0].downstreamAffected, 1)
+  assert.equal(p.items[1].needsConfirmation, true)
+  const limited = planReview(g, updates, { inferredEdges, maxDownstreamWork: 1 })
+  assert.ok(limited.items.every(item => item.downstreamAffected === null))
+})
+
+test('exhaustive update and deletion plans never replace a certified input', t => {
+  let checked = 0, contradictions = 0, fresh = 0
+  // Two consumers, each with any subset of both sources and its peer.
+  for (let bits = 0; bits < 256; bits++) {
+    const consumers = ['b', 'x'].map((id, i) => {
+      const inputs = ['s', 't', i ? 'b' : 'x'].filter((_, j) => bits & (1 << (4 * i + j)))
+      const mode = bits & (8 << (4 * i)) ? 'all-of' : 'any-of'
+      return inputs.length ? alt(id, { mode, inputs: inputs.map(d => edge(d)) }) : alt(id)
+    })
+    const g = graph(alt('s'), alt('t'), ...consumers)
+    const changes = [change('s'), deletion('t')]
+    const plan = planReview(g, changes)
+    let projected = applyChanges(g, changes)
+    for (const item of plan.items) if (item.mustCheckFirst) projected = reverifyInputs(projected, { id: item.id })
+    const remaining = ids(planReview(projected).items)
+    for (const item of plan.items) {
+      if (item.clearance !== 'certified') continue
+      fresh++
+      assert.ok(!remaining.includes(item.id))
+      if (item.action !== 'none') contradictions++
+    }
+    checked++
+  }
+  t.diagnostic(JSON.stringify({ checked, fresh, contradictions }))
+  assert.ok(fresh > 0)
+  assert.equal(contradictions, 0)
+})

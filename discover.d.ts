@@ -9,7 +9,8 @@ export type DiscoverOptions = {
   /** Maximum byte size of an individual file to read and hash. Default 5242880 (5 MiB). */
   readonly maxFileBytes?: number | undefined
   /**
-   * Sets `graph.complete`. Defaults to `false` because a directory scan cannot
+   * Requests complete coverage only for untruncated scans without unresolved references.
+   * Defaults to `false` because a directory scan cannot
    * prove a file has no outside dependencies.
    */
   readonly assumeComplete?: boolean | undefined
@@ -55,6 +56,7 @@ export type UnresolvedKind =
   | 'invalid-target'
   | 'unsupported-syntax'
   | 'invalid-json'
+  | 'unreadable'
 
 export type UnresolvedReference = {
   /** POSIX path of the file containing the unresolved reference, relative to the root directory. */

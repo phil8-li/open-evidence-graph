@@ -669,6 +669,9 @@ jobs:
             ],
           }
           const r2: SnapshotValidationResult = validateSnapshot(vg, undefined)
+          const versionedHandle = createIncrementalGraph(vg, { shape: 'versioned' })
+          const staleCount: number = versionedHandle.evaluate().staleEdges.length
+          void staleCount
 
           const ag: AlternativeGraph = {
             scope: 'demo',

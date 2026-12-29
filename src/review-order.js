@@ -120,7 +120,7 @@ export function reviewOrder(groups, nodes, budget) {
 }
 
 // Multi-source BFS. A failing edge starts at the *input*, which need not be
-// affected (or even declared). A local lineage or cycle seed has depth zero.
+// affected (or even declared). A local lineage seed has depth zero.
 export function tracePaths(nodes, indexes) {
   const roots = new Map()
   for (const n of nodes) if (n.localRoot) roots.set(n.id, n)
@@ -133,19 +133,24 @@ export function tracePaths(nodes, indexes) {
   }
   const index = n => indexes.get(n.id) ?? Infinity
   const queue = [...roots.values()].sort((a, b) => index(a) - index(b))
-  for (const root of queue) {
-    root.depth = 0
-    root.root = root.id
-  }
-  for (const n of queue) {
-    for (const child of n.children) {
-      if (child.depth !== undefined) continue
-      child.root = n.root
-      child.depth = n.depth + 1
-      child.parent = n
-      queue.push(child)
+  function walk(queue) {
+    for (const root of queue) {
+      root.depth = 0
+      root.root = root.id
+    }
+    for (const n of queue) {
+      for (const child of n.children) {
+        if (child.depth !== undefined) continue
+        child.root = n.root
+        child.depth = n.depth + 1
+        child.parent = n
+        queue.push(child)
+      }
     }
   }
+  walk(queue)
+  // Only source components unreachable from a failure need a cycle seed.
+  walk(nodes.filter(n => n.depth === undefined && n.group.indegree === 0))
 }
 
 export function pathFields(node, limit) {

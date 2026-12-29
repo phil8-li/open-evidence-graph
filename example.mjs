@@ -313,8 +313,17 @@ const incHandle = createIncrementalGraph(weatherCycle)
 const incPreview = incHandle.evaluate([{ scope: 'weather', id: 'station', from: '1', to: '2' }])
 console.log('incremental evaluate:', {
   mode: incHandle.stats().mode,
+  reviewPaths: planReview(weatherCycle, [{ scope: 'weather', id: 'station', from: '1', to: '2' }]).items.map(i => i.shortestPath),
   unresolvedCycleNodes: incPreview.unresolvedCycleNodes,
 })
+
+const rewired = createIncrementalGraph({
+  scope: 'books', complete: true,
+  nodes: ['edition', 'guide'].map(id => ({ scope: 'books', id, version: '1', inputs: [] })),
+}, { shape: 'versioned' })
+console.log('initial stale edges:', rewired.evaluate().staleEdges.length)
+rewired.rewireInputs({ id: 'guide', inputs: ['edition'] })
+if (rewired.rewiredShape === 'standard') console.log('rewired impact:', rewired.evaluate().affected)
 
 // 13. Optional workspace discovery and explicit confirmation (EG-20)
 const sampleDir = mkdtempSync(join(tmpdir(), 'oeg-example-discover-'))
@@ -325,6 +334,8 @@ try {
   const discovered = discoverGraph(sampleDir)
   const confirmed = confirmInferredEdges(discovered, { confirm: [discovered.inferredEdges[0]] })
   console.log('workspace discovery:', {
+    truncated: discovered.truncated,
+    unresolved: discovered.unresolved.length,
     explicitBefore: discovered.explicitEdges.length,
     inferredBefore: discovered.inferredEdges.length,
     explicitAfter: confirmed.explicitEdges.length,

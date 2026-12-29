@@ -94,7 +94,7 @@ function failedEdges(result) {
 
 function reviewNodes(ws, before, explicit, inferred, indexes) {
   const failures = failedEdges(before.result)
-  const byId = new Map()
+  const nodes = []
   for (const entry of ws.entries) {
     const { id, unresolved } = entry
     const finding = before.affected.get(id)
@@ -109,7 +109,7 @@ function reviewNodes(ws, before, explicit, inferred, indexes) {
       id, index: indexes.get(id), reasons, needsConfirmation, inferredInputs,
       provenInvalid: truth?.provenInvalid ?? false,
       parents: [], children: [], seeds: new Set(),
-      localRoot: unresolved || before.cycles.has(id),
+      localRoot: unresolved,
       must: unresolved, unresolved, replace: false, recover: false, usableFailedGroups: new Set(),
     }
     const unsatisfied = new Set(finding.unsatisfiedGroups)
@@ -127,16 +127,23 @@ function reviewNodes(ws, before, explicit, inferred, indexes) {
         if (failed.has(from)) {
           node.seeds.add(from)
           const source = ws.byId.get(from)
-          if (!source || source.tombstone) node.replace = true
-          else if (source.version === null) node.recover = true
+          if (group.mode === 'all-of' || !node.usableFailedGroups.has(i)) {
+            if (!source || source.tombstone) node.replace = true
+            else if (source.version === null) node.recover = true
+          }
         }
         if (before.affected.has(from)) causes.add(from)
       }
     }
     node.causes = causes
-    byId.set(id, node)
+    nodes.push(node)
   }
-  for (const node of byId.values()) {
+  return nodes
+}
+
+function linkNodes(nodes) {
+  const byId = new Map(nodes.map(n => [n.id, n]))
+  for (const node of nodes) {
     for (const id of node.causes) {
       const parent = byId.get(id)
       if (parent) {
@@ -145,7 +152,7 @@ function reviewNodes(ws, before, explicit, inferred, indexes) {
       }
     }
   }
-  return [...byId.values()]
+  return components(nodes)
 }
 
 // Verifications write only the consumer's own edges and commute at fixed
@@ -197,7 +204,8 @@ function unobservedClosure(ws) {
   return unobserved
 }
 
-function action(node, after) {
+function action(node, after, certified) {
+  if (certified) return 'none'
   if (node.needsConfirmation && node.inferredInputs.length) return 'confirmInput'
   if (node.unresolved) return 'rewire'
   if (node.replace) return 'replaceInput'
@@ -214,26 +222,42 @@ export function planReview(graph, changes = [], options = {}) {
   const { effectiveChanges } = validateChanges(ws.scope, ws.versions, readArray(changes), complete,
     ws.tombstones, shape !== 'standard')
   if (shape === 'standard') lift(ws)
-  let explicit
-  if (inferredEdges.length) {
-    const original = readSnapshot(writeSnapshot(ws), [], 'invalid change', { shapeHint: ws.shape })
-    applyChangesInPlace(original, effectiveChanges)
-    explicit = evaluate(original)
-  }
-  const inferred = addInferences(ws, inferredEdges)
-  applyChangesInPlace(ws, effectiveChanges)
-  const before = evaluate(ws)
   const indexes = new Map(ws.entries.map((e, i) => [e.id, i]))
-  const nodes = reviewNodes(ws, before, explicit ?? before, inferred, indexes)
-  const groups = components(nodes)
-  const after = simulate(ws, groups, before)
-  const unobserved = !complete && shape === 'versioned' ? unobservedClosure(ws) : new Set()
+  const original = inferredEdges.length
+    ? readSnapshot(writeSnapshot(ws), [], 'invalid change', { shapeHint: ws.shape })
+    : ws
+  const inferred = addInferences(ws, inferredEdges)
+  applyChangesInPlace(original, effectiveChanges)
+  const explicit = evaluate(original)
+  const nodes = reviewNodes(original, explicit, explicit, new Map(), indexes)
+  let groups = linkNodes(nodes)
+  const confirmed = simulate(original, groups, explicit)
+  const unobserved = !complete && shape === 'versioned' ? unobservedClosure(original) : new Set()
+
+  // Only new items can depend on guesses. Project them separately, then
+  // link the combined list once for paths, ordering and the count budget.
+  let tentative
+  if (inferred.size) {
+    applyChangesInPlace(ws, effectiveChanges)
+    const before = evaluate(ws)
+    const candidates = reviewNodes(ws, before, explicit, inferred, indexes)
+    tentative = simulate(ws, linkNodes(candidates), before)
+    for (const n of candidates) if (n.needsConfirmation) nodes.push(n)
+    nodes.sort((a, b) => a.index - b.index)
+    for (const n of nodes) {
+      n.parents = []
+      n.children = []
+      n.group = undefined
+    }
+    groups = linkNodes(nodes)
+  }
   tracePaths(nodes, indexes)
   const { ordered, truncated } = reviewOrder(groups, nodes, maxDownstreamWork)
   const mustCheck = [], afterUpstream = [], blocked = []
   let clearsIfUnchangedCount = 0, needsConfirmationCount = 0, paths = false
   for (const n of ordered) {
     const { id, reasons, provenInvalid, needsConfirmation, inferredInputs } = n
+    const after = needsConfirmation ? tentative : confirmed
     const waiting = !n.must && !after.affected.has(id)
     const certified = waiting && !provenInvalid && !needsConfirmation &&
       (shape === 'alternatives' ? after.fresh.has(id) : shape === 'versioned' && !unobserved.has(id))
@@ -248,7 +272,7 @@ export function planReview(graph, changes = [], options = {}) {
       clearance: certified ? 'certified' : waiting ? 'uncertified' : null,
       reasons, ...path, downstreamAffected: n.group.count,
       assessment: provenInvalid ? 'provenInvalid' : 'possibleImpact',
-      provenInvalid, needsConfirmation, inferredInputs, action: action(n, after),
+      provenInvalid, needsConfirmation, inferredInputs, action: action(n, after, certified),
     })
   }
   return {

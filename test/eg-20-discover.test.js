@@ -664,3 +664,176 @@ test('EG-20 acceptance: 200-Markdown-file synthetic travel guide scans read-only
     assert.deepEqual(snapshotTree(dir), beforeTree)
   })
 })
+
+test('incomplete scans cannot certify downstream files', () => withTempDir(dir => {
+  writeFiles(dir, { 'a.md': '', 'b.md': '[a](a.md)', 'c.md': '[b](b.md) [z](z.md)', 'd.md': '', 'z.md': 'z'.repeat(100) })
+  for (const limit of [{ maxFiles: 4 }, { maxFileBytes: 50 }]) {
+    const { graph, truncated, unresolved } = discoverGraph(dir, { assumeComplete: true, ...limit })
+    assert.ok(truncated.files || truncated.bytes)
+    assert.equal(unresolved.length, 1)
+    const from = graph.nodes[0].version
+    const plan = planReview(graph, [{ scope: graph.scope, id: 'a.md', from, to: '2' }])
+    assert.deepEqual([graph.complete, plan.items.at(-1).clearance], [false, 'uncertified'])
+  }
+}))
+
+test('CLI reports scan limits and unresolved targets', () => withTempDir(dir => {
+  writeFiles(dir, { 'a.md': '[missing](missing.md)', 'large.md': 'x'.repeat(5242881) })
+  const args = [CLI_PATH, 'checklist', dir, '--assume-complete']
+  const plan = JSON.parse(execFileSync(process.execPath, [...args, '--json']))
+  assert.deepEqual(plan.discovery?.truncated, { files: false, bytes: true })
+  assert.equal(plan.discovery.unresolved.length, 1)
+  assert.equal(plan.complete, false)
+  assert.match(execFileSync(process.execPath, args, { encoding: 'utf8' }), /bytes.*1 unresolved/)
+  fs.unlinkSync(path.join(dir, 'large.md'))
+  assert.equal(discoverGraph(dir, { assumeComplete: true }).graph.complete, false)
+}))
+
+test('deep exports retain literal dependencies', () => withTempDir(dir => {
+  let value = './a.js'
+  for (let i = 0; i < 34; i++) value = [value]
+  writeFiles(dir, { 'a.js': '', 'package.json': JSON.stringify({ exports: value }) })
+  assert.deepEqual(edgePairs(discoverGraph(dir).explicitEdges), ['a.js -> package.json'])
+}))
+
+test('Markdown ambiguity cannot hide a complete same-line link', () => withTempDir(dir => {
+  for (const text of [
+    '[read](b.md "title\n[see](a.md)")', '[x](b.md\n"[see](a.md)")',
+    '[label \\[ text](a.md)', '[read](\n"[x](a.md)")', '[outer](\n[x](a.md))',
+    '[ref]:\n# [x](a.md)', '[ref]:\n- [x](a.md)', '[ref]:\n> [x](a.md)',
+    '[open\n![x](a.md)\n](b.md)', '[open\n[[a.md]]\n](b.md)',
+    '[open\n[x][id]\n](b.md)\n\n[id]: a.md', '[open\n[x](a.md)\n][id]\n\n[id]: b.md',
+    '[open\n[x](a.md)\n]([broken', '[x](a.md)\n[ref]:\n# title',
+  ]) {
+    writeFiles(dir, { 'a.md': '', 'b.md': '', 'doc.md': text })
+    const result = discoverGraph(dir, { assumeComplete: true })
+    // A trailing [id] also stands alone as a same-line shortcut.
+    const expected = text.includes('][id]\n\n[id]: b.md') ? ['a.md', 'b.md'] : ['a.md']
+    assert.deepEqual(result.explicitEdges.map(e => e.from), expected, text)
+    if (!text.includes('\\[')) assert.equal(result.graph.complete, false, text)
+  }
+}))
+
+test('unreadable entries prevent certification', () => withTempDir(dir => {
+  writeFiles(dir, { 'a.md': '', 'sub/b.md': '[a](../a.md)' })
+  const failures = []
+  for (const method of ['lstatSync', 'readdirSync', 'openSync', 'fstatSync', 'readSync']) {
+    for (const code of ['EACCES', 'EIO', 'ENOENT', 'ELOOP']) {
+      const original = fs[method]
+      const file = method === 'readdirSync' ? 'sub' : 'sub/b.md'
+      let calls = 0
+      try {
+        fs[method] = function (arg, ...args) {
+          if (typeof arg === 'number' ? ++calls === 2 : arg === path.join(dir, file)) {
+            throw Object.assign(new Error('unavailable'), { code })
+          }
+          return original.call(this, arg, ...args)
+        }
+        const result = discoverGraph(dir, { assumeComplete: true })
+        if (result.graph.complete || !result.unresolved.some(u => u.file === file && u.kind === 'unreadable')) {
+          failures.push([method, code, result.graph.complete, result.unresolved])
+        }
+      } catch (error) {
+        failures.push([method, code, error.message])
+      } finally {
+        fs[method] = original
+      }
+    }
+  }
+  assert.deepEqual(failures, [])
+  assert.equal(discoverGraph(dir, { assumeComplete: true }).graph.complete, true)
+}))
+
+test('Markdown continuations preserve independent references', () => withTempDir(dir => {
+  for (const prefix of ['[outer](\n', '[outer](b.md\n"', '[outer](\n<', '[outer](\n"', '[outer](b.md "title\n']) {
+    for (const use of ['[Jan]', '![Jan]']) {
+      const suffix = prefix.endsWith('<') ? '>)' : prefix.endsWith('(\n') ? ')' : '")'
+      writeFiles(dir, { 'a.md': '', 'b.md': '', 'doc.md': prefix + use + suffix + '\n\n[Jan]: a.md' })
+      const result = discoverGraph(dir, { assumeComplete: true })
+      assert.ok(result.explicitEdges.some(e => e.from === 'a.md' && e.line === 2), prefix + use)
+      fs.unlinkSync(path.join(dir, 'a.md'))
+      const missing = discoverGraph(dir, { assumeComplete: true })
+      assert.equal(missing.graph.complete, false)
+      assert.ok(missing.unresolved.some(u => u.line === 2 && u.kind === 'missing-target'))
+    }
+  }
+}))
+
+const markdownPrefixes = ['- ', '* ', '+ ', '1. ', '42) ', '> ', '>> ', '> > ', '  > ', '   - ', '> - ', '- > ']
+
+test('Markdown list and quote text keeps same-line links', () => withTempDir(dir => {
+  for (const prefix of markdownPrefixes) {
+    writeFiles(dir, { 'a.md': '', 'doc.md': prefix + '[Budget]: see [schedule](a.md)' })
+    const result = discoverGraph(dir, { assumeComplete: true })
+    assert.deepEqual(edgePairs(result.explicitEdges), ['a.md -> doc.md'], prefix)
+    assert.equal(result.graph.complete, true)
+  }
+}))
+
+test('Markdown labels never bridge lines or block boundaries', () => withTempDir(dir => {
+  for (const middle of ['===', '---', '==', '  =====', '> ~~~', '> ```', '> > ~~~~', '>  ```js',
+    '# heading', '- item', '', 'plain text']) {
+    const prefix = middle.startsWith('>') ? '> ' : ''
+    writeFiles(dir, { 'a.md': '', 'doc.md': prefix + '[See Budget\n' + middle + '\n' + prefix + 'notes](a.md)' })
+    const result = discoverGraph(dir, { assumeComplete: true })
+    assert.deepEqual(result.explicitEdges, [], middle)
+    assert.deepEqual(result.inferredEdges.map(e => [e.from, e.line]), [['a.md', 3]])
+    assert.deepEqual(result.unresolved, [{ file: 'doc.md', line: 1, kind: 'unsupported-syntax' }])
+    assert.equal(result.graph.complete, false)
+  }
+}))
+
+test('Markdown escaped brackets leave split definitions open', () => withTempDir(dir => {
+  for (const key of ['Budget', 'Q1', 'line item', 'v2.3', 'a-b', 'A/B', 'C++', 'x_y', 'draft!', '1', 'a[b]', 'cost:']) {
+    const label = '[' + key + '\\]'
+    writeFiles(dir, { 'my source.md': '', 'doc.md': 'See ' + label + ' 2023]\n\n' + label + '\r\n2023]: <my source.md>' })
+    const result = discoverGraph(dir, { assumeComplete: true })
+    assert.deepEqual(result.explicitEdges, [])
+    assert.deepEqual(result.unresolved, [{ file: 'doc.md', line: 3, kind: 'unsupported-syntax' }], key)
+    assert.equal(result.graph.complete, false)
+  }
+}))
+
+test('Markdown split labels preserve inferred filenames and saved confirmations', () => withTempDir(dir => {
+  for (const [i, prefix] of markdownPrefixes.entries()) {
+    const file = i ? 'source-' + i + '.md' : 'a.md'
+    writeFiles(dir, { [file]: '', 'b.md': '', 'doc.md': (i ? prefix : '') + '[See Budget ' + file + '\n2023](b.md)' })
+    const result = discoverGraph(dir, { assumeComplete: true })
+    const saved = { from: file, to: 'doc.md' }
+    const confirmed = confirmInferredEdges(result, { confirm: [saved] })
+    assert.deepEqual(edgePairs(confirmed.explicitEdges), [file + ' -> doc.md'])
+    assert.deepEqual(edgePairs(confirmed.inferredEdges), ['b.md -> doc.md'])
+    assert.deepEqual(result.unresolved.map(u => u.line), [1])
+    assert.equal(result.graph.complete, false)
+  }
+}))
+
+for (const [kind, examples] of Object.entries({
+  'definition destinations': ['[ref]:', ' [ref]:  ', '   [x]:\t', '[ref]: path(foo'],
+  'angle definitions': ['[ref]: <my source', '[ref]: <', '[ref]: <a\\>'],
+  'definition titles': ['[ref]: a.md "title', '[ref]: <a.md> (title', "[ref]: a.md 'title"],
+  'inline destinations': ['[x](', '![x](<file', '[x](a(b)', 'end](', '[x](<a)b', '[x](a.md "open)'],
+  'inline titles': ['[x](a.md "title', "[x](a.md 'title", '[x](a.md (title'],
+  'reference labels': ['[x][ref', '![x][ref', '[ref'],
+  'nested brackets': ['[one [two', '[one [two]', '[[wiki'],
+})) {
+  test('Markdown reports open ' + kind + ' once per prose line', () => withTempDir(dir => {
+    for (const open of examples) {
+      writeFiles(dir, { 'doc.md': 'intro\n' + open + '\n[next](a.md)', 'a.md': '' })
+      const result = discoverGraph(dir, { assumeComplete: true })
+      assert.deepEqual(result.unresolved, [{ file: 'doc.md', line: 2, kind: 'unsupported-syntax' }], open)
+      assert.deepEqual(edgePairs(result.explicitEdges), ['a.md -> doc.md'])
+      assert.equal(result.graph.complete, false)
+    }
+  }))
+}
+
+test('Markdown closed syntax and code keep line-based coverage', () => withTempDir(dir => {
+  for (const line of ['[x]()', '[x][unknown]', '[x]', '[x](#anchor)', '[x](a.md "title")', '[ref]: <a.md>',
+    '[ref]: a.md "title"', '\\[literal', '`[open`', '<!-- [open -->', '~~~\n[x](\n~~~', '```\n[ref]:\n```']) {
+    writeFiles(dir, { 'doc.md': line + '\ntext', 'a.md': '' })
+    const result = discoverGraph(dir, { assumeComplete: true })
+    assert.deepEqual(result.unresolved, [], line)
+    assert.equal(result.graph.complete, true)
+  }
+}))
