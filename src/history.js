@@ -638,7 +638,7 @@ function hasLaterCorrectionBefore(L, view, revision, sourceKnownAt) {
 // uncached verification (where the memo is call-local) — so interleaved
 // corrections stay polynomial (O(E * (C + 1)) across C distinct epochs, never
 // exponential O(2^C)). Returns `null` when derivation is not possible.
-function deriveAsRecordedEvent(L, recState, revision, sourceKnownAt, event, derivedMemo) {
+function deriveAsRecordedEvent(L, recState, revision, sourceKnownAt, event, derivedMemo, memoize = true) {
   const key = `${revision}:${sourceKnownAt}`
   if (derivedMemo.has(key)) {
     return derivedMemo.get(key)
@@ -673,7 +673,7 @@ function deriveAsRecordedEvent(L, recState, revision, sourceKnownAt, event, deri
     recState.tracker = null
     derived = null
   }
-  derivedMemo.set(key, derived)
+  if (memoize) derivedMemo.set(key, derived)
   return derived
 }
 
@@ -1229,14 +1229,16 @@ function reverifiedInputs(L, a, b, cleared) {
   const candidates = new Set(cleared)
   const view = viewOf(L, b.knownAt)
   const recState = { tracker: null }
-  const memo = new Map()
+  // Reuse correction records and memoize nested replay locally. The scan
+  // visits each check once, so only its latest approval per input must survive.
+  const memo = new Map(L.cache.derivedApprovals)
   for (let r = Math.min(a.revision + 1, view.firstCorrectionTarget); r <= b.revision; r++) {
     const { event, sourceKnownAt } = effectiveEventInfo(L, view, r)
     if (event === null || !candidates.has(event.id)) continue
     // Replacing the dependency list replaces the edges that were checked.
     if (event.type === 'rewire') checked.delete(event.id)
     if (event.type !== 'reverify' || (r <= a.revision && sourceKnownAt <= a.knownAt)) continue
-    const approved = event.approved ?? deriveAsRecordedEvent(L, recState, r, sourceKnownAt, event, memo)
+    const approved = event.approved ?? deriveAsRecordedEvent(L, recState, r, sourceKnownAt, event, memo, false)
     if (approved === null) continue
     if (!checked.has(event.id)) checked.set(event.id, new Map())
     const byInput = checked.get(event.id)

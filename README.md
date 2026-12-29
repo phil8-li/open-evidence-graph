@@ -140,7 +140,7 @@ result.uncertifiedNodes // -> ['dark']
 
 ## Maturity and limitations
 
-Version `0.4.0` (unreleased and untagged on `main`; `v0.1.0` tagged; EG-01 through EG-16 plus 0.4 long-lived host hardening implemented; `"private": true`, 254 tests and 0 runtime dependencies).
+Version `0.4.0` (unreleased and untagged on `main`; `v0.1.0` tagged; EG-01 through EG-16 plus 0.4 long-lived host hardening implemented; `"private": true`, 255 tests and 0 runtime dependencies).
 
 - Pure JSON evidence computation: does not watch files, fetch remote inputs, run tasks, or authorize actions.
 - Standard 0.1 snapshot shape (`inputs: string[]`) does not persist edge approvals across calls; use versioned or alternatives shapes when approvals must persist.
