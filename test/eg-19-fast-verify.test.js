@@ -378,3 +378,30 @@ test('EG-19: restore or reappear that would reach Number.MAX_SAFE_INTEGER is rej
     }
   }
 })
+
+test('adjacent corrections still compare growing correction prefixes', t => {
+  const totals = []
+  for (const count of [1, 2, 3, 4, 5, 8, 10, 20, 40, 80, 160]) {
+    const events = []
+    for (let i = 1; i <= count; i++) {
+      const change = ch(upd('a', i, i + 1))
+      events.push(change, { type: 'correction', corrects: events.length + 1, replacement: change })
+    }
+    const ledger = appendHistory(createHistoryLedger(graph([alt('a')])), events)
+    let records = 0
+    const stringify = JSON.stringify
+    try {
+      JSON.stringify = (value, ...args) => {
+        if (Array.isArray(value) && typeof value[0]?.voided === 'boolean') records += value.length
+        return stringify(value, ...args)
+      }
+      assert.ok(verifyHistoryLedger(ledger).ok)
+    } finally {
+      JSON.stringify = stringify
+    }
+    totals.push(records)
+  }
+  t.diagnostic(JSON.stringify(totals))
+  const doc = readFileSync(new URL('../docs/ARCHITECTURE.md', import.meta.url), 'utf8')
+  if (totals.at(-1) >= 3 * totals.at(-2)) assert.doesNotMatch(doc, /Only repeated long rewinds/)
+})

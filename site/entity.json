@@ -26,7 +26,7 @@
     "verifiedDate": "2026-12-29"
   },
   "facts": {
-    "tests": 299,
+    "tests": 335,
     "dependencies": 0,
     "nodeEngine": ">=22.12.0",
     "coreExports": 21,

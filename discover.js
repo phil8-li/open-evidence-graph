@@ -18,7 +18,6 @@ import { isBudgetInteger, isNonEmptyCode, isRecord, readArray } from './src/vali
 const SCOPE = 'workspace'
 const DEFAULT_MAX_FILES = 10_000
 const DEFAULT_MAX_FILE_BYTES = 5 * 1024 * 1024
-const MAX_JSON_WALK_DEPTH = 32
 const NOFOLLOW_FLAG = typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0
 
 const DISCOVER_OPTION_KEYS = new Set(['maxFiles', 'maxFileBytes', 'assumeComplete'])
@@ -151,11 +150,8 @@ function readFileNoFollow(fullPath, maxFileBytes) {
       chunks.push(Buffer.from(buf.subarray(0, n)))
     }
     return { status: 'ok', buffer: chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total) }
-  } catch (err) {
-    if (err && (err.code === 'ELOOP' || err.code === 'ENOENT' || err.code === 'EISDIR')) {
-      return { status: 'skip' }
-    }
-    throw new Error('io error')
+  } catch {
+    return { status: 'unreadable' }
   } finally {
     if (fd !== undefined) {
       try {
@@ -167,19 +163,24 @@ function readFileNoFollow(fullPath, maxFileBytes) {
   }
 }
 
-function scanDirectory(rootDir, maxFiles, maxFileBytes) {
+function scanDirectory(rootDir, maxFiles, maxFileBytes, collector) {
+  const unreadable = rel => collector.addUnresolved(rel || '.', 1, 'unreadable')
+  const files = []
+  const truncated = { files: false, bytes: false }
   let rootStat
   try {
     rootStat = fs.lstatSync(rootDir)
-  } catch {
+  } catch (err) {
+    if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') {
+      unreadable('.')
+      return { files, truncated }
+    }
     throw new Error('invalid path')
   }
   if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
     throw new Error('invalid path')
   }
 
-  const files = []
-  const truncated = { files: false, bytes: false }
   // Iterative pre-order DFS in ascending code-unit order.
   const stack = [{ kind: 'dir', abs: rootDir, rel: '' }]
 
@@ -199,7 +200,10 @@ function scanDirectory(rootDir, maxFiles, maxFileBytes) {
         truncated.bytes = true
         continue
       }
-      if (read.status !== 'ok') continue
+      if (read.status !== 'ok') {
+        unreadable(current.rel)
+        continue
+      }
       files.push({
         rel: current.rel,
         version: sha256Hex(read.buffer),
@@ -212,7 +216,8 @@ function scanDirectory(rootDir, maxFiles, maxFileBytes) {
     try {
       names = fs.readdirSync(current.abs)
     } catch {
-      throw new Error('io error')
+      unreadable(current.rel)
+      continue
     }
     names.sort(compareCodeUnits)
 
@@ -220,15 +225,16 @@ function scanDirectory(rootDir, maxFiles, maxFileBytes) {
     for (let i = 0; i < names.length; i++) {
       const name = names[i]
       if (name.includes('\0') || name.trim().length === 0) continue
+      const childRel = current.rel === '' ? name : `${current.rel}/${name}`
       const childAbs = path.join(current.abs, name)
       let st
       try {
         st = fs.lstatSync(childAbs)
       } catch {
+        unreadable(childRel)
         continue
       }
       if (st.isSymbolicLink()) continue
-      const childRel = current.rel === '' ? name : `${current.rel}/${name}`
       if (st.isDirectory()) {
         if (name.startsWith('.') || name === 'node_modules') continue
         pending.push({ kind: 'dir', abs: childAbs, rel: childRel })
@@ -788,6 +794,61 @@ function parseMarkdownLinksInLine(prose, fileRel, baseDir, lineNum, refDefs, ctx
   return masked.join('')
 }
 
+// Check only for unfinished syntax. Never consume text from the next line
+// or change which paths the single-line parser sees.
+function hasOpenMarkdown(prose, remainder) {
+  const definition = /^ {0,3}\[((?:\\.|[^\\\]])+)\]:[ \t]*(.*)$/.exec(prose)
+  if (definition && !definition[1].startsWith('^')) {
+    const body = definition[2]
+    if (!body) return true
+    const target = body.startsWith('<') ? /^<(?:\\.|[^\\>])*>/.exec(body) : /^\S+/.exec(body)
+    if (!target) return true
+    if (!body.startsWith('<')) {
+      let depth = 0
+      for (let i = 0; i < target[0].length; i++) {
+        if (body[i] === '\\') i++
+        else if (body[i] === '(') depth++
+        else if (body[i] === ')' && depth) depth--
+      }
+      if (depth) return true
+    }
+    const title = body.slice(target[0].length).trimStart()
+    if (/^["'(]/.test(title)) {
+      const end = title[0] === '(' ? ')' : title[0]
+      for (let i = 1; i < title.length; i++) {
+        if (title[i] === '\\') i++
+        else if (title[i] === end) return false
+      }
+      return true
+    }
+  }
+
+  // Completed links, comments and code spans are already masked.
+  let brackets = 0
+  let parens = 0
+  let delimiter = null
+  for (let i = 0; i < remainder.length; i++) {
+    const ch = remainder[i]
+    if (ch === '\\') i++
+    else if (delimiter) {
+      if (ch === delimiter) delimiter = null
+    } else if (parens) {
+      if (ch === '(') parens++
+      else if (ch === ')') parens--
+      else if (ch === '<') delimiter = '>'
+      else if ((ch === '"' || ch === "'") && /\s/.test(remainder[i - 1])) delimiter = ch
+    } else if (ch === '[') brackets++
+    else if (ch === ']') {
+      if (brackets) brackets--
+      if (remainder[i + 1] === '(') {
+        parens++
+        i++
+      }
+    }
+  }
+  return brackets > 0 || parens > 0
+}
+
 function parseMarkdown(fileRel, text, ctx, collector) {
   const baseDir = dirOf(fileRel)
   const lines = text.split(/\r?\n/)
@@ -876,6 +937,9 @@ function parseMarkdown(fileRel, text, ctx, collector) {
       collector,
       entry.isRefDef,
     )
+    if (hasOpenMarkdown(entry.prose, remainder)) {
+      collector.addUnresolved(fileRel, entry.line, 'unsupported-syntax')
+    }
     scanTextForInferredPaths(remainder, fileRel, baseDir, entry.line, 'markdown-prose', ctx, collector)
   }
 
@@ -1028,18 +1092,18 @@ function parsePackageJson(file, pkgIndex, ctx, collector) {
   }
 
   if (data.exports !== undefined) {
-    const stack = [{ value: data.exports, depth: 0 }]
+    // The file byte budget bounds this iterative walk over parsed JSON.
+    const stack = [data.exports]
     while (stack.length > 0) {
-      const { value, depth } = stack.pop()
-      if (depth > MAX_JSON_WALK_DEPTH) continue
+      const value = stack.pop()
       if (typeof value === 'string') {
         addEntryPath(value, 'exports', 'package-export')
       } else if (Array.isArray(value)) {
-        for (let i = value.length - 1; i >= 0; i--) stack.push({ value: value[i], depth: depth + 1 })
+        for (let i = value.length - 1; i >= 0; i--) stack.push(value[i])
       } else if (isRecord(value)) {
         const keys = Object.keys(value).sort(compareCodeUnits)
         for (let i = keys.length - 1; i >= 0; i--) {
-          stack.push({ value: value[keys[i]], depth: depth + 1 })
+          stack.push(value[keys[i]])
         }
       }
     }
@@ -1315,7 +1379,8 @@ function parseMakefile(fileRel, text, ctx, collector, virtualNodes) {
 export function discoverGraph(dir, options) {
   const rootDir = validateDirPath(dir)
   const { maxFiles, maxFileBytes, assumeComplete } = readDiscoverOptions(options)
-  const { files, truncated } = scanDirectory(rootDir, maxFiles, maxFileBytes)
+  const collector = createCollector()
+  const { files, truncated } = scanDirectory(rootDir, maxFiles, maxFileBytes, collector)
 
   const fileSet = new Set()
   const versions = new Map()
@@ -1348,7 +1413,6 @@ export function discoverGraph(dir, options) {
   for (const list of byStem.values()) list.sort(compareCodeUnits)
 
   const ctx = { fileSet, byBasename, byStem }
-  const collector = createCollector()
   const virtualNodes = new Map()
 
   for (const file of markdownFiles) {
@@ -1403,7 +1467,7 @@ export function discoverGraph(dir, options) {
   return deepFreeze({
     graph: {
       scope: SCOPE,
-      complete: assumeComplete,
+      complete: assumeComplete && !truncated.files && !truncated.bytes && unresolved.length === 0,
       nodes,
     },
     explicitEdges,

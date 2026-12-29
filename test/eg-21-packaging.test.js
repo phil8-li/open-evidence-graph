@@ -184,3 +184,66 @@ test('EG-21: scripts/render-og.mjs exists and site/og.png is a valid 1200x630 PN
   assert.equal(png.readUInt32BE(16), 1200)
   assert.equal(png.readUInt32BE(20), 630)
 })
+
+test('packed README CLI runs in an empty directory', () => {
+  withPackedTarball(({ work, tarball }) => {
+    const cwd = path.join(work, 'empty')
+    fs.mkdirSync(cwd)
+    execFileSync('tar', ['-xzf', tarball, '-C', work])
+    const readme = fs.readFileSync(path.join(work, 'package', 'README.md'), 'utf8')
+    const block = [...readme.matchAll(/~~~sh\n([\s\S]*?)\n~~~/g)].find(m => m[1].includes('checklist '))
+    const env = { ...process.env, npm_config_offline: 'true' }
+    execFileSync('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', tarball], { cwd, env })
+    const stdout = execFileSync('sh', ['-ec', block[1]], { cwd, env, encoding: 'utf8' })
+    assert.match(stdout, /mustCheck: "summary.md"/)
+  })
+})
+
+test('site counts match the main entry', async () => {
+  const api = Object.values(await import('../index.js'))
+  const html = fs.readFileSync(path.join(ROOT_DIR, 'site/index.html'), 'utf8')
+  assert.ok(html.includes(`${api.filter(v => typeof v === 'function').length} functions`))
+  assert.ok(html.includes('mutable handle'))
+  const { facts } = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'site/entity.json'), 'utf8'))
+  for (const file of ['README.md', 'docs/TESTING.md', 'docs/REQUIREMENTS.md', 'site/index.html',
+    'site/index.md', 'site/llms.txt', 'site/llms-full.txt', 'site/og.svg']) {
+    assert.ok(fs.readFileSync(path.join(ROOT_DIR, file), 'utf8').includes(`${facts.tests} tests`), file)
+  }
+})
+
+test('verification cost includes correction distances', () => {
+  const doc = fs.readFileSync(path.join(ROOT_DIR, 'docs/ARCHITECTURE.md'), 'utf8')
+  assert.ok(!doc.includes('verifyHistoryLedger` at `O(R^2)'))
+})
+
+test('preview renderer keeps the sandbox enabled', () => {
+  const script = fs.readFileSync(path.join(ROOT_DIR, 'scripts/render-og.mjs'), 'utf8')
+  assert.ok(!script.includes('--no-sandbox'))
+})
+
+test('site budget records its measured baseline', () => {
+  const script = fs.readFileSync(path.join(ROOT_DIR, 'site/check.mjs'), 'utf8')
+  assert.ok(script.includes('916,033') && script.includes('700 KiB'))
+})
+
+test('site budget counts staged bytes', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'site-budget-'))
+  try {
+    execFileSync(process.execPath, ['site/stage.mjs', dir], { cwd: ROOT_DIR })
+    const files = fs.readdirSync(dir, { recursive: true }).map(file => fs.statSync(path.join(dir, file))).filter(s => s.isFile())
+    const bytes = files.reduce((sum, file) => sum + file.size, 0)
+    const output = execFileSync(process.execPath, ['site/check.mjs'], { cwd: ROOT_DIR, encoding: 'utf8' })
+    assert.equal(Number(output.match(/(\d+) bytes/)[1]), bytes)
+    const { stagedBytes } = await import('../site/stage.mjs')
+    let expected = bytes
+    for (const file of ['demo/index.html', 'index.md', 'og.png', 'demo/app.js']) {
+      for (const extra of ['x', 'é', 'a'.repeat(1024)]) {
+        fs.appendFileSync(path.join(dir, file), extra)
+        expected += Buffer.byteLength(extra)
+        assert.equal(stagedBytes(dir), expected)
+      }
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})

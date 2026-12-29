@@ -43,9 +43,9 @@ function renderWithChrome(chromeCmd, svgText, outputPath) {
       '<html><head><meta charset="utf-8"><style>',
       `*{margin:0;padding:0;box-sizing:border-box}`,
       `html,body{width:${EXPECTED_WIDTH}px;height:${EXPECTED_HEIGHT}px;overflow:hidden;background:#0c1117}`,
-      `svg{display:block;width:${EXPECTED_WIDTH}px;height:${EXPECTED_HEIGHT}px}`,
+      `img{display:block;width:${EXPECTED_WIDTH}px;height:${EXPECTED_HEIGHT}px}`,
       '</style></head><body>',
-      svgText,
+      '<img alt="" src="data:image/svg+xml;base64,' + Buffer.from(svgText).toString('base64') + '">',
       '</body></html>',
     ].join('')
     writeFileSync(htmlPath, html, 'utf8')
@@ -54,7 +54,6 @@ function renderWithChrome(chromeCmd, svgText, outputPath) {
       [
         '--headless=new',
         '--disable-gpu',
-        '--no-sandbox',
         '--hide-scrollbars',
         '--force-device-scale-factor=1',
         `--window-size=${EXPECTED_WIDTH},${EXPECTED_HEIGHT}`,

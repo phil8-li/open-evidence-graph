@@ -33,7 +33,8 @@ async function loadInput(path, options) {
     if (options.confirmations) {
       discovery = confirmInferredEdges(discovery, readJson(options.confirmations))
     }
-    return { graph: discovery.graph, inferredEdges: discovery.inferredEdges }
+    const { graph, inferredEdges, truncated, unresolved } = discovery
+    return { graph, inferredEdges, discovery: { truncated, unresolved } }
   }
   if (options.confirmations || options.assumeComplete) throw new Error('invalid options')
   return { graph: readJson(path), inferredEdges: [] }
@@ -53,7 +54,7 @@ function changesFor(graph, options) {
 function print(plan) {
   console.log(`${plan.mustCheckFirstCount} must check first; ${plan.clearsIfUnchangedCount} clear if unchanged; ` +
     `${plan.uncertifiedIfUnchangedCount} not certified; ${plan.blockedCount} blocked; ` +
-    `${plan.remainingIfChangedCount} remaining if changed`)
+    `up to ${plan.remainingIfChangedCount} remaining on this list if changed`)
   for (const item of plan.items) {
     const note = item.needsConfirmation ? ' (needs confirmation)' : ''
     const path = item.shortestPath.map(id => JSON.stringify(id))
@@ -65,8 +66,15 @@ function print(plan) {
 
 try {
   const { path, options } = parse(process.argv.slice(2))
-  const { graph, inferredEdges } = await loadInput(path, options)
+  const { graph, inferredEdges, discovery } = await loadInput(path, options)
   const plan = planReview(graph, changesFor(graph, options), { inferredEdges })
+  if (discovery && (discovery.truncated.files || discovery.truncated.bytes || discovery.unresolved.length)) {
+    plan.discovery = discovery
+    if (!options.json) {
+      const limits = Object.keys(discovery.truncated).filter(key => discovery.truncated[key])
+      console.log(`Incomplete scan (truncated: ${limits.join(', ') || 'none'}; ${discovery.unresolved.length} unresolved)`)
+    }
+  }
   if (options.json) console.log(JSON.stringify(plan))
   else print(plan)
 } catch {

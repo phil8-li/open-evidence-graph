@@ -1351,6 +1351,7 @@ export type ReviewPlan = {
   readonly clearsIfUnchangedCount: number
   readonly uncertifiedIfUnchangedCount: number
   readonly blockedCount: number
+  /** Upper bound among currently listed items outside the first checks. Replan on change. */
   readonly remainingIfChangedCount: number
   readonly needsConfirmationCount: number
   readonly truncated: { readonly paths: boolean; readonly downstream: boolean }
@@ -1379,6 +1380,8 @@ export type IncrementalEvalStats = {
 
 export type IncrementalStandardGraph = {
   readonly shape: 'standard'
+  /** Current evaluator when different from the initial shape. */
+  readonly rewiredShape?: 'versioned' | undefined
   evaluate(changes?: readonly GraphChange[] | undefined): ImpactResult | LifecycleImpactResult
   applyChanges(changes: readonly GraphChange[]): void
   reverifyInputs(request: ReverifyRequest): void
@@ -1389,6 +1392,8 @@ export type IncrementalStandardGraph = {
 
 export type IncrementalVersionedGraph = {
   readonly shape: 'versioned'
+  /** Current evaluator when different from the initial shape. */
+  readonly rewiredShape?: 'standard' | undefined
   evaluate(
     changes?: readonly GraphChange[] | undefined,
   ): SnapshotValidationResult | LifecycleSnapshotValidationResult
@@ -1411,6 +1416,7 @@ export type IncrementalAlternativeGraph = {
   stats(): IncrementalEvalStats
 }
 
+/** An edgeless rewire can change the runtime shape. Check shape again after rewiring. */
 export type IncrementalGraph =
   | IncrementalStandardGraph
   | IncrementalVersionedGraph

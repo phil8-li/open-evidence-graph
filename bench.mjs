@@ -5,6 +5,7 @@
 // evidence on single nodes and the lineage of restored nodes. Section 12 covers
 // the optional append-only ledger file adapter (EG-15).
 
+import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -395,21 +396,28 @@ console.log(
     const h = createIncrementalGraph(g, { shape })
     const incTimes = []
     const fullTimes = []
+    // Measure repeated incremental queries together. Interleaving 100k-node
+    // rebuilds charges their allocation pressure to subsequent small queries.
+    const samples = []
     for (let t = 0; t < 50; t++) {
       const c = [{ scope: 'bench', id: `n${((t * 37) % (BIG / 50)) * 50}`, from: 'v1', to: 'v2' }]
       const t0 = performance.now()
-      h.evaluate(c)
+      const actual = h.evaluate(c)
       const dt = performance.now() - t0
       if (t >= 10) incTimes.push(dt)
-      if (t === 10 || t === 25 || t === 40) {
-        const f0 = performance.now()
-        fullFn(g, c)
-        fullTimes.push(performance.now() - f0)
-      }
+      samples.push({ c, actual })
+    }
+    for (const [t, { c, actual }] of samples.entries()) {
+      const f0 = performance.now()
+      const expected = fullFn(g, c)
+      if (t >= 10) fullTimes.push(performance.now() - f0)
+      assert.deepEqual(actual, expected)
     }
     const med = quantile(incTimes, 0.5)
     const p95 = quantile(incTimes, 0.95)
     const fullMed = quantile(fullTimes, 0.5)
+    assert(p95 < 20, `Incremental p95 reached ${p95} ms`)
+    assert(fullMed / p95 >= 10, `Speedup below 10x: ${fullMed / p95}`)
     console.log(
       `incremental (${shape}${cyclic ? ' cycle' : ''}, N=${BIG}): med ${med.toFixed(2)} ms | p95 ${p95.toFixed(2)} ms | full med ${fullMed.toFixed(1)} ms | speedup ${(fullMed / p95).toFixed(1)}x p95 | mode=${h.stats().mode}`,
     )

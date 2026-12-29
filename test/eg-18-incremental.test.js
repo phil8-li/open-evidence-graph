@@ -339,3 +339,69 @@ test('EG-18: reaching MAX_SAFE_INTEGER generation rejects subsequent mutators an
     assert.deepEqual(h.snapshot(), afterRestore)
   }
 })
+
+test('edgeless rewires switch evaluators atomically', () => {
+  const h = createIncrementalGraph(graph(...['s', 'b'].map(id => ({ scope, id, version: '1', inputs: [] }))))
+  h.rewireInputs({ id: 'b', inputs: ['s'] })
+  assert.equal(h.shape, 'standard')
+  check(h, h.snapshot(), [change('s')], impact)
+  const previous = h.snapshot()
+  assert.throws(() => h.rewireInputs({ id: 'b', inputs: [edge('s')] }))
+  assert.deepEqual(h.snapshot(), previous)
+  h.rewireInputs({ id: 'b', inputs: [] })
+  h.rewireInputs({ id: 'b', inputs: [edge('s')] })
+  assert.equal(h.shape, 'versioned')
+  check(h, h.snapshot(), [change('s')], validateSnapshot)
+})
+
+test('benchmark rejects mismatches, slow updates and insufficient speedup', async () => {
+  const { readFileSync } = await import('node:fs')
+  const source = readFileSync(new URL('../bench.mjs', import.meta.url), 'utf8')
+  const section = source.slice(source.indexOf('// 13. Incremental'))
+  assert.ok(section.includes('assert.deepEqual('))
+  assert.ok(section.includes('assert(p95 < 20'))
+  assert.ok(section.includes('assert(fullMed / p95 >= 10'))
+})
+
+test('full evaluation counts committed edges after shape changes', () => {
+  const ids = Array.from({ length: 12 }, (_, i) => 's' + i)
+  for (const shape of ['standard', 'versioned']) {
+    const h = createIncrementalGraph(graph(...[...ids, 'b'].map(id => ({ scope, id, version: '1', inputs: [] }))), { shape })
+    const counts = []
+    for (let n = 12; n >= 0; n--) {
+      const inputs = ids.slice(0, n).map(id => shape === 'standard' ? edge(id) : id)
+      h.rewireInputs({ id: 'b', inputs })
+      check(h, h.snapshot(), [], shape === 'standard' ? validateSnapshot : impact)
+      assert.equal(h.rewiredShape, shape === 'standard' ? 'versioned' : 'standard')
+      counts.push(h.stats().visitedEdges)
+    }
+    assert.deepEqual(counts, Array.from({ length: 13 }, (_, i) => 12 - i))
+  }
+})
+
+test('incremental benchmark executes all three guards', async () => {
+  const { readFileSync } = await import('node:fs')
+  const source = readFileSync(new URL('../bench.mjs', import.meta.url), 'utf8')
+  // Run the actual loop with tiny blocks and deterministic timings.
+  const run = new Function('assert', 'createIncrementalGraph', 'impact', 'validateSnapshot',
+    'evaluateAlternatives', 'performance', 'console',
+    source.slice(source.indexOf('// 13. Incremental')).replace('100000', '50'))
+  function measure(inc, baseline, wrong = false) {
+    let now = 0
+    const clock = { now: () => now }
+    let calls = 0
+    const full = () => {
+      assert.ok(calls >= 50, 'isolate incremental timing from full graph allocations')
+      now += baseline
+      return { affected: [] }
+    }
+    const handle = { evaluate() { calls++; now += inc; return wrong ? {} : { affected: [] } }, stats: () => ({}) }
+    run(assert, () => { calls = 0; return handle }, full, full, full, clock, { log() {} })
+  }
+  for (let i = 1; i <= 12; i++) {
+    measure(i, i * 10)
+    assert.throws(() => measure(i, i * 10, true), assert.AssertionError)
+    assert.throws(() => measure(19 + i, 500), /Incremental p95/)
+    assert.throws(() => measure(i, i * 10 - 1), /Speedup/)
+  }
+})

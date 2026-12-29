@@ -1,6 +1,6 @@
 // Stages the static landing page, browser-safe library ESM modules, and interactive
 // demo into .site/ without modifying repository source or package.json files.
-import { copyFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import entity from './entity.json' with { type: 'json' }
 
@@ -139,8 +139,16 @@ export function stageDemoHtml(html) {
   return withIcons.replace('  </head>', `${headTags}\n  </head>`)
 }
 
-if (import.meta.main) {
-  const target = resolve(process.argv[2] || '.site')
+export function stagedBytes(staged) {
+  let totalBytes = 0
+  for (const file of readdirSync(staged, { recursive: true })) {
+    const stat = statSync(join(staged, file))
+    if (stat.isFile()) totalBytes += stat.size
+  }
+  return totalBytes
+}
+
+export function stage(target) {
   mkdirSync(target, { recursive: true })
   if (readdirSync(target).length) {
     throw new Error('Choose an empty destination directory for staging')
@@ -155,5 +163,10 @@ if (import.meta.main) {
     }
   }
   writeFileSync(join(target, '.nojekyll'), '')
+}
+
+if (import.meta.main) {
+  const target = resolve(process.argv[2] || '.site')
+  stage(target)
   console.log(`Staged ${files.length} files plus .nojekyll into ${target}`)
 }

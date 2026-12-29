@@ -1,7 +1,9 @@
 // Static gate for the staged site artifact.
 import assert from 'node:assert/strict'
-import { readFileSync, statSync } from 'node:fs'
-import { files, siteFiles, source, stageDemoHtml } from './stage.mjs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { files, siteFiles, source, stage, stagedBytes, stageDemoHtml } from './stage.mjs'
 import entity from './entity.json' with { type: 'json' }
 import pkg from '../package.json' with { type: 'json' }
 
@@ -23,10 +25,16 @@ assert(!files.includes('cli.js'), 'Node-only cli.js must not be staged for brows
 // 3. Validate every staged file for leaks, size, HTML structure, and internal links
 const base = entity.url
 const leakPattern = /(?:\/home\/|\/Users\/|file:\/\/|localhost:|127\.0\.0\.1|@users\.noreply|phils-[\w-]+|\bgo\/|\w+\.corp\.|BEGIN [A-Z ]*PRIVATE KEY|gh[pousr]_[\w]{30,})/i
-let totalBytes = 0
+const staged = mkdtempSync(join(tmpdir(), 'site-check-'))
+let totalBytes
+try {
+  stage(staged)
+  totalBytes = stagedBytes(staged)
+} finally {
+  rmSync(staged, { recursive: true, force: true })
+}
 
 for (const file of files) {
-  totalBytes += statSync(source(file)).size
   if (/\.(png|ico|woff2|jpg)$/.test(file)) continue
   const raw = file === 'demo/index.html' ? stageDemoHtml(read(file)) : read(file)
   assert.doesNotMatch(raw, leakPattern, `Potential secret or local path leak in ${file}`)
@@ -72,6 +80,10 @@ for (const file of files) {
   }
 }
 
+// The staged explorer includes the browser-side graph modules, including
+// incremental evaluation and independent replay. The measured 916,033-byte
+// baseline exceeded 700 KiB. After the fixes the set measures 940,806 bytes.
+// Keep the complete uncompressed set under 1 MiB.
 assert(totalBytes < 1024 * 1024, `Staged site exceeds 1 MiB budget (${totalBytes} bytes)`)
 
 // 4. Validate og.png is a real 1200x630 PNG

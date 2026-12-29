@@ -2142,6 +2142,7 @@ export function createIncrementalGraph(graph, options = {}) {
     if (shape === null) shape = 'versioned'
   }
 
+  const initialShape = shape
   const n = rawNodes.length
   const ids = new Array(n)
   const idToIdx = new Map()
@@ -2577,7 +2578,12 @@ export function createIncrementalGraph(graph, options = {}) {
   function enterDriftAndRun(fn) {
     const snap = buildSnapshotFromState(state)
     const next = fn(snap)
+    // Validate and infer the committed representation before publishing either field.
+    const committed = readSnapshot(next, [], 'invalid graph', { defaultShape: shape })
+    state.totalDeclaredEdges = committed.entries.reduce((sum, entry) =>
+      sum + countDepsEdges(committed.shape, entry.tombstone?.former?.deps ?? entry.deps), 0)
     state.driftSnapshot = next
+    shape = committed.shape
     state.initialExplicitZeroGeneration = false
   }
 
@@ -3050,6 +3056,9 @@ export function createIncrementalGraph(graph, options = {}) {
   }
 
   return {
+    get rewiredShape() {
+      return shape === initialShape ? undefined : shape
+    },
     get shape() {
       return shape
     },
