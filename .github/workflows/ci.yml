@@ -47,6 +47,9 @@ jobs:
           tar -tzf "$TARBALL" > "$WORK_DIR/files.txt"
           grep -q '^package/ledger-file\.js$' "$WORK_DIR/files.txt"
           grep -q '^package/ledger-file\.d\.ts$' "$WORK_DIR/files.txt"
+          grep -q '^package/cli\.js$' "$WORK_DIR/files.txt"
+          grep -q '^package/discover\.js$' "$WORK_DIR/files.txt"
+          grep -q '^package/discover\.d\.ts$' "$WORK_DIR/files.txt"
 
           CONSUMER="$WORK_DIR/consumer"
           mkdir -p "$CONSUMER"
@@ -100,6 +103,7 @@ jobs:
             openLedgerFile,
             recoverLedgerFile,
           } from 'open-evidence-graph/ledger-file'
+          import { confirmInferredEdges, discoverGraph } from 'open-evidence-graph/discover'
 
           const node = (id, inputs = []) => ({ id, inputs, scope: 'demo', version: '1' })
           const graph = {
@@ -110,6 +114,17 @@ jobs:
           const r1 = impact(graph, [{ scope: 'demo', id: 'data', from: '1', to: '2' }])
           assert.equal(r1.affected.length, 3)
           assert.equal(planReview(graph, [{ scope: 'demo', id: 'data', from: '1', to: '2' }]).mustCheckFirstCount, 1)
+          const discDir = mkdtempSync(join(tmpdir(), 'oeg-disc-'))
+          try {
+            writeFileSync(join(discDir, 'a.md'), '# A\n')
+            writeFileSync(join(discDir, 'b.md'), 'See a.md\n')
+            const disc = discoverGraph(discDir)
+            assert.equal(disc.inferredEdges.length, 1)
+            const confirmed = confirmInferredEdges(disc, { confirm: [disc.inferredEdges[0]] })
+            assert.equal(confirmed.explicitEdges.length, 1)
+          } finally {
+            rmSync(discDir, { recursive: true, force: true })
+          }
 
           const r2 = validateSnapshot(
             {
@@ -587,6 +602,11 @@ jobs:
             type LedgerRecordInfo,
             type LedgerRecoveryResult,
           } from 'open-evidence-graph/ledger-file'
+          import {
+            confirmInferredEdges,
+            discoverGraph,
+            type DiscoveryResult,
+          } from 'open-evidence-graph/discover'
 
           // 0.1.0 baseline consumer compatibility (mutable baseline types)
           const nodes: GraphNode[] = [
@@ -785,6 +805,22 @@ jobs:
             void [lfFormat, s, c, p, recs, ver, insp, rec, clr]
           }
           void checkLedgerFileTypes
+          const checkDiscoverTypes = (): void => {
+            const d: DiscoveryResult = discoverGraph('.', {
+              maxFiles: undefined,
+              maxFileBytes: undefined,
+              assumeComplete: undefined,
+            })
+            const d2: DiscoveryResult = confirmInferredEdges(d, {
+              confirm: undefined,
+              reject: undefined,
+            })
+            const p = planReview(d2.graph, [], { inferredEdges: d2.inferredEdges })
+            // @ts-expect-error bulk confirm flag is not allowed
+            confirmInferredEdges(d, { confirmAll: true })
+            void p
+          }
+          void checkDiscoverTypes
           void r1
           void r2
           void r3

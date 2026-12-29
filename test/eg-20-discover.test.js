@@ -1,5 +1,6 @@
 // EG-20: Optional Node-only workspace discovery (`open-evidence-graph/discover`).
 import assert from 'node:assert/strict'
+import { execFileSync, spawnSync } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -7,9 +8,10 @@ import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { confirmInferredEdges, discoverGraph } from '../discover.js'
-import { validateSnapshot } from '../index.js'
+import { planReview, validateSnapshot } from '../index.js'
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const CLI_PATH = path.join(ROOT_DIR, 'cli.js')
 
 function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'eg-20-discover-'))
@@ -571,5 +573,94 @@ test('EG-20 acceptance: 200-Markdown-file synthetic travel guide scans read-only
       { scope: 'workspace', id: 'glossary.md', from: glossaryVer, to: 'updated' },
     ])
     assert.ok(afterConfirm.affected.some((a) => a.id === 'chapters/chapter-025.md'))
+
+    // One-command zero-config CLI acceptance test on the same 200-file project (< 30s).
+    const cliStart = performance.now()
+    const textOut = execFileSync(process.execPath, [CLI_PATH, 'checklist', dir, '--changed', 'glossary.md'], {
+      encoding: 'utf8',
+    })
+    const cliElapsedMs = performance.now() - cliStart
+    assert.ok(cliElapsedMs < 30_000, `CLI 200-file scan took ${Math.round(cliElapsedMs)} ms`)
+    assert.match(textOut, /\(needs confirmation\)/)
+    assert.match(textOut, /not certified/)
+
+    const jsonPlan = JSON.parse(
+      execFileSync(process.execPath, [CLI_PATH, 'checklist', dir, '--changed', 'glossary.md', '--json'], {
+        encoding: 'utf8',
+      }),
+    )
+    assert.equal(jsonPlan.complete, false)
+    assert.equal(jsonPlan.needsConfirmationCount, jsonPlan.totalCount)
+    assert.equal(jsonPlan.clearsIfUnchangedCount, 0)
+    const ch25Before = jsonPlan.items.find((item) => item.id === 'chapters/chapter-025.md')
+    assert.equal(ch25Before.needsConfirmation, true)
+    assert.equal(ch25Before.provenInvalid, false)
+    assert.equal(ch25Before.action, 'confirmInput')
+
+    // Confirm one edge and reject another via --confirmations (stored outside scanned dir).
+    const confDir = fs.mkdtempSync(path.join(os.tmpdir(), 'eg-20-conf-'))
+    try {
+      const confPath = path.join(confDir, 'decisions.json')
+      fs.writeFileSync(
+        confPath,
+        JSON.stringify({
+          confirm: [{ from: 'glossary.md', to: 'chapters/chapter-025.md' }],
+          reject: [{ from: 'glossary.md', to: 'chapters/chapter-050.md' }],
+        }),
+      )
+      const afterCliPlan = JSON.parse(
+        execFileSync(
+          process.execPath,
+          [CLI_PATH, 'checklist', dir, '--changed', 'glossary.md', '--confirmations', confPath, '--json'],
+          { encoding: 'utf8' },
+        ),
+      )
+      const ch25After = afterCliPlan.items.find((item) => item.id === 'chapters/chapter-025.md')
+      assert.equal(ch25After.needsConfirmation, false)
+      // Rejecting glossary -> ch-050 drops the inferred edge; ch-050 is still reached explicitly via ch-025..ch-049.
+      assert.equal(afterCliPlan.needsConfirmationCount, 0)
+
+      // --assume-complete unlocks certified clearances on downstream non-inferred items.
+      const completePlan = JSON.parse(
+        execFileSync(
+          process.execPath,
+          [CLI_PATH, 'checklist', dir, '--changed', 'chapters/chapter-001.md', '--assume-complete', '--json'],
+          { encoding: 'utf8' },
+        ),
+      )
+      assert.equal(completePlan.complete, true)
+      assert.ok(completePlan.clearsIfUnchangedCount > 0)
+      assert.equal(completePlan.uncertifiedIfUnchangedCount, 0)
+
+      // planReview directly matches CLI JSON output and never marks inferred-only items certified.
+      const directPlan = planReview(
+        discoverGraph(dir, { assumeComplete: true }).graph,
+        [{ scope: 'workspace', id: 'glossary.md', from: glossaryVer, to: 'changed' }],
+        { inferredEdges: first.inferredEdges },
+      )
+      assert.equal(directPlan.clearsIfUnchangedCount, 0)
+      assert.equal(directPlan.needsConfirmationCount, directPlan.totalCount)
+
+      // CLI rejects symlinked root dir, unknown --changed id, and bad confirmations with exit 2 and fixed stderr.
+      const symDir = path.join(confDir, 'sym-guide')
+      fs.symlinkSync(dir, symDir)
+      const badConf = path.join(confDir, 'bad.json')
+      fs.writeFileSync(badConf, JSON.stringify({ confirmAll: true }))
+      for (const [args, secret] of [
+        [['checklist', symDir, '--changed', 'glossary.md'], 'sym-guide'],
+        [['checklist', dir, '--changed', 'no-such-secret-file.md'], 'no-such-secret-file.md'],
+        [['checklist', dir, '--changed', 'glossary.md', '--confirmations', badConf], 'bad.json'],
+      ]) {
+        const res = spawnSync(process.execPath, [CLI_PATH, ...args], { encoding: 'utf8' })
+        assert.equal(res.status, 2)
+        assert.equal(res.stderr.includes(secret), false)
+        assert.match(res.stderr, /^Invalid checklist input\./)
+      }
+    } finally {
+      fs.rmSync(confDir, { recursive: true, force: true })
+    }
+
+    // Confirm CLI never modified or created any file inside the scanned directory.
+    assert.deepEqual(snapshotTree(dir), beforeTree)
   })
 })
