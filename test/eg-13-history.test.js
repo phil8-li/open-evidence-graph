@@ -943,3 +943,26 @@ test('EG-13 oracle: every flagged input needs a surviving check of its current v
   }
   assert.ok(verified > 0 && removed > 0)
 })
+
+test('EG-13: comparing repeated wide checks fits a 128 MiB heap before and after correction', async () => {
+  const { execFileSync } = await import('node:child_process')
+  execFileSync(process.execPath, ['--max-old-space-size=128', '--input-type=module'], {
+    cwd: new URL('../', import.meta.url),
+    input: `
+      import assert from 'node:assert/strict'
+      import { appendHistory, compareHistoryPoints, createHistoryLedger } from './index.js'
+
+      const nodes = Array.from({ length: 2000 }, (_, i) => ({ scope: 's', id: String(i), version: '1', inputs: [] }))
+      const inputs = nodes.map(({ id }) => ({ id, consumedVersion: '1' }))
+      inputs[0].lapsed = true
+      nodes.push({ scope: 's', id: 'B', version: '1', inputs })
+      const base = createHistoryLedger({ scope: 's', complete: true, nodes })
+      const ledger = appendHistory(base, Array(1500).fill({ type: 'reverify', id: 'B' }))
+      assert.deepEqual(compareHistoryPoints(ledger, 0, 1500).impact.approvalReverified, ['B'])
+
+      // Replay needs the checks after the void. Comparison must not keep a second copy.
+      const corrected = appendHistory(ledger, [{ type: 'correction', corrects: 900, replacement: null }])
+      assert.deepEqual(compareHistoryPoints(corrected, 0, 1501).impact.approvalReverified, ['B'])
+    `,
+  })
+})
