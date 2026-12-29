@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readFileSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
 import { planReview } from './index.js'
 
 function parse(args) {
@@ -26,7 +26,15 @@ function readJson(path) {
   return JSON.parse(readFileSync(path, 'utf8'))
 }
 
-function loadInput(path, options) {
+async function loadInput(path, options) {
+  if (statSync(path).isDirectory()) {
+    const { discoverGraph, confirmInferredEdges } = await import('./discover.js')
+    let discovery = discoverGraph(path, { assumeComplete: options.assumeComplete })
+    if (options.confirmations) {
+      discovery = confirmInferredEdges(discovery, readJson(options.confirmations))
+    }
+    return { graph: discovery.graph, inferredEdges: discovery.inferredEdges }
+  }
   if (options.confirmations || options.assumeComplete) throw new Error('invalid options')
   return { graph: readJson(path), inferredEdges: [] }
 }
@@ -57,11 +65,11 @@ function print(plan) {
 
 try {
   const { path, options } = parse(process.argv.slice(2))
-  const { graph, inferredEdges } = loadInput(path, options)
+  const { graph, inferredEdges } = await loadInput(path, options)
   const plan = planReview(graph, changesFor(graph, options), { inferredEdges })
   if (options.json) console.log(JSON.stringify(plan))
   else print(plan)
 } catch {
-  console.error('Invalid checklist input. Usage: open-evidence-graph checklist <snapshot.json> [--changed <id>] [--changes <changes.json>] [--json]')
+  console.error('Invalid checklist input. Usage: open-evidence-graph checklist <dir | snapshot.json> [--changed <id>] [--changes <changes.json>] [--confirmations <confirmations.json>] [--assume-complete] [--json]')
   process.exitCode = 2
 }

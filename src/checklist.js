@@ -110,13 +110,18 @@ function reviewNodes(ws, before, explicit, inferred, indexes) {
       provenInvalid: truth?.provenInvalid ?? false,
       parents: [], children: [], seeds: new Set(),
       localRoot: unresolved || before.cycles.has(id),
-      must: unresolved, unresolved, replace: false, recover: false, usableFailure: false,
+      must: unresolved, unresolved, replace: false, recover: false, usableFailedGroups: new Set(),
     }
     const unsatisfied = new Set(finding.unsatisfiedGroups)
     const causes = new Set()
     for (const [i, group] of groupsOf(ws, entry).entries()) {
       const fails = edge => failed.has(edge.id)
       if (group.mode === 'all-of' ? group.inputs.some(fails) : group.inputs.every(fails)) node.must = true
+      for (const { id: from } of group.inputs) {
+        if (!failed.has(from)) continue
+        const source = ws.byId.get(from)
+        if (source && !source.tombstone && source.version !== null) node.usableFailedGroups.add(i)
+      }
       if (unsatisfied.size && !unsatisfied.has(i)) continue
       for (const { id: from } of group.inputs) {
         if (failed.has(from)) {
@@ -124,7 +129,6 @@ function reviewNodes(ws, before, explicit, inferred, indexes) {
           const source = ws.byId.get(from)
           if (!source || source.tombstone) node.replace = true
           else if (source.version === null) node.recover = true
-          else node.usableFailure = true
         }
         if (before.affected.has(from)) causes.add(from)
       }
@@ -159,7 +163,13 @@ function simulate(ws, groups, before) {
     pending = []
     const deferred = new Set()
     for (const group of groups) {
-      const eligible = n => !n.must && n.usableFailure && after.affected.has(n.id)
+      const eligible = n => {
+        if (n.must || !n.usableFailedGroups.size) return false
+        const finding = after.affected.get(n.id)
+        if (!finding) return false
+        const unsat = finding.unsatisfiedGroups
+        return !unsat?.length || unsat.some(i => n.usableFailedGroups.has(i))
+      }
       // Bound the number of whole-snapshot projections, not the checks.
       if (round >= 8) {
         for (const n of group.members) if (eligible(n)) pending.push(n)

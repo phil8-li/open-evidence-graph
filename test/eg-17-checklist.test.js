@@ -80,6 +80,27 @@ test('EG-17: satisfied groups are not causal, cycles require a grounded escape',
   assert.equal(p.items[1].clearsIfUnchanged, true)
 })
 
+test('EG-17: incomplete alternatives promote newly exposed stale edges when unsatisfiedGroups empties', () => {
+  const obs = n => ({ ...n, evidence: 'observed' })
+  const g = {
+    scope, complete: false,
+    nodes: [
+      { scope, id: 'd', version: '2', groups: [] },
+      obs(alt('g')),
+      obs({ scope, id: 's', version: '2', groups: [] }),
+      obs(alt('m', { mode: 'all-of', inputs: [edge('s')] })),
+      alt('n', any(edge('d'), edge('g')), { mode: 'all-of', inputs: [edge('m')] }),
+    ],
+  }
+  const p = planReview(g)
+  assert.deepEqual(ids(p.items), ['m', 'n'])
+  assert.deepEqual(p.items.map(i => [i.id, i.tier, i.action]), [
+    ['m', 'mustCheck', 'reverify'],
+    ['n', 'mustCheck', 'reverify'],
+  ])
+  assert.equal(p.blockedCount, 0)
+})
+
 test('EG-17: inferred-only paths are confirmation requests, never proof', () => {
   const g = graph(node('book'), node('notes'), node('guide', 'notes'))
   const opts = { inferredEdges: [{ from: 'book', to: 'notes' }, { from: 'notes', to: 'guide' }] }
