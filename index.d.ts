@@ -1209,7 +1209,7 @@ export type HistoryPointRef = number | { readonly revision: number; readonly kno
 export type HistoryComparison = {
   readonly from: { readonly revision: number; readonly knownAt: number }
   readonly to: { readonly revision: number; readonly knownAt: number }
-  /** A declaration voided at `to` leaves no node to list in these deltas. */
+  /** These deltas omit ids absent at `to`. A redeclared id is compared with its state at `from`. */
   readonly nodes: {
     readonly added: string[]
     /** Live at `from` and a tombstone at `to`. */
