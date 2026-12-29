@@ -1299,10 +1299,10 @@ export type HistoryVerification = {
 export function computeLedgerDigest(ledger: HistoryLedger): string
 
 /**
- * Compare the checkpointed reconstruction of every revision, as recorded and
- * as corrected, with a full replay from the baseline. Without `ledger.integrity`
- * or `options`, this checks schema, event validity, and cache-vs-scratch
- * reconstruction consistency only. An embedded `{ integrity: true }` block
+ * Compare what the ledger gives for every revision, as recorded and as
+ * corrected, with a second, independent replay from the baseline. Without
+ * `ledger.integrity` or `options`, this checks schema, event validity, and that
+ * reconstruction only. An embedded `{ integrity: true }` block
  * detects accidental damage (in-place edits without updating the chain) only;
  * it does not detect a dropped tail whose digests were removed or a stripped
  * `integrity` block. To detect removed events or deliberate edits on a

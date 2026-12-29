@@ -131,7 +131,7 @@ Earlier solo run on macOS `darwin` `arm64`, Node.js `v24.22.3`, 2026-12-24, on a
 | `evaluateAlternatives(headSnapshot)` (median of 7) | 23.88 ms | 34.48 ms |
 | `ledger-file` `handle.append([event])` (median of 5, fsynced) | 67.44 ms | 57.05 ms |
 
-Host guidance: keep the frozen `HistoryLedger` object returned by `appendHistory` (or reuse the `LedgerFileHandle`) across user actions rather than re-parsing stored JSON on every click (`29–31 ms` CPU vs `125–130 ms` CPU at 2k/5k; `83–95 ms` CPU vs `350–370 ms` CPU at 4k/10k). `verifyHistoryLedger` intentionally replays every revision from the baseline without cache, so its cost is O(R^2) in revision count plus O(R * (V + E)) evaluations — run it on load or audit, not on every append; for fast external integrity checks on reload, compare `ledger.events.length` and `computeLedgerDigest(ledger)` (`48 ms` CPU at 2k/5k, `91–93 ms` CPU at 4k/10k) against the externally stored `(expectedHead, expectedDigest)`.
+Host guidance: keep the frozen `HistoryLedger` object returned by `appendHistory` (or reuse the `LedgerFileHandle`) across user actions rather than re-parsing stored JSON on every click (`29–31 ms` CPU vs `125–130 ms` CPU at 2k/5k; `83–95 ms` CPU vs `350–370 ms` CPU at 4k/10k). `verifyHistoryLedger` reads every revision, so run it on load or audit, not on every append (the `O(R^2)` figures above are from before [EG-19](#eg-19-verifyhistoryledger-in-one-pass)); for fast external integrity checks on reload, compare `ledger.events.length` and `computeLedgerDigest(ledger)` (`48 ms` CPU at 2k/5k, `91–93 ms` CPU at 4k/10k) against the externally stored `(expectedHead, expectedDigest)`.
 
 ## Two-prototype experiment
 
@@ -201,3 +201,16 @@ B is kept in `prototypes/` only so this comparison can be re-run. It is not pack
 ## Earlier figures
 
 The 0.1 documentation published one cold run on macOS (`darwin` `arm64`, 15 CPUs, Node.js `v26.8.2`), on the same 20,000-node chain: `impact` 15.57 ms, `validateSnapshot` 25.78 ms, `evaluateAlternatives` 73.14 ms, `explainImpact` 18.66 ms. That machine is faster per core than the one used above; the two sets of figures are not comparable with each other.
+
+## EG-19: `verifyHistoryLedger` in one pass
+
+Linux x64, AMD EPYC 7B13, 64 CPUs, shared with other work (load average 15 to 80), Node.js `v24.23.0`, 2026-12-29. 100 nodes with `all-of` and `any-of` groups, `strictApprovals` and `integrity` on, about 30% re-verifications, no corrections. Each run verifies a ledger fresh from `JSON.parse`. With so few runs, p95 is the slowest one.
+
+| Edits | Before, wall median / p95 | After, wall median / p95 | Before, CPU median / p95 | After, CPU median / p95 |
+| --- | --- | --- | --- | --- |
+| 1,000 | 10.1 / 13.3 s (7 runs) | 0.21 / 0.25 s (9 runs) | 9.2 / 10.4 s | 0.27 / 0.41 s |
+| 10,000 | 83.8 / 85.5 s (3 runs) | 1.6 / 1.9 s (9 runs) | 84.0 / 86.5 s | 1.8 / 2.5 s |
+
+The 1,000-edit figures from before ran under the highest load. Before, each view was replayed from the baseline and evaluated twice. Now each event is applied once by the ledger's reader and once by the independent replay, and only the nodes that changed are evaluated again.
+
+Corrections add the distance from each one back to its target. Many corrections of a very early event therefore still cost up to `O(C * R)` event applications.

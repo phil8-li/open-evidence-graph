@@ -34,6 +34,7 @@ import {
   reconstructAsOf,
   verifyHistoryLedger,
 } from './index.js'
+import { canonicalJson } from './src/digest.js'
 import { isBudgetInteger, isNonEmptyCode, isRecord, readArray } from './src/validation.js'
 
 export const LEDGER_FILE_FORMAT = 'open-evidence-graph/ledger-file@1'
@@ -143,25 +144,7 @@ function cloneJson(value, message, depth = 0) {
   throw new Error(message)
 }
 
-function canonicalJson(value) {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value)
-  if (Array.isArray(value)) {
-    let out = '['
-    for (let i = 0; i < value.length; i++) {
-      if (i > 0) out += ','
-      out += canonicalJson(value[i])
-    }
-    return out + ']'
-  }
-  const keys = Object.keys(value).sort()
-  let out = '{'
-  for (let i = 0; i < keys.length; i++) {
-    if (i > 0) out += ','
-    out += `${JSON.stringify(keys[i])}:${canonicalJson(value[keys[i]])}`
-  }
-  return out + '}'
-}
-
+// `events` is always JSON that `cloneJson` made, so it holds no `undefined`.
 function hashCanonicalEvents(events) {
   return sha256Hex(canonicalJson(events))
 }

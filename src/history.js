@@ -39,6 +39,7 @@ import {
   writeSnapshot,
 } from './lifecycle.js'
 import { isBudgetInteger, isNonEmptyCode, isRecord, parseDeps, parseGeneration, readArray } from './validation.js'
+import { replayLedger } from './verify-ledger.js'
 import { validateSnapshot } from './versioned.js'
 
 const FORMAT = 'open-evidence-graph/history@2'
@@ -739,7 +740,18 @@ function openSnapshot(L, snapshot) {
 // Only checkpoints within the last MAX_CACHED_CHECKPOINTS intervals before
 // `revision` are serialized, avoiding wasted snapshots that would be evicted
 // before the same replay completes.
-function replay(L, view, ws, start, revision, useCache, derivedMemo = useCache ? L.cache.derivedApprovals : new Map()) {
+// `onOutcome(revision, sourceKnownAt, outcome)`, when given, is told what each
+// compact event approved or observed as it ran.
+function replay(
+  L,
+  view,
+  ws,
+  start,
+  revision,
+  useCache,
+  derivedMemo = useCache ? L.cache.derivedApprovals : new Map(),
+  onOutcome = null,
+) {
   const minKeep = revision - MAX_CACHED_CHECKPOINTS * L.checkpointInterval
   const recState = { tracker: null }
   for (let r = start + 1; r <= revision; r++) {
@@ -771,7 +783,8 @@ function replay(L, view, ws, start, revision, useCache, derivedMemo = useCache ?
               : { dropUnrecordedObserved: true, preserveConfirmedAbsences: preserve },
           )
         } else {
-          applyEvent(ws, event, rules, afterCorrection)
+          const outcome = applyEvent(ws, event, rules, afterCorrection)
+          if (onOutcome !== null && outcome !== null) onOutcome(r, sourceKnownAt, outcome.approved ?? outcome.observed)
         }
       } catch {
         // Every stored event was validated when it was appended, so a failure
@@ -1406,8 +1419,236 @@ export function computeLedgerDigest(ledger) {
   return computeIntegrityChain(FORMAT, L.checkpointInterval, L.shape, L.baseline, L.events).headDigest
 }
 
-// Compare the checkpointed reconstruction of every revision, as recorded and
-// as corrected today, with a full replay from the baseline that uses no cache.
+// Up to this many revisions, every view is also reconstructed without a cache.
+// That costs a full replay per view, so a longer history relies on the
+// independent replay alone.
+const MAX_UNCACHED_REVISIONS = 64
+// Bound on the working snapshots that one cached walk keeps for restarting.
+const MAX_WALK_MARKS = 128
+
+// Reads a run of views, by ascending revision, for the cost of one step each.
+//
+// With `useCache`, each view is what `reconstructAsOf` gives. Such a read starts
+// from the nearest cached state, so the walk continues from its last view only
+// when both start from the same one. A damaged cached state then shows in exactly
+// the views that it would be served to. Nothing is stored in the ledger's cache.
+function createWalk(L, useCache, memo, onOutcome = null) {
+  const interval = L.checkpointInterval
+  const spacing = Math.max(1, Math.ceil(L.head / MAX_WALK_MARKS))
+  const headRevision = L.cache.head?.revision
+  // States already reached that a correction may have to go back to.
+  let marks = []
+  let ws = null
+  let at = -1
+  let view = null
+  let source = null
+  let written = null
+
+  function start(next, revision) {
+    const nearest = useCache ? nearestCheckpoint(L, next, revision) : { revision: 0, snapshot: L.baseline }
+    if (source === nearest.snapshot && view.epoch === next.epoch && at === revision - 1) return
+    source = nearest.snapshot
+    const mark = marks.findLast((m) => m.source === source && m.revision <= revision && m.revision > nearest.revision)
+    at = mark === undefined ? nearest.revision : mark.revision
+    ws = openSnapshot(L, mark === undefined ? source : mark.snapshot)
+    written = null
+    if (at === 0 && next.legacyThrough >= 0 && next.legacyRules === LINEAGE_RULES.distrustV1) {
+      markReturnedWithoutDeps(ws)
+    }
+  }
+
+  function snapshot() {
+    if (written === null) written = writeSnapshot(ws)
+    return written
+  }
+
+  return {
+    // `firstChanged` is the first revision that reads differently in `next` than
+    // in the view before it, if any does.
+    read(next, revision, firstChanged = null) {
+      if (firstChanged !== null) marks = marks.filter((m) => m.revision < firstChanged)
+      // The nearest cached state can only change at these points.
+      if (firstChanged !== null || view === null || revision % interval === 0 || revision === headRevision) {
+        start(next, revision)
+      }
+      // A read past a checkpoint starts from its stored form, not from this state.
+      if (at !== revision && at % interval === 0 && written !== null) ws = openSnapshot(L, written)
+      replay(L, next, ws, at, revision, false, memo, onOutcome)
+      at = revision
+      view = next
+      written = null
+      if (at % spacing === 0 && at > 0) marks.push({ revision: at, source, snapshot: snapshot() })
+    },
+    snapshot,
+  }
+}
+
+// The view of `r` as recorded, given the one of `r - 1`, and the first revision
+// that reads differently in it.
+function nextRecordedView(L, previous, r) {
+  const event = L.events[r - 1]
+  if (event.type === 'correction') return { view: viewOf(L, r), firstChanged: event.corrects }
+  if (event.type === 'migration') return { view: viewOf(L, r), firstChanged: 0 }
+  return { view: { ...previous, knownAt: r }, firstChanged: null }
+}
+
+// What every compact event approved or observed when it was recorded, found in
+// one uncached walk. An entry that the ledger's own cache holds goes first,
+// because a read would use that one.
+function collectOutcomes(L) {
+  const cached = L.cache.derivedApprovals
+  const found = new Map()
+  const memo = {
+    has: (key) => cached.has(key) || found.has(key),
+    get: (key) => (cached.has(key) ? cached.get(key) : found.get(key)),
+    set: (key, value) => found.set(key, value),
+  }
+  if (L.cache.corrections.length === 0) return memo
+  // The first run of an event is always in the timeline it was recorded in.
+  const walk = createWalk(L, false, found, (revision, sourceKnownAt, outcome) => {
+    const key = `${revision}:${sourceKnownAt}`
+    if (!found.has(key)) found.set(key, outcome)
+  })
+  let view = viewOf(L, 0)
+  walk.read(view, 0)
+  for (let r = 1; r <= L.head; r++) {
+    const next = nextRecordedView(L, view, r)
+    view = next.view
+    walk.read(view, r, next.firstChanged)
+  }
+  return memo
+}
+
+// Every view that a caller reads by default, or as corrected today, in order.
+// `consistent` is false when a read that uses no cached state differs.
+function* readViews(L) {
+  const memo = new Map()
+  for (let r = 0; r <= L.head; r++) {
+    for (const knownAt of r === L.head ? [r] : [r, L.head]) {
+      const cached = pointAt(L, r, knownAt, true)
+      const uncached = pointAt(L, r, knownAt, false, memo)
+      yield {
+        revision: r,
+        knownAt,
+        text: JSON.stringify(cached.snapshot),
+        isByV1: cached.recordedUnder === FORMAT_V1,
+        consistent: JSON.stringify(cached) === JSON.stringify(uncached),
+      }
+    }
+  }
+}
+
+// Write one walk's snapshots as JSON, and check that each can be analysed.
+//
+// The evaluators refuse a snapshot only for a node that is malformed by itself or
+// under `complete`, or for a reference to an undeclared id. No event removes an id,
+// and the event that adds a reference checks it. So it is enough to evaluate the
+// nodes that differ from the last snapshot, and the whole head.
+function createWriter(L) {
+  let last = []
+  let lastComplete = null
+  return (snapshot, isHead) => {
+    const { complete, nodes } = snapshot
+    const texts = nodes.map((n) => JSON.stringify(n))
+    const isWhole = isHead || complete !== lastComplete
+    const changed = isWhole ? nodes : nodes.filter((_, i) => texts[i] !== last[i])
+    if (changed.length > 0) {
+      const part = isWhole ? snapshot : { ...snapshot, danglingReferences: 'report', nodes: changed }
+      try {
+        summarize(L.shape, part)
+      } catch {
+        throw new Error('invalid ledger')
+      }
+    }
+    last = texts
+    lastComplete = complete
+    return `${JSON.stringify({ ...snapshot, nodes: [] }).slice(0, -2)}${texts.join(',')}]}`
+  }
+}
+
+// The same views for a long history.
+function* walkViews(L) {
+  const memo = collectOutcomes(L)
+  const today = viewOf(L, L.head)
+  const recordedWalk = createWalk(L, true, memo)
+  const writeRecorded = createWriter(L)
+  // Without a correction or a migration, both readings are the same view.
+  const correctedWalk = today.epoch > 0 ? createWalk(L, true, memo) : null
+  const writeCorrected = createWriter(L)
+  let view = viewOf(L, 0)
+  let firstChanged = null
+  for (let r = 0; r <= L.head; r++) {
+    if (r > 0) ({ view, firstChanged } = nextRecordedView(L, view, r))
+    recordedWalk.read(view, r, firstChanged)
+    const recorded = {
+      revision: r,
+      knownAt: r,
+      text: writeRecorded(recordedWalk.snapshot(), r === L.head),
+      isByV1: r <= view.legacyThrough,
+      consistent: true,
+    }
+    yield recorded
+    if (r === L.head) return
+    if (correctedWalk === null) {
+      yield { ...recorded, knownAt: L.head }
+      continue
+    }
+    correctedWalk.read(today, r)
+    yield {
+      revision: r,
+      knownAt: L.head,
+      text: writeCorrected(correctedWalk.snapshot(), false),
+      isByV1: L.head <= today.legacyThrough,
+      consistent: true,
+    }
+  }
+}
+
+// Compare every view with a replay that shares no state transition with this
+// module (`verify-ledger.js`).
+function findMismatches(L) {
+  const independent = replayLedger({ shape: L.shape, baseline: L.baseline, events: L.events })
+  const sameCorrections = (knownAt, expected) =>
+    JSON.stringify(viewOf(L, knownAt).applied) === JSON.stringify(expected)
+  const correctedAsKnownToday = sameCorrections(L.head, independent.correctedBy())
+  let correctedAsRecorded = sameCorrections(0, independent.recordedBy())
+  const cachedCorrections = L.cache.corrections
+  let cachedCorrIndex = 0
+  while (cachedCorrIndex < cachedCorrections.length && cachedCorrections[cachedCorrIndex].revision <= 0) {
+    cachedCorrIndex++
+  }
+  const mismatches = []
+  let expected = null
+  const views = L.head <= MAX_UNCACHED_REVISIONS ? readViews(L) : walkViews(L)
+  for (const { revision, knownAt, text, isByV1, consistent } of views) {
+    const isRecorded = knownAt === revision
+    if (isRecorded) {
+      expected = independent.recorded(revision)
+      let cacheSawCorrection = false
+      while (cachedCorrIndex < cachedCorrections.length && cachedCorrections[cachedCorrIndex].revision <= revision) {
+        cacheSawCorrection = true
+        cachedCorrIndex++
+      }
+      if ((revision > 0 && L.events[revision - 1].type === 'correction') || cacheSawCorrection) {
+        correctedAsRecorded = sameCorrections(revision, independent.recordedBy())
+      }
+    } else {
+      expected = independent.corrected(revision)
+    }
+    const matches =
+      consistent &&
+      text === expected &&
+      (isRecorded ? correctedAsRecorded : correctedAsKnownToday) &&
+      isByV1 === independent.isByV1(knownAt)
+    if (!matches) mismatches.push({ revision, knownAt })
+  }
+  return mismatches
+}
+
+// Check every revision, as recorded and as corrected today: what the ledger's
+// reader gives, cached states included, against an independent replay from the
+// baseline. The cost is one pass over the events, plus the distance from each
+// correction back to what it corrects.
 // When the ledger carries an opt-in `integrity` chain or the caller supplies
 // `{ expectedDigest, expectedHead }`, also verify the chained SHA-256 digest so
 // changed events, removed events, swapped pairs and baseline edits are caught.
@@ -1430,19 +1671,8 @@ export function verifyHistoryLedger(ledger, options) {
       expectedHead = rawHead
     }
   }
-  const mismatches = []
-  let checked = 0
-  // Keep one call-local memo for scratch replays across the whole verify call,
-  // separate from `L.cache.derivedApprovals` so cached-vs-scratch checks stay independent.
-  const scratchMemo = new Map()
-  for (let r = 0; r <= L.head; r++) {
-    for (const knownAt of r === L.head ? [r] : [r, L.head]) {
-      const cached = pointAt(L, r, knownAt, true)
-      const scratch = pointAt(L, r, knownAt, false, scratchMemo)
-      checked++
-      if (JSON.stringify(cached) !== JSON.stringify(scratch)) mismatches.push({ revision: r, knownAt })
-    }
-  }
+  const mismatches = findMismatches(L)
+  const checked = 2 * L.head + 1
   if (L.integrity === null && options === undefined) {
     return { ok: mismatches.length === 0, checked, mismatches }
   }

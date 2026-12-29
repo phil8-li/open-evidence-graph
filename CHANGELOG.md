@@ -4,6 +4,11 @@
 
 Not tagged, not published. Long-lived host hardening from two independent reviews of `0.3.0`. Steps to upgrade and rollback notes are in [docs/MIGRATION.md](docs/MIGRATION.md#03-to-04-long-lived-host-hardening).
 
+### Changed
+
+- **EG-19: `verifyHistoryLedger` checks against an independent replay, in one pass.** 100 nodes and 10,000 edits took 84 s and now take 1.6 s. The new `src/verify-ledger.js` is a second implementation of the event rules that shares none with the code that writes ledgers. Results and errors have the same shape. A damaged checkpoint can no longer be missed because verification itself evicted it from the cache first.
+- `open-evidence-graph/ledger-file` uses the canonical serializer of `src/digest.js` instead of its own copy. Files are byte-for-byte the same; a test pins one written before the change.
+
 ### Fixed
 
 - `compareHistoryPoints` reuses approval records from correction replay and keeps only the latest check per input during comparison. Repeated checks of a wide node no longer accumulate an array per check in the comparison.
