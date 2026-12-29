@@ -167,6 +167,7 @@ for (const [q, a] of visibleFaq) {
 
 // 4. Home content, verified facts, and non-npm install truth
 const mainText = text(home.match(/<main\b[^>]*>(.*?)<\/main>/s)[1])
+assert(read('og.svg').includes(`>${facts.tests} tests`), 'Stale test count in og.svg')
 for (const term of [name, entity.owner.name, 'MIT', `${facts.tests} tests`, `${facts.dependencies} runtime dependencies`, 'private', `${packageName}-${pkg.version}.tgz`]) {
   assert(mainText.includes(term), `Home content missing required fact: ${term}`)
 }

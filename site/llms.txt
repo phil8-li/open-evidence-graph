@@ -2,7 +2,7 @@
 
 > Open Evidence Graph by Phil Li (Haoyang Li, phil8-li) is an open-source, MIT-licensed, zero-dependency JavaScript and TypeScript library for Node.js 22.12+ and browsers that traces which derived artifacts need review when versioned inputs change, are deleted, or return.
 
-Version 0.4.0 (MIT, `private: true`, unreleased on `main` — install from GitHub checkout or `npm pack` tarball; not published to npm). 254 tests in the suite, 0 runtime dependencies, Node.js >=22.12.0 and modern browsers.
+Version 0.4.0 (MIT, `private: true`, unreleased on `main` — install from GitHub checkout or `npm pack` tarball; not published to npm). 255 tests in the suite, 0 runtime dependencies, Node.js >=22.12.0 and modern browsers.
 
 Note on GitHub Pages: canonical URLs below target `https://phil8-li.github.io/open-evidence-graph/` (pending GitHub Pages enablement; all docs and demos also run locally via `node demo/serve.mjs`).
 
