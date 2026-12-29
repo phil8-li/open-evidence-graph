@@ -1,10 +1,10 @@
 # Open Evidence Graph — engineering handoff
 
-**State.** EG-01 through EG-16 plus 0.4.0 long-lived host hardening are implemented. Package version `0.4.0`. Zero runtime dependencies; modular ESM under `src/` (including browser-safe pure-JS SHA-256 in `src/digest.js`), re-exported by [index.js](../index.js), with strict NodeNext declarations in [index.d.ts](../index.d.ts), plus the optional Node-only subpath export `open-evidence-graph/ledger-file` in [ledger-file.js](../ledger-file.js) and [ledger-file.d.ts](../ledger-file.d.ts). `main` is at `3ec04fd` (0.2.0) and its CI passed on 2026-12-23. Version 0.3.0 was at `7717a3a`; 0.4.0 builds on it on `feat/dr-evidence-graph`. No tag was made after `v0.1.0`, and nothing is published.
+**State.** EG-01 through EG-16 plus 0.4.0 long-lived host hardening are implemented. Package version `0.4.0`. Zero runtime dependencies; modular ESM under `src/` (including browser-safe pure-JS SHA-256 in `src/digest.js`), re-exported by [index.js](../index.js), with strict NodeNext declarations in [index.d.ts](../index.d.ts), plus the optional Node-only subpath export `open-evidence-graph/ledger-file` in [ledger-file.js](../ledger-file.js) and [ledger-file.d.ts](../ledger-file.d.ts). `main` includes the unreleased 0.4.0 changes and the static site. No tag was made after `v0.1.0`, and nothing is published.
 
 | Branch | Base | Contents |
 | --- | --- | --- |
-| `main` | | EG-01..EG-13, version `0.2.0` (`3ec04fd`) |
+| `main` | | EG-01..EG-16, 0.4 hardening and static site, version `0.4.0` |
 | `feat/eg-14-per-node-evidence-and-lineage` | `main` | EG-14b, then EG-14, version `0.3.0` |
 | `feat/eg-15-16-ledger-adapter-and-explorer` | `feat/eg-14-per-node-evidence-and-lineage` | EG-15 (optional append-only ledger file adapter), then EG-16 (explorer review pass and editable preview), version `0.3.0` |
 
@@ -67,7 +67,7 @@ A separate reviewer agent, which did not write the code, attacked EG-08..EG-13 t
 | F8: restoring at the largest safe generation overflowed | low | fixed: refused at the boundary |
 | F9: two doc sentences omitted the generation fields from the lifecycle triggers | low | fixed |
 
-A black-box audit of the committed branch then found two more: `compareHistoryPoints` reported an approval as re-verified when its evidence had only disappeared (fixed: `approvalReverified` now requires the approval to stand against the flagged incarnation or a later one, and `approvalEvidenceRemoved` lists every other way a flag can go away, including a backwards comparison and an alternative taking over), and an un-annotated snapshot holding a tombstone resolved to the 0.1 TypeScript overload (fixed: the 0.1 overload refuses nodes with lifecycle fields). An un-annotated edge with `consumedGeneration` still resolves to the 0.1 overload; it cannot produce `provenInvalid: true`, but the result has extra fields the 0.1 type does not list.
+A black-box audit found two more issues. First, `compareHistoryPoints` could report re-verification when evidence disappeared. `approvalReverified` requires a newly visible, effective check of each flagged input at its current version and generation. Other cleared flags, including withdrawn lapses, go in `approvalEvidenceRemoved`. Second, an unannotated snapshot holding a tombstone resolved to the 0.1 TypeScript overload. That overload now refuses nodes with lifecycle fields. An un-annotated edge with `consumedGeneration` still resolves to the 0.1 overload; it cannot produce `provenInvalid: true`, but the result has extra fields the 0.1 type does not list.
 
 The fixes were not reviewed a second time.
 
@@ -141,7 +141,7 @@ Two independent reviewers attacked `7717a3a` from the perspective of a long-live
 
 | Finding | Severity | Outcome |
 | --- | --- | --- |
-| EG-OPUS-01: corrections before `reverify` or `coverage` (`observed`) silently approved/certified the corrected state | high | fixed: stored `reverify` records `approved` and stored `coverage` records `observed`; legacy 0.3 events without records read conservatively after a correction |
+| EG-OPUS-01: corrections before `reverify` or `coverage` (`observed`) silently approved/certified the corrected state | high | fixed: replay uses explicit `approved` and `observed` records or derives them from the as-recorded timeline for compact events, including 0.3 ledgers |
 | EG-OPUS-02: applied version reversion (`1->2->1` or `1->2->lose->regain(1)`) cleared stale edges without `reverifyInputs` | high | fixed via opt-in `strictApprovals: true` and edge `lapsed: true` (default applied-reversion limit also documented) |
 | EG-R1-01 / EG-OPUS-03: disturbed edge in a satisfied `any-of` group hijacked `via`, `origin`, `reasons`, `deletedUpstream`, and tombstone `affected` | high / medium | fixed: precompute `unsatisfiedGroups` and causal inputs before tombstone pull-in and witness traversal |
 | EG-R1-02: `provenInvalid: true` entry could get `via` pointing to a `provenInvalid: false` node | high | fixed: compute `provenInvalidSet` first, guard BFS edges so non-`provenInvalid` nodes never claim `provenInvalid` nodes, and seed dangling `provenInvalid` roots before updates |
@@ -192,7 +192,7 @@ A third independent review reported one medium and one low finding. Both were re
 
 - **The largest generation.** An edge or a tombstone may claim `Number.MAX_SAFE_INTEGER - 1`. A node that comes back then gets the largest safe integer, and the next call refuses that snapshot with `invalid node`. 0.2 did the same, and a test pins it. It needs a hand-written claim.
 
-- **Linux.** The workflow passed on `ubuntu-latest` with Node `22.12.0`, `22` and `24` at `3ec04fd` (`main`), at `5f0d468` (EG-14b, EG-14) and at `78d06f9` (EG-15, EG-16). The first Linux run of EG-16 showed that a long option widens the page in WebKit there. Work on its Firefox failure then found that text typed just before the tab was closed was lost without a question; that was measured in Chromium and WebKit on macOS. Both are fixed and kept as checks.
+- **Linux.** The workflow passed on `ubuntu-latest` with Node `22.12.0`, `22` and `24` at `3ec04fd` (0.2.0), at `5f0d468` (EG-14b, EG-14) and at `78d06f9` (EG-15, EG-16). The first Linux run of EG-16 showed that a long option widens the page in WebKit there. Work on its Firefox failure then found that text typed just before the tab was closed was lost without a question; that was measured in Chromium and WebKit on macOS. Both are fixed and kept as checks.
 - **No person with assistive technology has used the explorer.** The browser check reads names, roles, focus and live regions in Chromium, Firefox and WebKit. It cannot tell how a screen reader says them. Native Safari, Firefox on macOS and Windows, a phone and forced colors were not tested.
 - **An edited copy can look convincing.** It is marked in the heading, a banner, every panel, the page title and the export. A screenshot of one panel still carries only its small tag.
 - **Large copies are slow to edit.** Each edit evaluates the whole copy on the main thread: one to a few seconds at 20,000 nodes.

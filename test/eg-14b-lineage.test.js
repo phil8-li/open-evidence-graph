@@ -807,3 +807,11 @@ test('EG-14b oracle: an edit reaches everything that really depends on it, or th
   }
   assert.ok(edits > 6000, `edits: ${edits}`)
 })
+
+test('EG-14b: a compact check recorded by 0.2 still supports a comparison after migration', () => {
+  const { cases } = JSON.parse(readFileSync(new URL('./fixtures/history-v1.json', import.meta.url), 'utf8'))
+  const ledger = migrateHistoryLedger(cases.versioned.ledger)
+  for (const to of [5, 6]) {
+    assert.deepEqual(compareHistoryPoints(ledger, 3, to).impact.approvalReverified, ['report'])
+  }
+})

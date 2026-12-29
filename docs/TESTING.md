@@ -4,7 +4,7 @@ Run these commands in a clean clone with Node.js 22.12 or later. No installation
 
 ~~~sh
 npm ci                 # installs nothing: there are no dependencies
-npm test               # 249 tests, about 20 to 80 s
+npm test               # 255 tests, about 20 to 80 s
 node example.mjs
 npm run bench
 npm pack --dry-run
@@ -70,7 +70,7 @@ Install the tarball in an empty ESM project, run the package-name smoke test, an
 
 ## Oracle & property verification
 
-`npm test` runs 249 tests in sixteen files: 36 in [`index.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/index.test.js) (EG-01..EG-07, unchanged since 0.1) and 213 under [`test/`](https://github.com/phil8-li/open-evidence-graph/blob/main/test) (EG-08..EG-16 plus 0.4.0 hardening, attack-1, attack-2, and attack-3 fixes). Test files are in the source repository and are not included in the consumer tarball.
+`npm test` runs 255 tests in fifteen files: 36 in [`index.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/index.test.js) (EG-01..EG-07, unchanged since 0.1) and 219 under [`test/`](https://github.com/phil8-li/open-evidence-graph/blob/main/test) (EG-08..EG-16 plus 0.4.0 hardening, attack-1, attack-2, and attack-3 fixes). Test files are in the source repository and are not included in the consumer tarball.
 
 - **EG-08 oracle (`test/eg-08-oracle.test.js`):** an independent reference that shares no code or algorithm with `src/`. It enumerates every subset of nodes to find fixed points (least fixed point = intersection of all closed subsets, greatest = union of all consistent ones), uses a Floyd-Warshall matrix for reachability and shortest distance, and plain recursion for simple paths. Four seeded sweeps cover 1,200 graphs of at most 6 nodes:
   - 400 complete manifests with tombstones, deletions, updates, `all-of`/`any-of` groups, and cycles;
@@ -83,6 +83,7 @@ Install the tarball in an empty ESM project, run the package-name smoke test, an
 - **EG-08 compatibility:** a differential fuzz ran 300,000 generated 0.1-shaped calls, including malformed inputs, against the 0.1 source and this tree. Every result and every error message was identical. The script needs a checkout of the 0.1 source and is not part of `npm test`.
 
 - **EG-09 and EG-10 oracle (`test/eg-10-alternatives.test.js`):** a second subset-enumeration oracle, written separately from the EG-08 one, that adds generations, restorations and reappearances. Over 500 seeded graphs it checks the fresh and proven-invalid sets, the four-class partition, `approvalInvalidated` on every affected entry, that no preserved node is carried by an unapproved input, and every grounding step (the edge is approved now, the input is fresh, the depth is one more than the input's, and the chain ends at a node with no dependencies). Over 600 more graphs it checks that evaluating a proposed restoration agrees with applying it and evaluating the result.
+- **EG-13 comparison (`test/eg-13-history.test.js`).** A brute-force oracle checks both approval lists across 480 two-input histories with strict updates or restorations, partial checks, replacements and voids. A child process with `--max-old-space-size=128` compares 1,500 checks of a 2,000-input node before and after voiding check 900. The migration test in `test/eg-14b-lineage.test.js` also checks a compact re-verification from the 0.2 fixture.
 - **EG-13 equivalence (`test/eg-13-history.test.js`):** a from-scratch replay written in the test from the public helpers `applyChanges` and `reverifyInputs` and plain object edits. It keeps no checkpoints and shares nothing with `src/history.js`. For 120 random ledgers (about 1,500 revisions, with corrections, coverage changes, restorations, rewiring and visibility changes, at checkpoint intervals 1, 2, 3, 5 and 64) the serialized snapshot of every revision, as recorded and as corrected, is identical to the replay. Reading revisions in a scrambled order, and through a JSON round trip, gives the same bytes. For 60 more ledgers, the as-recorded answer of every revision is compared with the answer the shorter ledger gave when that revision was the head.
 - **EG-14b oracle (`test/eg-14b-lineage.test.js`):** a model that shares nothing with `src/` and never stores a tombstone. It keeps the dependencies of every version of every node, and numbers incarnations itself. 800 random walks of batched updates, deletions, restorations and reappearances, re-verifications and rewirings, with a JSON round trip after each step, are compared with it at 9,600 points: the fresh set and the unresolved set must match exactly. 300 more walks in the versioned and standard shapes check that an edit of any live node reaches everything that really depends on it, by the model's own record, or that the lost lineage is exposed on the way.
 - **EG-14b, 0.2 ledgers:** `test/fixtures/history-v1.json` was written by the packed 0.2.0 (`test/fixtures/make-history-v1.mjs`). It holds three ledgers and the 109 answers 0.2.0 gave for every `(revision, knownAt)`. After the migration each one is identical as serialized JSON.

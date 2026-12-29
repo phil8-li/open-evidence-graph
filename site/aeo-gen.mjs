@@ -148,7 +148,7 @@ const indexMD = `# ${name}
 
 ${entity.audience}
 
-Verified facts (${updatedDate}): **${facts.tests} passing tests**, **${facts.dependencies} runtime dependencies**, **${facts.iterativeChainNodes.toLocaleString('en-US')}-node iterative traversal** (${facts.chainImpactMs} cold \`impact\` benchmark), **${facts.coreExports} pure browser-safe core exports**, and **${facts.ledgerFileExports} optional Node-only \`ledger-file\` exports**.
+The suite contains **${facts.tests} tests**. Verified facts (${updatedDate}): **${facts.dependencies} runtime dependencies**, **${facts.iterativeChainNodes.toLocaleString('en-US')}-node iterative traversal** (${facts.chainImpactMs} cold \`impact\` benchmark), **${facts.coreExports} pure browser-safe core exports**, and **${facts.ledgerFileExports} optional Node-only \`ledger-file\` exports**.
 
 ## Core capabilities
 
@@ -237,7 +237,7 @@ const llmsTxt = `# ${name}
 
 > ${summary}
 
-Version ${pkg.version} (MIT, \`private: true\`, unreleased on \`main\` — install from GitHub checkout or \`npm pack\` tarball; not published to npm). ${facts.tests} passing tests (${updatedDate}), ${facts.dependencies} runtime dependencies, Node.js ${facts.nodeEngine} and modern browsers.
+Version ${pkg.version} (MIT, \`private: true\`, unreleased on \`main\` — install from GitHub checkout or \`npm pack\` tarball; not published to npm). ${facts.tests} tests in the suite, ${facts.dependencies} runtime dependencies, Node.js ${facts.nodeEngine} and modern browsers.
 
 Note on GitHub Pages: canonical URLs below target \`${url}\` (pending GitHub Pages enablement; all docs and demos also run locally via \`node demo/serve.mjs\`).
 

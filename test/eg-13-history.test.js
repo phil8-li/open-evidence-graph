@@ -824,3 +824,145 @@ test('EG-13: versioned ledgers agree with validateSnapshot at every revision', (
   )
   assertBitForBit(ledger, 'versioned chain')
 })
+
+test('EG-13: voiding a change withdraws the lapse without re-verifying a stale approval', () => {
+  const b = ver('B', 'A')
+  b.inputs[0].consumedVersion = '0'
+  const base = createHistoryLedger(graphOf([ver('A'), b]), { strictApprovals: true })
+  const ledger = appendHistory(base, [
+    change(upd('A', '1', '2')),
+    { type: 'correction', corrects: 1, replacement: null },
+  ])
+  const { impact } = compareHistoryPoints(ledger, 1, { revision: 1, knownAt: 2 })
+  assert.deepEqual(impact.stillAffected, ['B'])
+  assert.deepEqual(impact.approvalReverified, [])
+  assert.deepEqual(impact.approvalEvidenceRemoved, ['B'])
+})
+
+test('EG-13: only effective checks newly visible at the destination count, including replacements', () => {
+  const check = { type: 'reverify', id: 'B' }
+  const base = createHistoryLedger(graphOf([ver('A'), ver('B', 'A')]), { strictApprovals: true })
+  const ledger = appendHistory(base, [
+    check,
+    change(upd('A', '1', '2')),
+    { type: 'correction', corrects: 2, replacement: null },
+    { type: 'correction', corrects: 2, replacement: check },
+    { type: 'correction', corrects: 2, replacement: null },
+  ])
+  // The first check predates the lapse. Only the second correction records a new check.
+  for (const knownAt of [3, 4, 5]) {
+    const { impact } = compareHistoryPoints(ledger, 2, { revision: 2, knownAt })
+    assert.deepEqual(impact.approvalReverified, knownAt === 4 ? ['B'] : [])
+    assert.deepEqual(impact.approvalEvidenceRemoved, knownAt === 4 ? [] : ['B'])
+  }
+  const rewired = appendHistory(ledger, [check, { type: 'rewire', id: 'B', inputs: ver('B', 'A').inputs }])
+  assert.deepEqual(compareHistoryPoints(rewired, 2, 7).impact.approvalReverified, [])
+
+  // An unqualified check skipped A while it was deleted. Voiding both
+  // changes cannot make that check cover A, even though the edge now matches.
+  for (const event of [check, { ...check, approved: [] }]) {
+    const skipped = appendHistory(base, [
+      change(upd('A', '1', '2')),
+      change(del('A', '2')),
+      event,
+      { type: 'correction', corrects: 2, replacement: null },
+      { type: 'correction', corrects: 1, replacement: null },
+    ])
+    assert.deepEqual(compareHistoryPoints(skipped, 1, 5).impact.approvalEvidenceRemoved, ['B'])
+  }
+})
+
+test('EG-13: a real check must still match the input version after correction or loss of visibility', () => {
+  for (const strictApprovals of [false, true]) {
+    const base = createHistoryLedger(graphOf([ver('A'), ver('B', 'A')], { complete: false }), { strictApprovals })
+    const ledger = appendHistory(base, [
+      change({ ...del('A'), evidence: 'confirmedAbsent' }),
+      change(restore('A')),
+      { type: 'reverify', id: 'B' },
+      { type: 'correction', corrects: 2, replacement: change(restore('A', '2')) },
+      change({ scope: S, id: 'A', kind: 'loseVisibility', from: '2' }),
+    ])
+    for (const stored of [ledger, JSON.parse(JSON.stringify(ledger))]) {
+      assert.deepEqual(compareHistoryPoints(stored, 2, 3).impact.approvalReverified, ['B'])
+      for (const to of [4, 5]) {
+        const { impact } = compareHistoryPoints(stored, 2, to)
+        assert.deepEqual(impact.approvalReverified, [])
+        assert.deepEqual(impact.approvalEvidenceRemoved, ['B'])
+      }
+    }
+  }
+})
+
+test('EG-13 oracle: every flagged input needs a surviving check of its current version and generation', () => {
+  const ids = ['A', 'C']
+  const check = (inputs) => ({ type: 'reverify', id: 'B', ...(inputs === undefined ? {} : { inputs }) })
+  const choices = [check([]), check(['A']), check(['C']), check()]
+  const correct = (corrects, replacement) => ({ type: 'correction', corrects, replacement })
+  let verified = 0
+  let removed = 0
+  for (const strictApprovals of [false, true]) {
+    const base = createHistoryLedger(graphOf([ver('A'), ver('C'), ver('B', ...ids)]), { strictApprovals })
+    // Both inputs are flagged. Both checks, including any replacement check,
+    // see version 2 before the final correction changes the input history.
+    const moved = (id, to) => (strictApprovals ? upd(id, '1', to) : restore(id, to))
+    const prefix = strictApprovals ? [] : [change(del('A'), del('C'))]
+    const from = prefix.length + 1
+    const move = change(moved('A', '2'), moved('C', '2'))
+    const scenarios = [
+      { tail: [], versions: ['2', '2'] },
+      { tail: [correct(from, null)], versions: strictApprovals ? ['1', '1'] : [null, null] },
+      { tail: [correct(from, change(moved('A', '3'), moved('C', '2')))], versions: ['3', '2'] },
+    ]
+    for (const first of choices) {
+      for (const second of choices) {
+        for (const replacement of [null, ...choices]) {
+          for (const { tail, versions } of scenarios) {
+            const ledger = appendHistory(base, [
+              ...prefix,
+              move,
+              first,
+              second,
+              correct(from + 2, replacement),
+              ...tail,
+            ])
+            // Brute force each edge separately. The second check was superseded.
+            // Voiding the move leaves version 1 in strict mode or a tombstone
+            // in the restoration case. Neither carries a remaining lapse.
+            const covered = ids.map((id) => [first, replacement].some((e) => e && (e.inputs ?? ids).includes(id)))
+            const flagged = versions.some((v, i) => v !== null && v !== '1' && !covered[i])
+            const holds = ids.every((_, i) => covered[i] && versions[i] === '2')
+            const { impact } = compareHistoryPoints(ledger, from, ledger.events.length)
+            assert.deepEqual(impact.approvalReverified, holds ? ['B'] : [])
+            assert.deepEqual(impact.approvalEvidenceRemoved, !flagged && !holds ? ['B'] : [])
+            verified += holds ? 1 : 0
+            removed += !flagged && !holds ? 1 : 0
+          }
+        }
+      }
+    }
+  }
+  assert.ok(verified > 0 && removed > 0)
+})
+
+test('EG-13: comparing repeated wide checks fits a 128 MiB heap before and after correction', async () => {
+  const { execFileSync } = await import('node:child_process')
+  execFileSync(process.execPath, ['--max-old-space-size=128', '--input-type=module'], {
+    cwd: new URL('../', import.meta.url),
+    input: `
+      import assert from 'node:assert/strict'
+      import { appendHistory, compareHistoryPoints, createHistoryLedger } from './index.js'
+
+      const nodes = Array.from({ length: 2000 }, (_, i) => ({ scope: 's', id: String(i), version: '1', inputs: [] }))
+      const inputs = nodes.map(({ id }) => ({ id, consumedVersion: '1' }))
+      inputs[0].lapsed = true
+      nodes.push({ scope: 's', id: 'B', version: '1', inputs })
+      const base = createHistoryLedger({ scope: 's', complete: true, nodes })
+      const ledger = appendHistory(base, Array(1500).fill({ type: 'reverify', id: 'B' }))
+      assert.deepEqual(compareHistoryPoints(ledger, 0, 1500).impact.approvalReverified, ['B'])
+
+      // Replay needs the checks after the void. Comparison must not keep a second copy.
+      const corrected = appendHistory(ledger, [{ type: 'correction', corrects: 900, replacement: null }])
+      assert.deepEqual(compareHistoryPoints(corrected, 0, 1501).impact.approvalReverified, ['B'])
+    `,
+  })
+})

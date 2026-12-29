@@ -638,7 +638,7 @@ function hasLaterCorrectionBefore(L, view, revision, sourceKnownAt) {
 // uncached verification (where the memo is call-local) — so interleaved
 // corrections stay polynomial (O(E * (C + 1)) across C distinct epochs, never
 // exponential O(2^C)). Returns `null` when derivation is not possible.
-function deriveAsRecordedEvent(L, recState, revision, sourceKnownAt, event, derivedMemo) {
+function deriveAsRecordedEvent(L, recState, revision, sourceKnownAt, event, derivedMemo, memoize = true) {
   const key = `${revision}:${sourceKnownAt}`
   if (derivedMemo.has(key)) {
     return derivedMemo.get(key)
@@ -673,7 +673,7 @@ function deriveAsRecordedEvent(L, recState, revision, sourceKnownAt, event, deri
     recState.tracker = null
     derived = null
   }
-  derivedMemo.set(key, derived)
+  if (memoize) derivedMemo.set(key, derived)
   return derived
 }
 
@@ -1201,7 +1201,7 @@ function nodeIndex(snapshot) {
 }
 
 // consumer id -> ids of live inputs whose approval was recorded against
-// another incarnation. The standard shape records no approvals.
+// another incarnation or has lapsed. The standard shape records no approvals.
 function invalidatedApprovals(snapshot) {
   const byId = nodeIndex(snapshot)
   const out = new Map()
@@ -1220,26 +1220,52 @@ function invalidatedApprovals(snapshot) {
   return out
 }
 
-// True only when every approval that was invalid at the `from` point now
-// stands against the input's current incarnation: the consumer and the input
-// are both still live, the edge is still declared, the generations match, the
-// edge is not lapsed, and the incarnation is the one that was flagged or a
-// later one. The last condition keeps a backwards comparison (to a point
-// before the deletion) from reading as a re-verification.
-function wasReverified(id, inputs, beforeNodes, afterNodes) {
-  const node = afterNodes.get(id)
-  if (node === undefined || node.state === 'deleted') return false
-  const edges = node.groups ? node.groups.flatMap((g) => g.inputs) : (node.inputs ?? [])
-  for (const inputId of inputs) {
-    const input = afterNodes.get(inputId)
-    if (input === undefined || input.state === 'deleted') return false
-    const edge = edges.find((e) => typeof e !== 'string' && e.id === inputId)
-    if (edge === undefined) return false
-    if ((edge.consumedGeneration ?? 0) !== (input.generation ?? 0)) return false
-    if (edge.lapsed === true) return false
-    if ((input.generation ?? 0) < (beforeNodes.get(inputId)?.generation ?? 0)) return false
+// A check can enter the comparison through a later revision or a newly
+// visible replacement. Use its actual approvals: an implicit "all" skips
+// unavailable inputs, and a correction can change what was available.
+function reverifiedInputs(L, a, b, cleared) {
+  const checked = new Map()
+  if (b.revision < a.revision || cleared.length === 0) return checked
+  const candidates = new Set(cleared)
+  const view = viewOf(L, b.knownAt)
+  const recState = { tracker: null }
+  // Reuse correction records and memoize nested replay locally. The scan
+  // visits each check once, so only its latest approval per input must survive.
+  const memo = new Map(L.cache.derivedApprovals)
+  for (let r = Math.min(a.revision + 1, view.firstCorrectionTarget); r <= b.revision; r++) {
+    const { event, sourceKnownAt } = effectiveEventInfo(L, view, r)
+    if (event === null || !candidates.has(event.id)) continue
+    // Replacing the dependency list replaces the edges that were checked.
+    if (event.type === 'rewire') checked.delete(event.id)
+    if (event.type !== 'reverify' || (r <= a.revision && sourceKnownAt <= a.knownAt)) continue
+    const approved = event.approved ?? deriveAsRecordedEvent(L, recState, r, sourceKnownAt, event, memo, false)
+    if (approved === null) continue
+    if (!checked.has(event.id)) checked.set(event.id, new Map())
+    const byInput = checked.get(event.id)
+    for (const item of approved) byInput.set(item.id, item)
   }
-  return true
+  return checked
+}
+
+// Every previously flagged input must still be declared and approved for
+// its current, known version and incarnation, at least as new as at `from`.
+function wasReverified(id, inputs, beforeNodes, afterNodes, checked) {
+  const node = afterNodes.get(id)
+  if (node === undefined || node.state === 'deleted' || checked === undefined) return false
+  const edges = node.groups ? node.groups.flatMap((g) => g.inputs) : (node.inputs ?? [])
+  const seen = new Set()
+  for (const edge of edges) {
+    if (!inputs.has(edge.id)) continue
+    const input = afterNodes.get(edge.id)
+    const approval = checked.get(edge.id)
+    if (approval === undefined || input === undefined || input.state === 'deleted') return false
+    if (approval.consumedVersion !== input.version || edge.consumedVersion !== input.version) return false
+    if (approval.consumedGeneration !== (input.generation ?? 0)) return false
+    if ((edge.consumedGeneration ?? 0) !== approval.consumedGeneration || edge.lapsed === true) return false
+    if ((input.generation ?? 0) < (beforeNodes.get(edge.id)?.generation ?? 0)) return false
+    seen.add(edge.id)
+  }
+  return seen.size === inputs.size
 }
 
 function dependencyKey(node) {
@@ -1299,9 +1325,11 @@ export function compareHistoryPoints(ledger, from, to) {
   const afterNodes = nodeIndex(after.snapshot)
   const approvalReverified = []
   const approvalEvidenceRemoved = []
-  for (const id of diff(x.approvalInvalidated, y.approvalInvalidated)) {
+  const cleared = diff(x.approvalInvalidated, y.approvalInvalidated)
+  const checked = reverifiedInputs(L, a, b, cleared)
+  for (const id of cleared) {
     const inputs = invalidBefore.get(id) ?? new Set()
-    if (b.revision >= a.revision && inputs.size > 0 && wasReverified(id, inputs, beforeNodes, afterNodes)) {
+    if (inputs.size > 0 && wasReverified(id, inputs, beforeNodes, afterNodes, checked.get(id))) {
       approvalReverified.push(id)
     } else {
       approvalEvidenceRemoved.push(id)
