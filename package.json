@@ -3,6 +3,9 @@
   "version": "0.4.0",
   "private": true,
   "type": "module",
+  "bin": {
+    "open-evidence-graph": "./cli.js"
+  },
   "exports": {
     ".": {
       "types": "./index.d.ts",
@@ -11,6 +14,10 @@
     "./ledger-file": {
       "types": "./ledger-file.d.ts",
       "default": "./ledger-file.js"
+    },
+    "./discover": {
+      "types": "./discover.d.ts",
+      "default": "./discover.js"
     }
   },
   "engines": {
@@ -28,9 +35,12 @@
   "types": "./index.d.ts",
   "files": [
     "index.js",
+    "cli.js",
     "index.d.ts",
     "ledger-file.js",
     "ledger-file.d.ts",
+    "discover.js",
+    "discover.d.ts",
     "src",
     "docs",
     "demo",
