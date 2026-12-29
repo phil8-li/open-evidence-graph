@@ -23,3 +23,4 @@ export {
   replayCorrections,
   verifyHistoryLedger,
 } from './src/history.js'
+export { createIncrementalGraph } from './src/incremental.js'

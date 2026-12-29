@@ -78,6 +78,7 @@ jobs:
             compareHistoryPoints,
             computeLedgerDigest,
             createHistoryLedger,
+            createIncrementalGraph,
             evaluateAlternatives,
             explainImpact,
             impact,
@@ -108,6 +109,8 @@ jobs:
           }
           const r1 = impact(graph, [{ scope: 'demo', id: 'data', from: '1', to: '2' }])
           assert.equal(r1.affected.length, 3)
+          const inc = createIncrementalGraph(graph, { shape: 'standard' })
+          assert.deepEqual(inc.evaluate([{ scope: 'demo', id: 'data', from: '1', to: '2' }]), r1)
 
           const r2 = validateSnapshot(
             {
@@ -532,6 +535,7 @@ jobs:
             compareHistoryPoints,
             computeLedgerDigest,
             createHistoryLedger,
+            createIncrementalGraph,
             evaluateAlternatives,
             explainImpact,
             impact,
@@ -594,6 +598,9 @@ jobs:
           const g: Graph = { scope: 'demo', complete: true, nodes }
           const changes: readonly Change[] = [{ scope: 'demo', id: 'a', from: '1', to: '2' }]
           const r1: ImpactResult = impact(g, changes)
+          const inc = createIncrementalGraph(g, { shape: 'standard' })
+          const incMode: 'incremental' | 'full' = inc.stats().mode
+          void incMode
           r1.complete = true
           if (r1.affected[0]) r1.affected[0].via = null
 

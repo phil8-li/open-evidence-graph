@@ -8,6 +8,7 @@ import {
   compareHistoryPoints,
   computeLedgerDigest,
   createHistoryLedger,
+  createIncrementalGraph,
   evaluateAlternatives,
   explainImpact,
   impact,
@@ -271,4 +272,32 @@ console.log('strictApprovals + integrity:', {
     expectedDigest: trustedDigest,
     expectedHead: 2,
   }).ok,
+})
+
+// 12. Incremental evaluation over repeated speculative and committed edits (EG-18)
+const weatherCycle = {
+  scope: 'weather',
+  complete: true,
+  lifecycle: true,
+  nodes: [
+    { scope: 'weather', id: 'station', version: '1', groups: [] },
+    {
+      scope: 'weather',
+      id: 'model',
+      version: '1',
+      groups: [{ mode: 'any-of', inputs: [{ id: 'forecast', consumedVersion: '1' }, { id: 'station', consumedVersion: '1' }] }],
+    },
+    {
+      scope: 'weather',
+      id: 'forecast',
+      version: '1',
+      groups: [{ mode: 'any-of', inputs: [{ id: 'model', consumedVersion: '1' }] }],
+    },
+  ],
+}
+const incHandle = createIncrementalGraph(weatherCycle)
+const incPreview = incHandle.evaluate([{ scope: 'weather', id: 'station', from: '1', to: '2' }])
+console.log('incremental evaluate:', {
+  mode: incHandle.stats().mode,
+  unresolvedCycleNodes: incPreview.unresolvedCycleNodes,
 })
