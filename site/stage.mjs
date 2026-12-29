@@ -1,6 +1,6 @@
 // Stages the static landing page, browser-safe library ESM modules, and interactive
 // demo into .site/ without modifying repository source or package.json files.
-import { copyFileSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync, realpathSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import entity from './entity.json' with { type: 'json' }
 
@@ -165,7 +165,7 @@ export function stage(target) {
   writeFileSync(join(target, '.nojekyll'), '')
 }
 
-if (import.meta.main) {
+if (realpathSync(process.argv[1] || '.') === import.meta.filename) {
   const target = resolve(process.argv[2] || '.site')
   stage(target)
   console.log(`Staged ${files.length} files plus .nojekyll into ${target}`)
