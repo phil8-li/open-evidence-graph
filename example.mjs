@@ -12,6 +12,7 @@ import {
   explainImpact,
   impact,
   iterateCausalPaths,
+  planReview,
   reconstructAsOf,
   replayCorrections,
   reverifyInputs,
@@ -272,3 +273,15 @@ console.log('strictApprovals + integrity:', {
     expectedHead: 2,
   }).ok,
 })
+
+// Review an edition change. Recheck the index first. If its output version does
+// not change, the guide's existing approval still stands.
+const books = {
+  scope: 'books', complete: true,
+  nodes: [
+    { scope: 'books', id: 'edition', version: '2', inputs: [] },
+    { scope: 'books', id: 'index', version: '1', inputs: [{ id: 'edition', consumedVersion: '1' }] },
+    { scope: 'books', id: 'guide', version: '1', inputs: [{ id: 'index', consumedVersion: '1' }] },
+  ],
+}
+console.log('Review checklist:', planReview(books))

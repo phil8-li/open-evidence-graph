@@ -23,3 +23,4 @@ export {
   replayCorrections,
   verifyHistoryLedger,
 } from './src/history.js'
+export { planReview } from './src/checklist.js'

@@ -1313,3 +1313,51 @@ export function verifyHistoryLedger(
   ledger: HistoryLedger,
   options?: HistoryVerificationOptions | undefined,
 ): HistoryVerification
+
+// EG-17: a conditional review plan; no changes or approvals are persisted.
+export type ReviewOptions = {
+  readonly inferredEdges?: readonly { readonly from: string; readonly to: string }[] | undefined
+  readonly maxPathNodes?: number | undefined
+  readonly maxDownstreamWork?: number | undefined
+}
+
+export type ReviewItem = {
+  readonly id: string
+  readonly tier: 'mustCheck' | 'afterUpstream' | 'blocked'
+  readonly mustCheckFirst: boolean
+  /** Conditional on checking the entire frontier without changing any output version. */
+  readonly clearsIfUnchanged: boolean
+  readonly clearance: 'certified' | 'uncertified' | null
+  readonly reasons: string[]
+  readonly shortestPath: string[]
+  /** Number of edges, including any omitted by the path budget. */
+  readonly shortestPathLength: number
+  readonly pathTruncated: boolean
+  readonly downstreamAffected: number | null
+  readonly assessment: 'possibleImpact' | 'provenInvalid'
+  readonly provenInvalid: boolean
+  readonly needsConfirmation: boolean
+  readonly inferredInputs: string[]
+  readonly action: 'confirmInput' | 'rewire' | 'replaceInput' | 'recoverVersion' | 'reverify'
+    | 'resolveCycle' | 'waitForUpstream' | 'none'
+}
+
+export type ReviewPlan = {
+  readonly shape: 'standard' | 'versioned' | 'alternatives'
+  readonly complete: boolean
+  readonly items: ReviewItem[]
+  readonly totalCount: number
+  readonly mustCheckFirstCount: number
+  readonly clearsIfUnchangedCount: number
+  readonly uncertifiedIfUnchangedCount: number
+  readonly blockedCount: number
+  readonly remainingIfChangedCount: number
+  readonly needsConfirmationCount: number
+  readonly truncated: { readonly paths: boolean; readonly downstream: boolean }
+}
+
+export function planReview(
+  graph: HistorySnapshot,
+  changes?: readonly GraphChange[] | undefined,
+  options?: ReviewOptions | undefined,
+): ReviewPlan
