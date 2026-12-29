@@ -167,7 +167,7 @@ for (const [q, a] of visibleFaq) {
 
 // 4. Home content, verified facts, and non-npm install truth
 const mainText = text(home.match(/<main\b[^>]*>(.*?)<\/main>/s)[1])
-for (const term of [name, entity.owner.name, 'MIT', `${facts.tests} passing tests`, `${facts.dependencies} runtime dependencies`, 'private', `${packageName}-${pkg.version}.tgz`]) {
+for (const term of [name, entity.owner.name, 'MIT', `${facts.tests} tests`, `${facts.dependencies} runtime dependencies`, 'private', `${packageName}-${pkg.version}.tgz`]) {
   assert(mainText.includes(term), `Home content missing required fact: ${term}`)
 }
 for (const corpus of [mainText, pages['index.md'], pages['llms.txt'], pages['llms-full.txt'], readme]) {

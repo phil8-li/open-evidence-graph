@@ -26,7 +26,7 @@
 
 For data pipeline engineers, build engineers, and audit system builders tracking approvals, deletions, and dependency lineage across versioned artifacts.
 
-Verified facts (2026-12-25): **249 passing tests**, **0 runtime dependencies**, **20,000-node iterative traversal** (54.42 ms cold `impact` benchmark), **19 pure browser-safe core exports**, and **6 optional Node-only `ledger-file` exports**.
+The suite contains **254 tests**. Verified facts (2026-12-25): **0 runtime dependencies**, **20,000-node iterative traversal** (54.42 ms cold `impact` benchmark), **19 pure browser-safe core exports**, and **6 optional Node-only `ledger-file` exports**.
 
 ## Core capabilities
 
@@ -75,7 +75,7 @@ console.log(validateSnapshot(snapshot).affected) // []
 | Surface | Support status | Verification source |
 | --- | --- | --- |
 | Node.js 22.12.0, 22.x, 24.x (Ubuntu Linux) | Verified | CI workflow (.github/workflows/ci.yml) with strict TypeScript ~5.8.0 NodeNext exactOptionalPropertyTypes |
-| Node.js 24.x (macOS arm64) | Verified locally | npm test 249/249 passing on 2026-12-25; 2k/5k and 4k/10k host-scale benchmarks on Node 24.22.3 |
+| Node.js 24.x (macOS arm64) | Verified locally | npm test passed on 2026-12-25; 2k/5k and 4k/10k host-scale benchmarks on Node 24.22.3 |
 | Browsers: Chromium, Firefox, WebKit (core . and demo/) | Verified on Linux | Browser CI workflow (.github/workflows/browsers.yml) with Playwright 1.53.0 and axe-core 4.10.3; zero node:* imports enforced |
 | open-evidence-graph/ledger-file | Node.js local POSIX filesystem only | Excluded from browser bundle; uses fsync, canonical-path lock file, and POSIX 0o600 permissions |
 | Windows | Untested in CI | Not in .github/workflows/ci.yml; POSIX lock and 0o600 permission caveats documented |
