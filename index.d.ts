@@ -1361,3 +1361,74 @@ export function planReview(
   changes?: readonly GraphChange[] | undefined,
   options?: ReviewOptions | undefined,
 ): ReviewPlan
+
+// EG-18: Incremental evaluator handle for repeated speculative evaluations and mutations
+
+export type IncrementalGraphShape = 'standard' | 'versioned' | 'alternatives'
+
+export type IncrementalGraphOptions = {
+  /** Selects `impact`, `validateSnapshot`, or `evaluateAlternatives`. Inferred from the snapshot when omitted. */
+  readonly shape?: IncrementalGraphShape | undefined
+}
+
+export type IncrementalEvalStats = {
+  readonly mode: 'incremental' | 'full'
+  readonly visitedNodes: number
+  readonly visitedEdges: number
+}
+
+export type IncrementalStandardGraph = {
+  readonly shape: 'standard'
+  evaluate(changes?: readonly GraphChange[] | undefined): ImpactResult | LifecycleImpactResult
+  applyChanges(changes: readonly GraphChange[]): void
+  reverifyInputs(request: ReverifyRequest): void
+  rewireInputs(request: RewireRequest): void
+  snapshot(): LifecycleGraph
+  stats(): IncrementalEvalStats
+}
+
+export type IncrementalVersionedGraph = {
+  readonly shape: 'versioned'
+  evaluate(
+    changes?: readonly GraphChange[] | undefined,
+  ): SnapshotValidationResult | LifecycleSnapshotValidationResult
+  applyChanges(changes: readonly GraphChange[]): void
+  reverifyInputs(request: ReverifyRequest): void
+  rewireInputs(request: RewireRequest): void
+  snapshot(): LifecycleVersionedGraph
+  stats(): IncrementalEvalStats
+}
+
+export type IncrementalAlternativeGraph = {
+  readonly shape: 'alternatives'
+  evaluate(
+    changes?: readonly GraphChange[] | undefined,
+  ): AlternativeEvaluationResult | LifecycleAlternativeEvaluationResult
+  applyChanges(changes: readonly GraphChange[]): void
+  reverifyInputs(request: ReverifyRequest): void
+  rewireInputs(request: RewireRequest): void
+  snapshot(): LifecycleAlternativeGraph
+  stats(): IncrementalEvalStats
+}
+
+export type IncrementalGraph =
+  | IncrementalStandardGraph
+  | IncrementalVersionedGraph
+  | IncrementalAlternativeGraph
+
+export function createIncrementalGraph(
+  graph: LifecycleAlternativeGraph,
+  options?: { readonly shape?: 'alternatives' | undefined } | undefined,
+): IncrementalAlternativeGraph
+export function createIncrementalGraph(
+  graph: LifecycleVersionedGraph,
+  options?: { readonly shape?: 'versioned' | undefined } | undefined,
+): IncrementalVersionedGraph
+export function createIncrementalGraph(
+  graph: LifecycleGraph,
+  options: { readonly shape: 'standard' },
+): IncrementalStandardGraph
+export function createIncrementalGraph(
+  graph: HistorySnapshot,
+  options?: IncrementalGraphOptions | undefined,
+): IncrementalGraph

@@ -82,6 +82,7 @@ jobs:
             compareHistoryPoints,
             computeLedgerDigest,
             createHistoryLedger,
+            createIncrementalGraph,
             evaluateAlternatives,
             explainImpact,
             impact,
@@ -115,6 +116,8 @@ jobs:
           const r1 = impact(graph, [{ scope: 'demo', id: 'data', from: '1', to: '2' }])
           assert.equal(r1.affected.length, 3)
           assert.equal(planReview(graph, [{ scope: 'demo', id: 'data', from: '1', to: '2' }]).mustCheckFirstCount, 1)
+          const inc = createIncrementalGraph(graph, { shape: 'standard' })
+          assert.deepEqual(inc.evaluate([{ scope: 'demo', id: 'data', from: '1', to: '2' }]), r1)
           const discDir = mkdtempSync(join(tmpdir(), 'oeg-disc-'))
           try {
             writeFileSync(join(discDir, 'a.md'), '# A\n')
@@ -542,6 +545,12 @@ jobs:
           grep -q '^mustCheck: summary\.md ' <<< "$README_OUT"
           grep -q '^mustCheck: memo\.md (needs confirmation) ' <<< "$README_OUT"
           grep -q '^afterUpstream: handbook\.md ' <<< "$README_OUT"
+          CLI_PROJ="$WORK_DIR/cli-proj"
+          mkdir -p "$CLI_PROJ"
+          printf '# Source\n' > "$CLI_PROJ/source.md"
+          printf 'Mentions source.md in prose.\n' > "$CLI_PROJ/memo.md"
+          CLI_OUT="$(cd "$README_DIR" && ./node_modules/.bin/open-evidence-graph checklist "$CLI_PROJ" --changed source.md)"
+          grep -q '(needs confirmation)' <<< "$CLI_OUT"
 
           npm install --no-audit --no-fund --save-dev typescript@~5.8.0
           cat > tsconfig.json <<'EOF'
@@ -568,6 +577,7 @@ jobs:
             compareHistoryPoints,
             computeLedgerDigest,
             createHistoryLedger,
+            createIncrementalGraph,
             evaluateAlternatives,
             explainImpact,
             impact,
@@ -637,6 +647,10 @@ jobs:
           const changes: readonly Change[] = [{ scope: 'demo', id: 'a', from: '1', to: '2' }]
           const r1: ImpactResult = impact(g, changes)
           const reviewCount: number = planReview(g, changes).totalCount
+          void reviewCount
+          const inc = createIncrementalGraph(g, { shape: 'standard' })
+          const incMode: 'incremental' | 'full' = inc.stats().mode
+          void incMode
           r1.complete = true
           if (r1.affected[0]) r1.affected[0].via = null
 

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -8,6 +8,7 @@ import {
   compareHistoryPoints,
   computeLedgerDigest,
   createHistoryLedger,
+  createIncrementalGraph,
   evaluateAlternatives,
   explainImpact,
   impact,
@@ -20,6 +21,7 @@ import {
   validateSnapshot,
   verifyHistoryLedger,
 } from './index.js'
+import { confirmInferredEdges, discoverGraph } from './discover.js'
 import { createLedgerFile, inspectLedgerFile, openLedgerFile } from './ledger-file.js'
 
 // 1. Core impact propagation (EG-01..EG-04)
@@ -285,3 +287,48 @@ const books = {
   ],
 }
 console.log('Review checklist:', planReview(books))
+
+// 12. Incremental evaluation over repeated speculative and committed edits (EG-18)
+const weatherCycle = {
+  scope: 'weather',
+  complete: true,
+  lifecycle: true,
+  nodes: [
+    { scope: 'weather', id: 'station', version: '1', groups: [] },
+    {
+      scope: 'weather',
+      id: 'model',
+      version: '1',
+      groups: [{ mode: 'any-of', inputs: [{ id: 'forecast', consumedVersion: '1' }, { id: 'station', consumedVersion: '1' }] }],
+    },
+    {
+      scope: 'weather',
+      id: 'forecast',
+      version: '1',
+      groups: [{ mode: 'any-of', inputs: [{ id: 'model', consumedVersion: '1' }] }],
+    },
+  ],
+}
+const incHandle = createIncrementalGraph(weatherCycle)
+const incPreview = incHandle.evaluate([{ scope: 'weather', id: 'station', from: '1', to: '2' }])
+console.log('incremental evaluate:', {
+  mode: incHandle.stats().mode,
+  unresolvedCycleNodes: incPreview.unresolvedCycleNodes,
+})
+
+// 13. Optional workspace discovery and explicit confirmation (EG-20)
+const sampleDir = mkdtempSync(join(tmpdir(), 'oeg-example-discover-'))
+try {
+  writeFileSync(join(sampleDir, 'source.md'), '# Release notes\n')
+  writeFileSync(join(sampleDir, 'summary.md'), 'See [source](source.md).\n')
+  writeFileSync(join(sampleDir, 'memo.md'), 'Mentions source.md in prose.\n')
+  const discovered = discoverGraph(sampleDir)
+  const confirmed = confirmInferredEdges(discovered, { confirm: [discovered.inferredEdges[0]] })
+  console.log('workspace discovery:', {
+    explicitBefore: discovered.explicitEdges.length,
+    inferredBefore: discovered.inferredEdges.length,
+    explicitAfter: confirmed.explicitEdges.length,
+  })
+} finally {
+  rmSync(sampleDir, { recursive: true, force: true })
+}

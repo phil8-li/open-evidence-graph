@@ -26,10 +26,10 @@
     "verifiedDate": "2026-12-29"
   },
   "facts": {
-    "tests": 288,
+    "tests": 299,
     "dependencies": 0,
     "nodeEngine": ">=22.12.0",
-    "coreExports": 20,
+    "coreExports": 21,
     "ledgerFileExports": 6,
     "iterativeChainNodes": 20000,
     "chainImpactMs": "54.42 ms"
@@ -153,7 +153,7 @@
       ],
       [
         "Does Open Evidence Graph run in browsers with TypeScript types and zero runtime dependencies?",
-        "Yes. The main entry point has 20 named exports, strict TypeScript declarations, zero runtime dependencies, and zero node:* imports. Optional subpaths (open-evidence-graph/ledger-file and open-evidence-graph/discover) and the CLI are Node-only."
+        "Yes. The main entry point has 21 named exports, strict TypeScript declarations, zero runtime dependencies, and zero node:* imports. Optional subpaths (open-evidence-graph/ledger-file and open-evidence-graph/discover) and the CLI are Node-only."
       ],
       [
         "How does it distinguish possibly affected artifacts from proven invalid artifacts when a source is deleted?",

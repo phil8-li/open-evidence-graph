@@ -4,7 +4,7 @@ Run these commands in a clean clone with Node.js 22.12 or later. No installation
 
 ~~~sh
 npm ci                 # installs nothing: there are no dependencies
-npm test               # 288 tests, about 20 to 80 s
+npm test               # 299 tests, about 20 to 80 s
 node example.mjs
 npm run bench
 npm pack --dry-run
@@ -70,7 +70,7 @@ Install the tarball in an empty ESM project, run the package-name smoke test, an
 
 ## Oracle & property verification
 
-`npm test` runs 288 tests in nineteen files: 36 in [`index.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/index.test.js) (EG-01..EG-07, unchanged since 0.1) and 252 under [`test/`](https://github.com/phil8-li/open-evidence-graph/blob/main/test) (EG-08..EG-21 plus 0.4.0 hardening, attack-1, attack-2, and attack-3 fixes). Test files are in the source repository and are not included in the consumer tarball.
+`npm test` runs 299 tests in twenty files: 36 in [`index.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/index.test.js) (EG-01..EG-07, unchanged since 0.1) and 263 under [`test/`](https://github.com/phil8-li/open-evidence-graph/blob/main/test) (EG-08..EG-21 plus 0.4.0 hardening, attack-1, attack-2, and attack-3 fixes). Test files are in the source repository and are not included in the consumer tarball.
 
 - **EG-08 oracle (`test/eg-08-oracle.test.js`):** an independent reference that shares no code or algorithm with `src/`. It enumerates every subset of nodes to find fixed points (least fixed point = intersection of all closed subsets, greatest = union of all consistent ones), uses a Floyd-Warshall matrix for reachability and shortest distance, and plain recursion for simple paths. Four seeded sweeps cover 1,200 graphs of at most 6 nodes:
   - 400 complete manifests with tombstones, deletions, updates, `all-of`/`any-of` groups, and cycles;

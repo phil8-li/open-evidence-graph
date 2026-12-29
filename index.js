@@ -24,3 +24,4 @@ export {
   verifyHistoryLedger,
 } from './src/history.js'
 export { planReview } from './src/checklist.js'
+export { createIncrementalGraph } from './src/incremental.js'

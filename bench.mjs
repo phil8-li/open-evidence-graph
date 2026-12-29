@@ -12,6 +12,7 @@ import {
   appendHistory,
   applyChanges,
   createHistoryLedger,
+  createIncrementalGraph,
   evaluateAlternatives,
   explainImpact,
   impact,
@@ -344,5 +345,73 @@ console.log(
     )
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+}
+
+// 13. Incremental evaluation on 100,000 nodes with <= 50 affected (EG-18)
+{
+  const BIG = 100000
+  const quantile = (arr, p) => {
+    const s = arr.slice().sort((a, b) => a - b)
+    return s[Math.min(s.length - 1, Math.floor(s.length * p))]
+  }
+  const buildBlocks = (shape, cyclic) => {
+    const nodes = new Array(BIG)
+    const E = (id) => (shape === 'standard' ? id : { id, consumedVersion: 'v1' })
+    for (let i = 0; i < BIG; i++) {
+      const b = i - (i % 50)
+      const k = i % 50
+      const ids = k === 0 ? [] : [b + k - 1, b + Math.floor(k / 2)].filter((v, j, a) => v < i && a.indexOf(v) === j)
+      const node = { scope: 'bench', id: `n${i}`, version: 'v1' }
+      if (shape !== 'alternatives') {
+        node.inputs = ids.map((v) => E(`n${v}`))
+      } else if (cyclic) {
+        const next = `n${b + 1 + (k % 48)}`
+        node.groups =
+          k === 0
+            ? []
+            : k === 49
+              ? [{ mode: 'all-of', inputs: [E(`n${b + 48}`)] }]
+              : k === 1
+                ? [{ mode: 'any-of', inputs: [E(next), E(`n${b}`)] }]
+                : [
+                    { mode: k % 3 ? 'all-of' : 'any-of', inputs: [E(`n${b + k - 1}`)] },
+                    { mode: 'any-of', inputs: [E(next), E(`n${b + k - 1}`)] },
+                  ]
+      } else {
+        node.groups = ids.length ? [{ mode: k % 2 ? 'any-of' : 'all-of', inputs: ids.map((v) => E(`n${v}`)) }] : []
+      }
+      nodes[i] = node
+    }
+    return { scope: 'bench', complete: true, nodes }
+  }
+  for (const [shape, cyclic, fullFn] of [
+    ['standard', false, impact],
+    ['versioned', false, validateSnapshot],
+    ['alternatives', false, evaluateAlternatives],
+    ['alternatives', true, evaluateAlternatives],
+  ]) {
+    const g = buildBlocks(shape, cyclic)
+    const h = createIncrementalGraph(g, { shape })
+    const incTimes = []
+    const fullTimes = []
+    for (let t = 0; t < 50; t++) {
+      const c = [{ scope: 'bench', id: `n${((t * 37) % (BIG / 50)) * 50}`, from: 'v1', to: 'v2' }]
+      const t0 = performance.now()
+      h.evaluate(c)
+      const dt = performance.now() - t0
+      if (t >= 10) incTimes.push(dt)
+      if (t === 10 || t === 25 || t === 40) {
+        const f0 = performance.now()
+        fullFn(g, c)
+        fullTimes.push(performance.now() - f0)
+      }
+    }
+    const med = quantile(incTimes, 0.5)
+    const p95 = quantile(incTimes, 0.95)
+    const fullMed = quantile(fullTimes, 0.5)
+    console.log(
+      `incremental (${shape}${cyclic ? ' cycle' : ''}, N=${BIG}): med ${med.toFixed(2)} ms | p95 ${p95.toFixed(2)} ms | full med ${fullMed.toFixed(1)} ms | speedup ${(fullMed / p95).toFixed(1)}x p95 | mode=${h.stats().mode}`,
+    )
   }
 }

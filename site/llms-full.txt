@@ -26,7 +26,7 @@
 
 For data pipeline engineers, build engineers, and audit system builders tracking approvals, deletions, and dependency lineage across versioned artifacts.
 
-The suite contains **288 tests**. Verified facts (2026-12-29): **0 runtime dependencies**, **20,000-node iterative traversal** (54.42 ms cold `impact` benchmark), **20 pure browser-safe core exports**, and **6 optional Node-only `ledger-file` exports**.
+The suite contains **299 tests**. Verified facts (2026-12-29): **0 runtime dependencies**, **20,000-node iterative traversal** (54.42 ms cold `impact` benchmark), **21 pure browser-safe core exports**, and **6 optional Node-only `ledger-file` exports**.
 
 ## Core capabilities
 
@@ -154,7 +154,7 @@ It runs an iterative O(V + E) least-fixed-point worklist starting from finitely 
 
 ### Does Open Evidence Graph run in browsers with TypeScript types and zero runtime dependencies?
 
-Yes. The main entry point has 20 named exports, strict TypeScript declarations, zero runtime dependencies, and zero node:* imports. Optional subpaths (open-evidence-graph/ledger-file and open-evidence-graph/discover) and the CLI are Node-only.
+Yes. The main entry point has 21 named exports, strict TypeScript declarations, zero runtime dependencies, and zero node:* imports. Optional subpaths (open-evidence-graph/ledger-file and open-evidence-graph/discover) and the CLI are Node-only.
 
 ### How does it distinguish possibly affected artifacts from proven invalid artifacts when a source is deleted?
 

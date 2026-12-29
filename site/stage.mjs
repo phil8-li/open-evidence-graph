@@ -30,6 +30,8 @@ export const rootFiles = [
   'src/explain.js',
   'src/history.js',
   'src/impact.js',
+  'src/incremental-lfp.js',
+  'src/incremental.js',
   'src/lifecycle.js',
   'src/review-order.js',
   'src/validation.js',
