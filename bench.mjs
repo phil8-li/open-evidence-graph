@@ -237,6 +237,30 @@ console.log(
   })
 }
 
+// 10b. The same check on a long history (EG-19)
+{
+  const M = 100
+  const EDITS = 10000
+  const nodes = Array.from({ length: M }, (_, i) => ({
+    scope: 'bench',
+    id: String(i),
+    version: '0',
+    groups: i === 0 ? [] : [{ mode: 'all-of', inputs: [{ id: String(i - 1), consumedVersion: '0' }] }],
+  }))
+  const events = Array.from({ length: EDITS }, (_, e) => {
+    const round = Math.floor(e / M)
+    return {
+      type: 'change',
+      changes: [{ scope: 'bench', id: String(e % M), from: String(round), to: String(round + 1) }],
+    }
+  })
+  const ledger = appendHistory(createHistoryLedger({ scope: 'bench', complete: true, nodes }), events)
+  measure(`history: verifyHistoryLedger (${M} nodes, ${EDITS} edits)`, () => {
+    const res = verifyHistoryLedger(ledger)
+    return `ok=${res.ok}, ${res.checked} views compared`
+  })
+}
+
 // 11. Evidence on an incomplete manifest (EG-14), and a chain whose every second
 // node is deleted and restored with its dependencies (EG-14b)
 {
