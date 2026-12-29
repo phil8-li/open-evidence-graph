@@ -84,6 +84,7 @@ jobs:
             iterateCausalPaths,
             migrateHistoryLedger,
             migrateToTombstoneSnapshot,
+            planReview,
             reconstructAsOf,
             replayCorrections,
             reverifyInputs,
@@ -108,6 +109,7 @@ jobs:
           }
           const r1 = impact(graph, [{ scope: 'demo', id: 'data', from: '1', to: '2' }])
           assert.equal(r1.affected.length, 3)
+          assert.equal(planReview(graph, [{ scope: 'demo', id: 'data', from: '1', to: '2' }]).mustCheckFirstCount, 1)
 
           const r2 = validateSnapshot(
             {
@@ -538,6 +540,7 @@ jobs:
             iterateCausalPaths,
             migrateHistoryLedger,
             migrateToTombstoneSnapshot,
+            planReview,
             reconstructAsOf,
             replayCorrections,
             reverifyInputs,
@@ -594,6 +597,7 @@ jobs:
           const g: Graph = { scope: 'demo', complete: true, nodes }
           const changes: readonly Change[] = [{ scope: 'demo', id: 'a', from: '1', to: '2' }]
           const r1: ImpactResult = impact(g, changes)
+          const reviewCount: number = planReview(g, changes).totalCount
           r1.complete = true
           if (r1.affected[0]) r1.affected[0].via = null
 
