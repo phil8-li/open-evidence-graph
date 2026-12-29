@@ -11,6 +11,10 @@
     "./ledger-file": {
       "types": "./ledger-file.d.ts",
       "default": "./ledger-file.js"
+    },
+    "./discover": {
+      "types": "./discover.d.ts",
+      "default": "./discover.js"
     }
   },
   "engines": {
@@ -31,6 +35,8 @@
     "index.d.ts",
     "ledger-file.js",
     "ledger-file.d.ts",
+    "discover.js",
+    "discover.d.ts",
     "src",
     "docs",
     "demo",
