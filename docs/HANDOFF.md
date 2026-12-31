@@ -100,7 +100,7 @@ An independent reviewer from another model family reported three high, two mediu
 | EG15-R1-4: unguarded `unlinkSync` on a stale recovery lock allowed two cleaners to race and delete a live writer's lock | medium | fixed: atomic `renameSync` to a unique claim path + `(dev, ino, token)` verification with `linkSync` restore if replaced; writers also re-verify lock `(dev, ino, token)` before writing/truncating |
 | EG15-R1-5: 10 of 17 single-fault mutants survived `test/eg-15-ledger-file.test.js` | medium | fixed: added tests catching all 16 real-fault mutants plus 3 new mutants (19/19 caught); described `verify()`'s internal prefix cross-check accurately without overclaiming |
 | EG15-R1-6: boundary-aligned truncation and zero-filled power-loss tails not documented under "What is not covered" | low | fixed: documented both limits, host `(sequence, headHash)` check, and manual operator recovery in `docs/ARCHITECTURE.md` |
-| EG15-R1-7: `docs/MIGRATION.md` lacked a working stored-`HistoryLedger` conversion snippet and linked to `open-tools-r4` | low | fixed: added working `revision`-stripping conversion snippet, noted `migration`-event exclusion, fixed link to `open-evidence-graph` |
+| EG15-R1-7: `docs/MIGRATION.md` lacked a working stored-`HistoryLedger` conversion snippet and linked to a wrong repository URL | low | fixed: added working `revision`-stripping conversion snippet, noted `migration`-event exclusion, fixed link to `open-evidence-graph` |
 
 ### Review of EG-15, round 2
 

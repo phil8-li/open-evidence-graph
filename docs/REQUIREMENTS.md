@@ -162,6 +162,55 @@ Acceptance tests —
 - Undo and redo walk through every state exactly. Reset can be undone. A discarded copy can be brought back until the page is reloaded.
 - An edit never keeps evidence, an approval or a source status that it took the ground from.
 
+### EG-17 | Review checklist planner and CLI
+*(Status: implemented; verified locally)*
+
+Deliver `planReview(graph, changes?, options?)` and `open-evidence-graph checklist` (`cli.js`) to turn projected impact into an upstream-first review plan without persisting approvals or deciding whether a human check succeeded.
+
+Acceptance tests —
+
+- Separate live affected items into `mustCheck`, `afterUpstream`, and `blocked`, ordering upstream items first (with larger `downstreamAffected` counts first among ready items, and cycles kept together in declaration order).
+- Certify `afterUpstream` (`clearance: 'certified'`, `action: 'none'`) only when re-verifying the entire `mustCheck` frontier yields `fresh` on alternatives or no impact on a complete or fully observed versioned closure; absence from impact on a partial manifest never certifies.
+- Keep `remainingIfChangedCount` as an explicit upper bound on remaining listed items outside `mustCheck`; handle deletions, restorations, unresolved lineage, strict reversions, satisfied alternative groups, and ungrounded cycles without requesting replacement of a certified or usable alternative.
+- Accept optional `inferredEdges` separately from the graph: explicit dependencies take precedence, inferred shortcuts cannot promote or alter an explicit review, and items reachable only through guesses report `needsConfirmation: true` and are never certified.
+- Enforce `maxPathNodes` (retaining both ends with `pathTruncated`) and `maxDownstreamWork` (reporting `null` counts and `truncated.downstream: true`) without dropping items; read caller fields once, keep prototype keys safe, and exit with status 2 and fixed error strings leaking no paths in the CLI.
+
+### EG-18 | Incremental graph evaluator
+*(Status: implemented; verified locally)*
+
+Deliver `createIncrementalGraph(graph, options?)`, a browser-safe persistent mutable handle for repeated speculative `evaluate(changes)` calls and committed `applyChanges`, `reverifyInputs`, and `rewireInputs` edits without rescanning unaffected parts of large graphs.
+
+Acceptance tests —
+
+- Match `impact`, `validateSnapshot`, and `evaluateAlternatives` bit for bit (deep-equal, identical key order, 0.1 compatibility, lifecycle opt-in, and identical fixed error strings) across standard, versioned, and cyclic `any-of` alternatives graphs, including incomplete manifests with per-node `evidence` and `strictApprovals`.
+- Maintain exact LFP grounding (DRed with closed-form BFS discovery order) and GFP `unresolvedCycleNodes` across lost/regained escapes, competing cycle members, and FIFO tie-breaks.
+- Validate every operation atomically before mutating state so thrown errors leave the handle unchanged, roll back speculative evaluations before returning, read caller inputs once, and share no mutable structure with callers; reject mutators and evaluations after reaching `Number.MAX_SAFE_INTEGER` generation.
+- Switch evaluators atomically on edgeless rewires that change snapshot shape, report `rewiredShape` and full committed-edge counts, and fall back to the full evaluator when the visit budget is exceeded (`stats().mode === 'full'`).
+
+### EG-20 | Workspace dependency discovery
+*(Status: implemented; verified locally)*
+
+Deliver an optional Node-only subpath (`open-evidence-graph/discover`: `discoverGraph`, `confirmInferredEdges`) that scans a local directory read-only into a `versioned` snapshot while keeping `index.js` and `src/` browser-safe with zero `node:*` imports.
+
+Acceptance tests —
+
+- Scan Markdown (`.md`, `.markdown`, `.mdx`, `.mkd`), `package.json`, and `Makefile` (`GNUmakefile`, `makefile`, `*.mk`) read-only without symlinks, watchers, child processes, or network access, hashing raw bytes with SHA-256 and sorting POSIX relative IDs by code unit.
+- Record explicit links in `graph` and `explicitEdges`, and keep heuristic mentions (ambiguous wikilinks, prose/front-matter/script/recipe filenames) strictly in `inferredEdges` outside `graph` so unconfirmed guesses never act as confirmed dependencies.
+- Report missing targets, escaping paths, invalid encodings, malformed `package.json`, unfinished single-line Markdown syntax, unreadable entries, and unsupported syntax in `unresolved` without fabricating dangling edges, while honoring `maxFiles` and `maxFileBytes` in `truncated` and keeping `graph.complete` false whenever truncation, unreadable entries, or unresolved references occur.
+- Promote or discard pairs only through `confirmInferredEdges` with strict validation, no bulk confirm-all, no mutation, and fixed error strings leaking no caller paths or option keys; scan a 200-Markdown-file synthetic workspace deterministically under 30 s and integrate directory inputs and `--confirmations` in `cli.js`.
+
+### EG-21 | Onboarding README, tarball hygiene, and OG preview renderer
+*(Status: implemented; verified locally)*
+
+Harden package onboarding, tarball contents, packed documentation links, site metrics consistency, and reproducible social-preview rendering.
+
+Acceptance tests —
+
+- Keep `package.json` `private: true` with zero runtime dependencies, include all required entry points, `src/` modules, and docs in `npm pack`, and exclude `docs/HANDOFF.md` and `site/`.
+- Verify every relative Markdown link inside the unpacked tarball resolves to a packed file.
+- Keep `demo/serve.mjs` out of the first `README.md` setup block, place the `inputs: string[]` approval-persistence warning before the first JS example, and execute both the first JS example and the packed CLI snippet inside a clean empty directory.
+- Keep `scripts/render-og.mjs` sandboxed (no `--no-sandbox`), verify `site/og.png` is a valid 1200x630 PNG, verify site function and test counts match `index.js` and `site/entity.json`, and verify `site/check.mjs` measures staged bytes against the documented 1 MiB budget.
+
 ## Requirement-to-test matrix
 
 EG-01..EG-07: 36 tests live in [`index.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/index.test.js) in the source repository (not packed in the consumer tarball):
@@ -194,6 +243,10 @@ EG-01..EG-07: 36 tests live in [`index.test.js`](https://github.com/phil8-li/ope
 | EG-15 | verified locally (macOS arm64, Node v22.12.0, v22.23.5, v24.22.3) | [`test/eg-15-ledger-file.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-15-ledger-file.test.js): browser-safety of core/src; framing, hash chain, permissions and write->fsync->ack; torn final record at every byte offset (`1..frameLen-1`, including multi-byte UTF-8); corruption at every byte offset, earlier-record splice ranges, raw control bytes, and checksum-valid body tampering; optimistic concurrency and idempotent `commitId` with `fsync` before duplicate ack; two-process races including symlink aliases and hard-link refusal; `SIGKILL` at all four `createLedgerFile` steps (including `after-link` `nlink === 2` recovery + 25 concurrent-create polls) and all six append steps + restart; stale lock clearing, barrier-ordered two-cleaner races, non-auto-reclaimed recovery-lock checks, explicit `clearRecoveryLock`/`force` recovery, displaced-lock restore, and token re-check before append write, recovery truncate, and release; 40 seeded random ledgers prefix-verified bit for bit; restore/lineage/evidence across restart; trust boundary, edge cases, and stored-ledger conversion | 20 |
 | EG-16 | verified locally (macOS arm64, Node v22.12.0, v22.23.5, v24.22.3) | [`test/eg-16-preview.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-16-preview.test.js): three `EG-16 acceptance:` tests; the copy against the view it came from in every scenario, revision and shape; drafts; keystrokes as one step; every other problem; evidence, approvals and lineage under edits; undo, redo, reset and the 100-step limit; 20,000 nodes; export; no storage, network or markup; the two scenarios; next steps; one oracle test, 1,500 random edits compared with the library's own refusals | 18 |
 | EG-16, EG-11 | verified in Playwright Chromium 138 and WebKit 18.5 (macOS arm64) | [`scripts/browser-check.mjs`](https://github.com/phil8-li/open-evidence-graph/blob/main/scripts/browser-check.mjs): axe in 33 states, layout, tab walks, focus after each action, announcements, recovery, and the preview | 20 per browser |
+| EG-17 | verified locally | [`test/eg-17-checklist.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-17-checklist.test.js): frontier-wide conditional clearances, standard-shape prioritization, incomplete-closure observation, deletion/restoration/lineage/strict reversions, satisfied groups and cycles, incomplete-alternative stale promotion, inferred-only `needsConfirmation` and shortcut non-promotion, `maxPathNodes`/`maxDownstreamWork` budgets, single-read/fixed-error/CLI no-leak checks, exhaustive grounding and update/deletion oracles | 17 |
+| EG-18 | verified locally | [`test/eg-18-incremental.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-18-incremental.test.js): cyclic `any-of` escape loss/regain, competing-escape depth and FIFO tie-breaks, differential stress across edits and speculative changes, all-shape lifecycle/witness parity, atomic errors and closed options, prefix avoidance, GFP pruning, `strictApprovals` tombstone lapse, single-read checks, incomplete manifests with `evidence`/`confirmedAbsent`, `MAX_SAFE_INTEGER` generation guard, edgeless-rewire shape switching and committed-edge counts, benchmark guards | 15 |
+| EG-20 | verified locally | [`test/eg-20-discover.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-20-discover.test.js): Markdown links/references/images/wikilinks and open-syntax/line-boundary checks, `package.json` entrypoints/deep `exports`/workspaces/scripts, `Makefile` rules/virtual targets/recipes, dot-dir/symlink/binary skips and budgets, `confirmInferredEdges` validation and immutability, fixed errors, browser-safe core check, 200-Markdown-file acceptance test, incomplete-scan and unreadable-entry non-certification, CLI limit and unresolved reporting | 26 |
+| EG-21 | verified locally | [`test/eg-21-packaging.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-21-packaging.test.js): tarball allowlist/exclusions and zero-dep `private: true`, unpacked Markdown relative-link check, `README.md` setup separation / `inputs: string[]` warning / empty-dir JS and CLI runs, sandboxed `scripts/render-og.mjs` and 1200x630 `site/og.png`, site count parity, verification-cost doc check, staged-byte budget and baseline check | 10 |
 
 ## Non-functional requirements
 

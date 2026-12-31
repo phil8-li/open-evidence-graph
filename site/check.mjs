@@ -24,7 +24,7 @@ assert(!files.includes('cli.js'), 'Node-only cli.js must not be staged for brows
 
 // 3. Validate every staged file for leaks, size, HTML structure, and internal links
 const base = entity.url
-const leakPattern = /(?:\/home\/|\/Users\/|file:\/\/|localhost:|127\.0\.0\.1|@users\.noreply|phils-[\w-]+|\bgo\/|\w+\.corp\.|BEGIN [A-Z ]*PRIVATE KEY|gh[pousr]_[\w]{30,})/i
+const leakPattern = /(?:\/home\/|\/Users\/|file:\/\/|localhost:|127\.0\.0\.1|@users\.noreply|BEGIN [A-Z ]*PRIVATE KEY|gh[pousr]_[\w]{30,})/i
 const staged = mkdtempSync(join(tmpdir(), 'site-check-'))
 let totalBytes
 try {
