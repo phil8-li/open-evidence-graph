@@ -85,7 +85,14 @@ const HTML_TARGETS = new Set(['href', 'src', 'srcset'])
 const MAX_REFERENCE_LABEL = 999
 const REF_DEF_RE = /^ {0,3}\[([^\]]+)\]:[ \t]*(?:<([^>\n]*)>|(\S+))/
 const FRONTMATTER_KEY_RE = /^([A-Za-z0-9_.-]+)\s*:(.*)$/
-const MAKE_VAR_ASSIGN_RE = /^([^:=\s][^:=]*?)\s*(?::::=|::=|:=|\+=|\?=|!=|=)/
+// The name runs to the first `:` or `=`, so a long line needs one pass. It takes
+// in the `+`, `?` or `!` of an operator.
+const MAKE_VAR_ASSIGN_RE = /^[^:=\s][^:=]*:{0,3}=/
+// `V != command` and `$(shell command)` run a command that can read any file.
+const MAKE_SHELL_ASSIGN_RE = /^[^:=]*!=/
+const MAKE_SHELL_RE = /\$[({]shell\s/
+// A variable or function, except automatic variables such as `$@` and `$(<D)`.
+const MAKE_EXPANSION_RE = /\$(?:\w|[({](?![@<^+*?%|][DF]?[)}]))/
 const MAKE_UNSUPPORTED_RE = /[$%*?[]/
 
 function compareCodeUnits(a, b) {
@@ -183,8 +190,9 @@ function scanDirectory(rootDir, maxFiles, maxFileBytes, collector) {
   const files = []
   const truncated = { files: false, bytes: false }
   const unread = []
-  // Entries that exist here but were not read as files. A comparison must not
-  // call them removed.
+  // Entries that exist here but were not read as files: over the size limit,
+  // unreadable or a symbolic link. A comparison must name them, and must not call
+  // them removed or unchanged.
   const seen = new Set()
   const done = () => ({ files, truncated, unread, seen })
   let rootStat
@@ -297,22 +305,19 @@ function utf16WithoutMark(buffer) {
 // Decode a supported text file, or return `null`. The raw buffer is only read:
 // versions hash its bytes.
 function decodeText(buffer) {
-  let text
-  if (buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf) {
-    text = buffer.toString('utf8', 3)
-  } else {
-    const encoding = buffer[0] === 0xff && buffer[1] === 0xfe ? 'utf-16le'
-      : buffer[0] === 0xfe && buffer[1] === 0xff ? 'utf-16be'
+  const encoding = buffer[0] === 0xff && buffer[1] === 0xfe ? 'utf-16le'
+    : buffer[0] === 0xfe && buffer[1] === 0xff ? 'utf-16be'
+      : buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf ? 'utf-8'
         : buffer.includes(0) ? utf16WithoutMark(buffer) : 'utf-8'
-    if (encoding === null) return null
-    try {
-      // An odd length or a lone surrogate is not UTF-16 text. The mark is dropped.
-      text = encoding === 'utf-8' ? buffer.toString('utf8') : new TextDecoder(encoding, { fatal: true }).decode(buffer)
-    } catch {
-      return null
-    }
+  if (encoding === null) return null
+  try {
+    // A replaced byte would hide the name that holds it, so an invalid sequence,
+    // an odd UTF-16 length or a lone surrogate is not text. The mark is dropped.
+    const text = new TextDecoder(encoding, { fatal: true }).decode(buffer)
+    return text.includes('\0') ? null : text
+  } catch {
+    return null
   }
-  return text.includes('\0') ? null : text
 }
 
 function fileCategory(rel) {
@@ -346,13 +351,14 @@ function resolveInsideRoot(baseDir, rawTarget) {
   }
   if (rawTarget.startsWith('/')) return { status: 'outside' }
   const joined = baseDir === '' ? rawTarget : `${baseDir}/${rawTarget}`
-  const normalized = path.posix.normalize(joined)
-  if (normalized === '..' || normalized.startsWith('../') || normalized.startsWith('/')) {
-    return { status: 'outside' }
+  // `path.posix.normalize` needs quadratic time for a long run of `../`.
+  const parts = []
+  for (const part of joined.split('/')) {
+    if (part === '' || part === '.') continue
+    if (part !== '..') parts.push(part)
+    else if (parts.pop() === undefined) return { status: 'outside' }
   }
-  const clean = normalized.endsWith('/') ? normalized.slice(0, -1) : normalized
-  if (clean === '' || clean === '.') return { status: 'ok', rel: '.' }
-  return { status: 'ok', rel: clean }
+  return { status: 'ok', rel: parts.length === 0 ? '.' : parts.join('/') }
 }
 
 function trimTokenPunctuation(token) {
@@ -494,9 +500,27 @@ function maskRange(chars, start, end) {
   for (let i = start; i < end; i++) chars[i] = ' '
 }
 
+// Index the backtick runs of one line by length. Each list holds the start
+// positions from right to left, so the next run is always the last entry.
+function indexBacktickRuns(line) {
+  const runs = new Map()
+  for (let end = line.length; end > 0;) {
+    const last = line.lastIndexOf('`', end - 1)
+    if (last === -1) break
+    let start = last
+    while (start > 0 && line[start - 1] === '`') start--
+    const starts = runs.get(last - start + 1)
+    if (starts === undefined) runs.set(last - start + 1, [start])
+    else starts.push(start)
+    end = start
+  }
+  return runs
+}
+
 function stripCommentsAndCodeSpans(line, inComment, codeSpans, lineNum) {
   const chars = line.split('')
   let i = 0
+  let runs = null
   const len = line.length
 
   while (i < len) {
@@ -530,21 +554,10 @@ function stripCommentsAndCodeSpans(line, inComment, codeSpans, lineNum) {
     if (line[i] === '`') {
       let tickLen = 1
       while (i + tickLen < len && line[i + tickLen] === '`') tickLen++
-      let j = i + tickLen
-      let found = -1
-      while (j < len) {
-        if (line[j] === '`') {
-          let closeLen = 1
-          while (j + closeLen < len && line[j + closeLen] === '`') closeLen++
-          if (closeLen === tickLen) {
-            found = j
-            break
-          }
-          j += closeLen
-        } else {
-          j++
-        }
-      }
+      runs ??= indexBacktickRuns(line)
+      const starts = runs.get(tickLen) ?? []
+      while (starts.length > 0 && starts.at(-1) < i + tickLen) starts.pop()
+      const found = starts.at(-1) ?? -1
       if (found !== -1) {
         let inner = line.slice(i + tickLen, found)
         if (inner.length >= 2 && inner.startsWith(' ') && inner.endsWith(' ') && inner.trim().length > 0) {
@@ -572,6 +585,8 @@ function stripLinkSyntaxForCodeSpan(text) {
   let kept = 0
   let at = 0
   let noParen = false
+  // The first `[[` at or after `open`, or -1 when no more follow.
+  let pair = text.indexOf('[[')
   while (true) {
     let open = text.indexOf('[', at)
     const close = open === -1 ? -1 : text.indexOf(']', open)
@@ -586,7 +601,7 @@ function stripLinkSyntaxForCodeSpan(text) {
       // In `[a][b](c)`, the link is the second part.
       if (text[end + 1] === '(') end = -1
     } else if (text[close + 1] === ']') {
-      const pair = text.indexOf('[[', open)
+      if (pair !== -1 && pair < open) pair = text.indexOf('[[', open)
       if (pair !== -1 && pair < close) {
         open = pair
         end = close + 1
@@ -603,7 +618,8 @@ function stripLinkSyntaxForCodeSpan(text) {
 // Index one line in a single right-to-left pass, so that no later lookup has to
 // scan the rest of the line again. For `[` and `(`, `close*` is the first closer
 // that is not paired with an opener in between, or -1. `next*` is the first
-// position at or after an index, or the line length.
+// position at or after an index, or the line length. `closers` holds the same
+// for each unescaped character that can end a destination or a title.
 function indexLine(line) {
   const n = line.length
   const escaped = new Uint8Array(n + 1)
@@ -614,8 +630,9 @@ function indexLine(line) {
     nextSpace: new Int32Array(n + 1).fill(n),
     nextOpen: new Int32Array(n + 1).fill(n),
     nextPair: new Int32Array(n + 1).fill(n),
-    noCloserFrom: new Map(),
+    closers: Object.fromEntries(['>', ')', '"', "'"].map((closer) => [closer, new Int32Array(n + 1).fill(n)])),
   }
+  const closers = Object.entries(index.closers)
   const brackets = []
   const parens = []
   for (let i = n - 1; i >= 0; i--) {
@@ -624,6 +641,7 @@ function indexLine(line) {
     index.nextSpace[i] = plain && (ch === ' ' || ch === '\t') ? i : index.nextSpace[i + 1]
     index.nextOpen[i] = ch === '[' ? i : index.nextOpen[i + 1]
     index.nextPair[i] = ch === ']' && line[i + 1] === ']' ? i : index.nextPair[i + 1]
+    for (const [closer, next] of closers) next[i] = plain && ch === closer ? i : next[i + 1]
     // An escaped `[` pairs with a closer for masking, but does not consume it.
     if (ch === '[') index.closeBracket[i] = (plain ? brackets.pop() : brackets.at(-1)) ?? -1
     else if (!plain) continue
@@ -632,18 +650,6 @@ function indexLine(line) {
     else if (ch === '(') index.closeParen[i] = parens.pop() ?? -1
   }
   return index
-}
-
-// Find an unescaped closing character. A failed search is remembered, so many
-// openers without a closer cost one scan.
-function findCloser(line, from, closer, index) {
-  if (from >= (index.noCloserFrom.get(closer) ?? Infinity)) return -1
-  for (let i = from; i < line.length; i++) {
-    if (line[i] === '\\') i++
-    else if (line[i] === closer) return i
-  }
-  index.noCloserFrom.set(closer, from)
-  return -1
 }
 
 function skipSpaces(line, from, end) {
@@ -664,8 +670,8 @@ function parseInlineDestination(line, openParen, end, index) {
   let dest
   const angle = line[i] === '<'
   if (angle) {
-    const stop = findCloser(line, i + 1, '>', index)
-    if (stop === -1 || stop >= end) return invalid(false)
+    const stop = index.closers['>'][i + 1]
+    if (stop >= end) return invalid(false)
     dest = line.slice(i + 1, stop)
     i = stop + 1
   } else {
@@ -677,8 +683,8 @@ function parseInlineDestination(line, openParen, end, index) {
   i = skipSpaces(line, i, end)
   const quote = i < end ? line[i] : null
   if (quote === '"' || quote === "'" || quote === '(') {
-    const stop = findCloser(line, i + 1, quote === '(' ? ')' : quote, index)
-    if (stop === -1 || stop >= end) return invalid(false)
+    const stop = index.closers[quote === '(' ? ')' : quote][i + 1]
+    if (stop >= end) return invalid(false)
     i = skipSpaces(line, stop + 1, end)
   }
   if (i >= end || line[i] !== ')') return invalid(!angle && quote !== '"' && quote !== "'")
@@ -780,10 +786,12 @@ function resolveWikilink(rawInner, fileRel, baseDir, line, ctx, collector) {
 
 // Read every link on one line. Labels are pushed on a stack instead of read
 // recursively, so nesting depth cannot exhaust the call stack. Returns the text
-// with complete links blanked, and whether a closed link was not valid.
+// with complete links blanked, the text with only their destinations blanked, and
+// whether a closed link was not valid.
 function parseMarkdownLinksInLine(prose, fileRel, baseDir, lineNum, refDefs, ctx, collector) {
-  if (!prose.includes('[')) return { remainder: prose, broken: false }
+  if (!prose.includes('[')) return { remainder: prose, labels: prose, broken: false }
   const masked = prose.split('')
+  let labels = null
   const index = indexLine(prose)
   let broken = false
   let maskedTo = 0
@@ -854,6 +862,8 @@ function parseMarkdownLinksInLine(prose, fileRel, baseDir, lineNum, refDefs, ctx
         const parsed = parseInlineDestination(prose, next, end, index)
         if (parsed !== null && parsed.dest !== null) {
           addLink(parsed.dest, isImage, 'markdown-link')
+          labels ??= prose.split('')
+          maskRange(labels, next, parsed.end)
           finish(parsed.end, open, close, isImage)
           break
         }
@@ -889,7 +899,7 @@ function parseMarkdownLinksInLine(prose, fileRel, baseDir, lineNum, refDefs, ctx
     }
   }
 
-  return { remainder: masked.join(''), broken }
+  return { remainder: masked.join(''), labels: labels === null ? prose : labels.join(''), broken }
 }
 
 // Read `href`, `src` and `srcset` in the HTML tags of one line. A tag can go on
@@ -1143,12 +1153,13 @@ function parseMarkdown(fileRel, text, ctx, collector) {
     const reportOnce = (kind) => {
       if (!reported.has(kind)) lineCollector.addUnresolved(fileRel, line, kind)
     }
-    let { remainder, broken } = entry.isRefDef || entry.spacedDef
-      ? { remainder: '', broken: false }
+    let { remainder, labels, broken } = entry.isRefDef || entry.spacedDef
+      ? { remainder: '', labels: '', broken: false }
       : parseMarkdownLinksInLine(prose, fileRel, baseDir, line, refDefs, ctx, lineCollector)
     if (entry.brokenDef || hasOpenMarkdown(prose, remainder)) broken = true
     if (remainder.length > 0) {
-      const html = scanHtmlTargets(prose, inTag, (target) => {
+      // A label can hold an image tag, but a destination such as `<a b href=c>` is a path.
+      const html = scanHtmlTargets(labels, inTag, (target) => {
         const { rel, problem } = resolveLocalTarget(target, baseDir, ctx)
         if (problem !== undefined) reportOnce(problem)
         else if (rel !== undefined) collector.addInferred(rel, fileRel, 'markdown-prose', line)
@@ -1193,13 +1204,38 @@ function parseMarkdown(fileRel, text, ctx, collector) {
 
 // --- package.json parser ----------------------------------------------------
 
-function findJsonLine(lines, needle, fallback = 1, fromLine = 1) {
-  const quoted = JSON.stringify(needle)
-  const start = Math.max(0, fromLine - 1)
-  for (let i = start; i < lines.length; i++) {
-    if (lines[i].includes(quoted)) return i + 1
+// Map every quoted string of a JSON text to the lines that hold it, in one pass.
+// A JSON string never goes on to the next line.
+function indexJsonLines(text) {
+  const index = new Map()
+  const lines = text.split(/\r?\n/)
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    let open = line.indexOf('"')
+    while (open !== -1) {
+      let close = open + 1
+      while (close < line.length && line[close] !== '"') close += line[close] === '\\' ? 2 : 1
+      const quoted = line.slice(open, close + 1)
+      const found = index.get(quoted)
+      if (found === undefined) index.set(quoted, [i + 1])
+      else if (found.at(-1) !== i + 1) found.push(i + 1)
+      open = line.indexOf('"', close + 1)
+    }
   }
-  return fallback
+  return index
+}
+
+// The first line at or after `fromLine` that holds `needle` as a quoted string.
+function findJsonLine(index, needle, fallback = 1, fromLine = 1) {
+  const found = index.get(JSON.stringify(needle)) ?? []
+  let low = 0
+  let high = found.length
+  while (low < high) {
+    const middle = (low + high) >> 1
+    if (found[middle] < fromLine) low = middle + 1
+    else high = middle
+  }
+  return found[low] ?? fallback
 }
 
 function matchWorkspacePattern(pkgRel, rootBaseDir, pattern) {
@@ -1304,7 +1340,7 @@ function parsePackageJson(file, pkgIndex, ctx, collector) {
     return
   }
   const baseDir = dirOf(fileRel)
-  const lines = text.split(/\r?\n/)
+  const lines = indexJsonLines(text)
 
   const addEntryPath = (rawTarget, field, kind) => {
     if (typeof rawTarget !== 'string' || rawTarget.length === 0) return
@@ -1434,7 +1470,8 @@ function findRuleColon(line) {
       const next = line[i + 1]
       if (next === '=') return -1
       if (next === ':') {
-        if (line[i + 2] === '=') return -1
+        // `::=` and `:::=` assign a variable.
+        if (line[i + 2] === '=' || (line[i + 2] === ':' && line[i + 3] === '=')) return -1
         return i
       }
       return i
@@ -1455,6 +1492,14 @@ function isMakeExpansion(line) {
     else if (line[i] === close && --depth === 0) return i === line.length - 1
   }
   return false
+}
+
+// `$$` is a dollar sign for the shell, so it starts no expansion.
+const withoutShellDollars = (text) => text.replaceAll('$$', '  ')
+
+// An assignment whose value comes from a command can depend on any file.
+function assignsFromShell(text) {
+  return MAKE_SHELL_ASSIGN_RE.test(text) || MAKE_SHELL_RE.test(withoutShellDollars(text))
 }
 
 function splitLogicalMakeLines(text) {
@@ -1560,6 +1605,7 @@ function parseMakefile(fileRel, text, ctx, collector, virtualNodes) {
     // A condition can sit inside a recipe, so the rule goes on after it.
     if (MAKE_CONDITIONALS.has(firstWord)) continue
     if (MAKE_DIRECTIVES.has(firstWord)) {
+      if (assignsFromShell(stripped)) unsupported(entry.line)
       currentTargets = []
       continue
     }
@@ -1571,8 +1617,9 @@ function parseMakefile(fileRel, text, ctx, collector, virtualNodes) {
     }
     const colon = findRuleColon(stripped)
     if (colon === -1) {
-      if (MAKE_VAR_ASSIGN_RE.test(stripped)) currentTargets = []
-      else if (stripped.includes('$')) unsupported(entry.line)
+      const assigns = MAKE_VAR_ASSIGN_RE.test(stripped)
+      if (assigns ? assignsFromShell(stripped) : stripped.includes('$')) unsupported(entry.line)
+      else if (assigns) currentTargets = []
       continue
     }
 
@@ -1589,6 +1636,7 @@ function parseMakefile(fileRel, text, ctx, collector, virtualNodes) {
 
     // Skip target-specific variable assignments like `target: VAR = val`.
     if (MAKE_VAR_ASSIGN_RE.test(rhs)) {
+      if (assignsFromShell(stripped.slice(rhsStart))) unsupported(entry.line)
       currentTargets = []
       continue
     }
@@ -1631,9 +1679,11 @@ function parseMakefile(fileRel, text, ctx, collector, virtualNodes) {
 
   // Pass 2: resolve prerequisites and scan recipes for inferred file paths.
   for (const rule of rules) {
+    let ruleReported = false
     for (const prereq of rule.prereqs) {
       if (MAKE_UNSUPPORTED_RE.test(prereq)) {
         collector.addUnresolved(fileRel, rule.line, 'unsupported-syntax')
+        ruleReported = true
         continue
       }
       const resolved = resolveInsideRoot(baseDir, prereq)
@@ -1669,6 +1719,11 @@ function parseMakefile(fileRel, text, ctx, collector, virtualNodes) {
     }
 
     for (const recipe of rule.recipes) {
+      // The value of a variable is not known, so it can name a file that no rule
+      // declares. A recipe after `;` shares the line of the rule.
+      if (MAKE_EXPANSION_RE.test(withoutShellDollars(recipe.text)) && !(ruleReported && recipe.line === rule.line)) {
+        collector.addUnresolved(fileRel, recipe.line, 'unsupported-syntax')
+      }
       for (const meta of rule.metas) {
         scanTextForInferredPaths(recipe.text, meta.nodeId, baseDir, recipe.line, 'make-recipe', ctx, collector)
       }
@@ -1884,7 +1939,10 @@ export function confirmInferredEdges(discovery, request) {
   const inferredEdges = readArray(rawInferred).map(readEdgeRecord)
   const unresolved = readArray(rawUnresolved).map(readUnresolvedRecord)
   const unread = rawUnread === undefined ? undefined : readArray(rawUnread).map(readUnreadRecord)
-  if (ws.complete && unread !== undefined && unread.length > 0) throw new Error('invalid options')
+  // A graph cannot claim full coverage beside a gap in the same result.
+  if (ws.complete && (truncFiles || truncBytes || unresolved.length > 0 || (unread !== undefined && unread.length > 0))) {
+    throw new Error('invalid options')
+  }
 
   const { confirm: rawConfirm, reject: rawReject } = request
   const confirmSet = new Set()
@@ -2059,6 +2117,17 @@ export function compareDirectories(oldDir, newDir, options) {
     inputsOf.set(id, inputs)
     nodes.push({ scope: SCOPE, id, version: from ?? to, inputs })
   }
+
+  // The loop above knows only files that a scan read. Name every other entry that
+  // a scan met too, also when neither scan could read it. If one scan read the
+  // files below a folder, those files already stand for that folder.
+  const named = new Set(notCompared)
+  for (const id of notCompared) for (let at = dirOf(id); at !== ''; at = dirOf(at)) named.add(at)
+  if (notCompared.length > 0) named.add('.')
+  for (const id of new Set([...before.seen, ...after.seen])) {
+    if (!named.has(id) || (before.seen.has(id) && after.seen.has(id))) notCompared.push(id)
+  }
+  notCompared.sort(compareCodeUnits)
 
   // Links that only the new folder has were never part of a reviewed state, so
   // they ask for confirmation like any guess.

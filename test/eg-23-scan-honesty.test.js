@@ -279,7 +279,14 @@ test('EG-23: suffix rules and expansions that can hide a rule are reported once 
     ['ignored := $(eval $(call RULE,out.md,in.md))\n', 1],
     ['$(call RULE,a=b)\n', 1],
     ['.env: in.md\n\tbuild\n', 0],
-    ['X := $(shell date)\n', 0],
+    ['X := $(shell date)\n', 1],
+    ['X = ${shell cat in.md}\n', 1],
+    ['X := $(shell \\\n  cat in.md)\n', 1],
+    ['X != cat in.md\n', 1],
+    ['export X := $(shell cat in.md)\n', 1],
+    ['out.md: X := $(shell cat in.md)\n', 1],
+    ['X := $$(shell date) $(shell)\n', 0],
+    ['X = in.md\nY := $(X)\n', 0],
   ]) {
     const result = scan({ Makefile: text, 'in.md': '', 'out.md': '' })
     assert.deepEqual(result.unresolved.map((u) => u.kind), Array(count).fill('unsupported-syntax'), text)
@@ -575,3 +582,161 @@ test('EG-23: every failure prints a fixed hint and no caller value', () => withT
   assert.ok(seen.size >= 8, 'each cause has its own hint')
   assert.match(cli('checklist', docs, '--changed', 'nope').stderr, /--changed must name a file inside the folder\./)
 }))
+
+// --- Review of 4aa37aa: Make variables, decoding, linear time ---------------
+
+test('EG-23: a recipe that reads a Make variable is reported once per line and blocks a complete graph', () => {
+  const files = { 'x.md': 'x', 'y.md': 'y', 'mid.md': '[y](y.md)', 'doc.md': 'doc' }
+  const makefile = (recipe, before = 'SRC = x.md\n') => before + 'doc.md: mid.md' + recipe + '\n'
+  for (const recipe of ['\n\tcat $(SRC) > doc.md', '\n\tcat ${SRC} $(SRC) > doc.md', '\n\tcat $S > doc.md', '\n\techo $$HOME; cat $(SRC:.md=.txt)',
+    '\n\tcat $(shell ls x.md) > doc.md', '\n\tcat $$$(SRC) > doc.md', '\n\tcat $(dir $@)x.md > doc.md']) {
+    const result = scan({ ...files, Makefile: makefile(recipe) })
+    assert.deepEqual(issues(result), ['Makefile:3:unsupported-syntax'], recipe)
+    assert.equal(result.graph.complete, false, recipe)
+    const plan = planFor(result, 'x.md', 'y.md')
+    assert.ok(plan.items.every((i) => i.clearance !== 'certified'), recipe)
+  }
+  // A continued recipe is reported at the line that holds the variable; one after ";" at the rule.
+  assert.deepEqual(issues(scan({ ...files, Makefile: makefile('\n\tcat \\\n  $(SRC) \\\n  > doc.md') })), ['Makefile:4:unsupported-syntax'])
+  assert.deepEqual(issues(scan({ ...files, Makefile: makefile(' ; cat $(SRC) > doc.md') })), ['Makefile:2:unsupported-syntax'])
+  assert.deepEqual(issues(scan({ ...files, Makefile: makefile(' $(DEPS) ; cat $(SRC) > doc.md') })), ['Makefile:2:unsupported-syntax'])
+
+  // Automatic variables name what the rule already declares, and $$ is for the shell.
+  for (const recipe of ['cat $< $^ $+ $? $* $% $| > $@', 'cat $(<) $(^) $(+) $(?) $(*) > $(@)', 'cat ${<} > ${@}',
+    'ls $(@D) $(@F) $(<D) $(<F) ${^D}', "awk '{print $$3, $$(NF), $${HOME}}' $< > $@"]) {
+    const result = scan({ ...files, Makefile: makefile('\n\t' + recipe) })
+    assert.deepEqual(result.unresolved, [], recipe)
+    assert.equal(result.graph.complete, true, recipe)
+  }
+})
+
+test('EG-23: a Make variable filled by a command blocks a complete graph', () => {
+  const result = scan({ 'x.md': 'x', 'mid.md': '', 'doc.md': '', Makefile: 'V := $(shell cat x.md)\nexport V\ndoc.md: mid.md\n\techo "$$V" > $@\n' })
+  assert.deepEqual(issues(result), ['Makefile:1:unsupported-syntax'])
+  assert.equal(result.graph.complete, false)
+})
+
+test('EG-23: every POSIX assignment form is a variable, not a rule', () => {
+  for (const operator of ['=', ':=', '::=', ':::=', '+=', '?=']) {
+    for (const space of [' ', '']) {
+      const result = scan({ Makefile: 'FOO' + space + operator + space + 'bar\n' })
+      assert.deepEqual([result.unresolved, result.graph.nodes.map((n) => n.id), result.graph.complete], [[], ['Makefile'], true], operator)
+    }
+  }
+  const scoped = scan({ Makefile: 'out.md: FOO :::= bar\n', 'out.md': '' })
+  assert.deepEqual([scoped.unresolved, scoped.explicitEdges], [[], []])
+})
+
+test('EG-23: bytes that are not UTF-8 are reported as not text, never replaced', () => {
+  const latin1 = (text) => Buffer.from(text, 'latin1')
+  const cases = {
+    'Makefile': latin1('r\xe9sum\xe9.md: a.md\n'),
+    'bin.md': Buffer.from([0x80, 0x81, 0xfe, 0x82, 0xff, 0xc0, 0xaf]),
+    'bom.md': Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), latin1('caf\xe9')]),
+    'cut.md': Buffer.from('é').subarray(0, 1),
+    'doc.md': latin1('See r\xe9sum\xe9.md'),
+    'package.json': latin1('{"main":"r\xe9sum\xe9.md"}'),
+    'quotes.md': Buffer.from([0x93, 0x61, 0x2e, 0x6d, 0x64, 0x94]),
+  }
+  for (const [file, bytes] of Object.entries(cases)) {
+    const result = scan({ [file]: bytes, 'résumé.md': '# R', 'a.md': '' })
+    assert.deepEqual(result.unread, [{ file, kind: 'not-text' }], file)
+    assert.equal(result.graph.complete, false, file)
+    assert.deepEqual([result.explicitEdges, result.inferredEdges], [[], []], file)
+    assert.equal(result.graph.nodes.find((n) => n.id === file).version, sha(bytes), file)
+  }
+  // The replacement character itself is valid UTF-8.
+  assert.deepEqual(scan({ 'ok.md': 'a \uFFFD b' }).unread, [])
+})
+
+test('EG-23: a UTF-16 mark decides the encoding when few bytes are NUL', () => {
+  const text = '这是关于河流流量数据的说明文档，请参阅方法文件。'.repeat(8) + '[方法](a.md)'
+  const files = {
+    'be.md': Buffer.concat([Buffer.from([0xfe, 0xff]), utf16(text, true)]),
+    'le.md': Buffer.concat([Buffer.from([0xff, 0xfe]), utf16(text)]),
+  }
+  const result = scan({ ...files, 'a.md': '' })
+  assert.deepEqual(result.unread, [])
+  assert.deepEqual(pairs(result.explicitEdges), ['a.md -> be.md', 'a.md -> le.md'])
+  assert.equal(result.graph.complete, true)
+})
+
+test('EG-23: a saved result cannot claim full coverage beside a limit or an unresolved link', () => {
+  const found = scan({ 'a.md': '', 'doc.md': 'See a.md.' })
+  assert.equal(found.graph.complete, true)
+  const request = { confirm: [{ from: 'a.md', to: 'doc.md' }] }
+  assert.equal(confirmInferredEdges(found, request).graph.complete, true)
+  const { unread, ...saved } = found
+  for (const gap of [{ truncated: { files: true, bytes: false } }, { truncated: { files: false, bytes: true } },
+    { unresolved: [{ file: 'doc.md', line: 1, kind: 'missing-target' }] }]) {
+    for (const base of [found, saved]) {
+      assert.throws(() => confirmInferredEdges({ ...base, ...gap }, request), { message: 'invalid options' })
+      const open = { ...base, ...gap, graph: { ...found.graph, complete: false } }
+      assert.equal(confirmInferredEdges(open, request).graph.complete, false)
+    }
+  }
+})
+
+test('EG-23: a link destination is not read as an HTML tag, but a label still is', () => {
+  for (const text of ['[a](<dir/file?x=1 href=bar.md>)', '![a](<dir/file?x=1 src=bar.md>)', '[[a](<dir/file?x=1 href=bar.md>)](<dir/file?y href=bar.md>)']) {
+    const result = scan({ 'doc.md': text, 'dir/file': '' }, {})
+    assert.deepEqual(pairs(result.explicitEdges), ['dir/file -> doc.md'], text)
+    assert.deepEqual(result.unresolved, [], text)
+  }
+  const label = scan({ 'doc.md': '[<img src="pic.png">](target.md) <img src="gone.png">', 'pic.png': '', 'target.md': '' })
+  assert.deepEqual([pairs(label.explicitEdges), pairs(label.inferredEdges)], [['target.md -> doc.md'], ['pic.png -> doc.md']])
+  assert.deepEqual(issues(label), ['doc.md:1:missing-target'])
+})
+
+test('EG-23: package.json lines are found from their section on', () => {
+  const result = scan({ 'package.json': JSON.stringify({
+    description: 'about "a"', a: 'b', dependencies: { a: 'file:./gone', 'q"\\': 'file:./gone' }, devDependencies: { a: 'file:./gone' }, main: './é.js',
+  }, null, 2) })
+  assert.deepEqual(issues(result), [5, 6, 9, 11].map((line) => 'package.json:' + line + ':missing-target'))
+})
+
+// Each input took one to four seconds at 4aa37aa, because its time grew faster
+// than its length. The best of three runs keeps a busy machine from failing it.
+const LINEAR = {
+  'closed labels in a code span': { 'doc.md': '`' + '[a]]'.repeat(20_000) + '`' },
+  'angle destinations before one closer': { 'doc.md': '[a](<'.repeat(20_000) + '>' },
+  'parenthesis titles before one closer': { 'doc.md': '[a](b ('.repeat(20_000) + ')' },
+  'code spans that never close': { 'doc.md': Array.from({ length: 1600 }, (_, i) => '`'.repeat(i + 1)).join(' ') },
+  'package.json with many dependencies': {
+    'package.json': JSON.stringify({ dependencies: Object.fromEntries(Array.from({ length: 16_000 }, (_, i) => ['dep-' + i, 'file:./a.js'])) }, null, 2), 'a.js': '',
+  },
+  'a path of parent folders': { 'doc.md': '../'.repeat(160_000) },
+  'a Makefile line of spaces': { Makefile: 'a' + ' '.repeat(80_000) + 'b\n' },
+  'a Makefile prerequisite list of spaces': { Makefile: 'a: b' + ' '.repeat(80_000) + 'c\n' },
+}
+for (const [name, entries] of Object.entries(LINEAR)) {
+  test('EG-23: time stays linear for ' + name, () => {
+    let best = Infinity
+    for (let run = 0; run < 3 && best >= 250; run++) {
+      const start = performance.now()
+      scan(entries)
+      best = Math.min(best, performance.now() - start)
+    }
+    assert.ok(best < 250, name + ' took ' + Math.round(best) + ' ms')
+  })
+}
+
+test('EG-23: the linear readers give the same answers as before', () => {
+  const inferred = (text) => scan({ 'doc.md': text, 'a.md': '', 'b.md': '' }, {}).inferredEdges.map((e) => e.from)
+  const t = '`'
+  // Runs of another length, an escaped first backtick and a closer inside a longer run.
+  assert.deepEqual(inferred(t + t + ' a.md ' + t + ' b.md ' + t + t), ['a.md', 'b.md'])
+  assert.deepEqual(scan({ 'doc.md': t + '[x](a.md)' + t + t + ' [y](b.md) ' + t, 'a.md': '', 'b.md': '' }, {}).explicitEdges, [])
+  assert.deepEqual(pairs(scan({ 'doc.md': '\\' + t + t + '[x](a.md)' + t + ' ' + t + t + t + ' [y](b.md)', 'a.md': '', 'b.md': '' }, {}).explicitEdges), ['b.md -> doc.md'])
+  assert.deepEqual(inferred(t + 'x]] [[a.md]] b.md' + t), ['b.md'])
+  // Escaped closers do not end a destination or a title.
+  for (const text of ['[x](<a.md> "q \\" q")', "[x](a.md 'q \\' q')", '[x](a.md (q \\) q))']) {
+    assert.deepEqual(pairs(scan({ 'doc.md': text, 'a.md': '' }).explicitEdges), ['a.md -> doc.md'], text)
+  }
+})
+
+test('EG-23: --help states what the scan skips and what --assume-complete asserts', () => {
+  const help = cli('--help').stdout.replace(/\s+/g, ' ')
+  for (const text of ['Dot-folders and node_modules are skipped.', 'leaves out files that are already listed', 'discovery.unread lists every one',
+    'fenced code', 'names with spaces']) assert.ok(help.includes(text), text)
+})

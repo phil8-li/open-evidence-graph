@@ -82,7 +82,7 @@ export type DiscoveryTruncation = {
 export type UnreadKind =
   /** The scan has no parser for this format: CSV, HTML, Office files, PDF, images, source code and so on. */
   | 'unsupported-format'
-  /** A Markdown file, `package.json` or Makefile that is not UTF-8 or UTF-16 text. */
+  /** A Markdown file, `package.json` or Makefile that is not valid UTF-8 or UTF-16 text. */
   | 'not-text'
   /** A symbolic link. It is never followed and is not a node. */
   | 'symlink'
@@ -113,7 +113,7 @@ export type DiscoveryResult = {
 
 /** A result saved by a version that did not report `unread`. */
 export type SavedDiscoveryResult = Omit<DiscoveryResult, 'unread'> & {
-  readonly unread?: readonly UnreadFile[]
+  readonly unread?: readonly UnreadFile[] | undefined
 }
 
 export type EdgePair = {
@@ -139,8 +139,10 @@ export function discoverGraph(dir: string, options?: DiscoverOptions | undefined
  * Return a new frozen discovery result with explicitly listed inferred pairs
  * moved into `graph` (under `confirm`) or discarded (under `reject`). Throws
  * `invalid options` if any pair is not currently inferred, is duplicated, or
- * appears in both lists. A saved result without `unread` gives a result without
- * `unread`: an empty list would claim that every file was read.
+ * appears in both lists, or if `graph.complete` is true beside a truncated scan,
+ * an unresolved reference or an unread file. A saved result without `unread`
+ * gives a result without `unread`: an empty list would claim that every file
+ * was read.
  */
 export function confirmInferredEdges(
   discovery: DiscoveryResult,
@@ -186,7 +188,11 @@ export type DirectoryComparisonResult = {
   /** Files that only the old folder has. The plan treats them as out of reach, not as deleted. */
   readonly removed: readonly string[]
   readonly possiblyMoved: readonly PossibleMove[]
-  /** Files that one scan read and the other could not: a limit, a read error or a symbolic link. */
+  /**
+   * Paths that one or both scans met but could not read, sorted: over the size
+   * limit, a read error or a symbolic link. Their content can differ, so an empty
+   * `changed` list says nothing about them.
+   */
   readonly notCompared: readonly string[]
   /**
    * Files on the review list, in review order, with the same content in both

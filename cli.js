@@ -25,7 +25,9 @@ Flags:
   --confirmations <file>  JSON object that accepts or rejects guessed links:
                           { "confirm": [{ "from": "source.md", "to": "memo.md" }], "reject": [] }
                           "from" is the source and "to" is the file that uses it.
-  --assume-complete       checklist only: you state that no link comes from outside the folder.
+  --assume-complete       checklist only: you state that no link comes from outside the folder, and that
+                          no dependency is hidden in fenced code, in skipped folders or in file names
+                          with spaces in a sentence.
                           It has no effect while a file is unread or a link is unresolved.
   --json                  Print the full result as JSON.
   --help, -h              Print this text.
@@ -38,6 +40,10 @@ Words in the output:
   not certified       Nothing proves that this item is up to date.
   Not read            The scan reads Markdown, package.json and Makefiles. It hashes every other file,
                       but cannot see what that file uses. Check those files by hand.
+                      Dot-folders and node_modules are skipped. The scan does not list or hash them.
+                      The text output leaves out files that are already listed as changed or for review.
+                      With --json, discovery.unread lists every one (discovery.old and discovery.new
+                      for compare).
   Makefile#name       A target in a Makefile, not a file on disk.
 `
 
@@ -204,7 +210,7 @@ function printComparison(result) {
   printFiles('Removed', result.removed)
   for (const { from, to } of result.possiblyMoved.slice(0, 20)) console.log(`  possibly moved: ${quote(from)} -> ${quote(to)} (same content)`)
   if (result.possiblyMoved.length > 20) console.log(`  ... and ${result.possiblyMoved.length - 20} more (use --json for the full list)`)
-  if (result.notCompared.length) printFiles('Not compared (one of the scans could not read them)', result.notCompared)
+  if (result.notCompared.length) printFiles('Not compared (unreadable, oversized, or symlink in one or both folders)', result.notCompared)
 
   console.log(`\nNeeds review: ${plan.mustCheckFirstCount} to check first, ${plan.remainingIfChangedCount} after that`)
   const gone = new Set([...result.removed, ...result.notCompared])
@@ -214,17 +220,23 @@ function printComparison(result) {
     printItem(item, !same.has(item.id) ? ''
       : `it did not change although ${quote(root)} ${gone.has(root) ? 'is gone' : 'did'}: it may be out of date`)
   }
-  const traced = changed.length + gone.size > 0
+  const { old, new: now } = result.discovery
+  const traced = changed.length + result.removed.length > 0
+  // Say that nothing changed only when both scans read every file that they met.
+  const readAll = result.notCompared.length === 0 && [old, now].every(({ truncated, unresolved }) =>
+    !truncated.files && !truncated.bytes && unresolved.every(({ kind }) => kind !== 'unreadable'))
   if (plan.items.length === 0) {
     console.log(traced ? 'No link to a changed or removed file was found. This does not prove that nothing uses it.'
-      : 'No file changed or disappeared, so there is nothing to trace.')
+      : readAll ? 'No file changed or disappeared, so there is nothing to trace.'
+        : 'No change was found in the files that both scans read.')
   }
 
   console.log('')
   const shown = new Set([...changed, ...gone, ...plan.items.map(item => item.id)])
-  if (!printUnread(result.unread, shown, traced)) console.log('Not read, so not checked: no other files')
+  if (!printUnread(result.unread, shown, traced || plan.items.length > 0)) {
+    console.log('Not read, so not checked: no other files in the scanned folders (dot-folders and node_modules are skipped).')
+  }
 
-  const { old, new: now } = result.discovery
   if ([old, now].some(({ truncated, unresolved }) => truncated.files || truncated.bytes || unresolved.length)) {
     console.log('\nScan warnings: the lists above can be incomplete')
     printCoverage(old, 'Old folder')

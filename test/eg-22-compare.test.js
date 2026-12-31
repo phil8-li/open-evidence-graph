@@ -270,7 +270,7 @@ test('EG-22: CLI compare shows moves, lost files, limits of lists and scan warni
   withFolders({ 'a.md': '' }, { 'a.md': '' }, (v1, v2) => {
     const { stdout } = cli('compare', v1, v2)
     assert.match(stdout, /^No file changed or disappeared, so there is nothing to trace\.$/m)
-    assert.match(stdout, /^Not read, so not checked: no other files$/m)
+    assert.match(stdout, /^Not read, so not checked: no other files in the scanned folders \(dot-folders and node_modules are skipped\)\.$/m)
   })
   withFolders({ 'a.md': '1' }, { 'a.md': '2' }, (v1, v2) => {
     assert.match(cli('compare', v1, v2).stdout, /^No link to a changed or removed file was found\. This does not prove that nothing uses it\.$/m)
@@ -307,4 +307,68 @@ test('EG-22: CLI compare refuses bad input with fixed hints', () => withFolders(
     assert.match(run.stderr, /^Invalid compare input\. .+ Usage: open-evidence-graph compare /)
     assert.ok(!run.stderr.includes('secret') && !run.stderr.includes(work))
   }
+}))
+
+const NOT_COMPARED = 'Not compared (unreadable, oversized, or symlink in one or both folders)'
+const NOTHING_CHANGED = 'No file changed or disappeared, so there is nothing to trace.'
+const NOTHING_FOUND = 'No change was found in the files that both scans read.'
+
+test('EG-22: a file over the size limit in both folders is named, never called unchanged', () => withFolders(
+  { 'a.md': '', 'data.csv': 'a'.repeat(200), 'gone.csv': 'x'.repeat(200) }, { 'a.md': '', 'data.csv': 'b'.repeat(200), 'new.csv': 'y'.repeat(200) },
+  (v1, v2) => {
+    const result = compareDirectories(v1, v2, { maxFileBytes: 100 })
+    // A path that only one folder has cannot be compared either.
+    assert.deepEqual(result.notCompared, ['data.csv', 'gone.csv', 'new.csv'])
+    assert.deepEqual([result.changed, result.added, result.removed, result.plan.items], [[], [], [], []])
+    assert.ok(Object.isFrozen(result.notCompared))
+
+    for (const [dir, letter] of [[v1, 'a'], [v2, 'b']]) {
+      for (const name of fs.readdirSync(dir)) if (name !== 'a.md') fs.unlinkSync(path.join(dir, name))
+      fs.writeFileSync(path.join(dir, 'data.csv'), letter.repeat(5 * 1024 * 1024 + 1))
+    }
+    const { status, stdout } = cli('compare', v1, v2)
+    assert.equal(status, 0)
+    assert.ok(stdout.includes(NOT_COMPARED + ': 1 file\n  "data.csv"\n'), stdout)
+    assert.ok(stdout.includes('\n' + NOTHING_FOUND + '\n'), stdout)
+    assert.ok(!stdout.includes(NOTHING_CHANGED) && !stdout.includes('No link to a changed'), stdout)
+    assert.match(stdout, /^Scan warnings: /m)
+  },
+))
+
+test('EG-22: a file that neither scan may read is named, never called unchanged', { skip: process.getuid?.() === 0 }, () => withFolders(
+  { 'a.md': '', 'data.md': 'old', 'locked/b.md': 'old' }, { 'a.md': '', 'data.md': 'new', 'locked/b.md': 'new' },
+  (v1, v2) => {
+    const names = ['data.md', 'locked']
+    const modes = (file, dir) => { for (const root of [v1, v2]) names.forEach((name, i) => fs.chmodSync(path.join(root, name), [file, dir][i])) }
+    modes(0o000, 0o000)
+    try {
+      const result = compareDirectories(v1, v2)
+      assert.deepEqual(result.notCompared, ['data.md', 'locked'])
+      assert.deepEqual([result.changed, result.added, result.removed], [[], [], []])
+      const { stdout } = cli('compare', v1, v2)
+      assert.ok(stdout.includes(NOT_COMPARED + ': 2 files\n  "data.md"\n  "locked"\n'), stdout)
+      assert.ok(stdout.includes('\n' + NOTHING_FOUND + '\n') && !stdout.includes(NOTHING_CHANGED), stdout)
+    } finally {
+      modes(0o600, 0o700)
+    }
+  },
+))
+
+test('EG-22: a folder that neither scan read in full is named beside the files below it', () => withFolders(
+  { 'sub/a.md': 'a', 'sub/ ': 'old', ' ': 'old', 'b.md': '' }, { 'sub/ ': 'new', ' ': 'new', 'b.md': '' },
+  // A blank name cannot be a node id, so the folder that holds it is named.
+  (v1, v2) => {
+    const { notCompared, removed } = compareDirectories(v1, v2)
+    assert.deepEqual([notCompared, removed], [['.', 'sub', 'sub/a.md'], []])
+  },
+))
+
+test('EG-22: a symbolic link in both folders is not compared, and no change is claimed for it', () => withFolders({ 'a.md': '', 'x.csv': '' }, { 'a.md': '', 'x.csv': '' }, (v1, v2) => {
+  fs.symlinkSync('a.md', path.join(v1, 'link.md'))
+  fs.symlinkSync('x.csv', path.join(v2, 'link.md'))
+  assert.deepEqual(compareDirectories(v1, v2).notCompared, ['link.md'])
+  const { stdout } = cli('compare', v1, v2)
+  assert.ok(stdout.includes('\n' + NOTHING_FOUND + '\n') && !stdout.includes(NOTHING_CHANGED), stdout)
+  // Without a known change, no file can "depend on the change".
+  assert.match(stdout, /^Not read, so not checked: 1 file \("x\.csv"\)\.$/m)
 }))
