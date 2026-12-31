@@ -27,6 +27,8 @@ You describe artifacts and what each was built from, as plain JSON. The library 
 | What did the graph look like at revision 7? | `createHistoryLedger`, `reconstructAsOf` |
 | What changed between two revisions? | `compareHistoryPoints` |
 | A past entry was wrong | `replayCorrections` |
+| Which files should I check first, and in what order? | `planReview`, `open-evidence-graph checklist` |
+| What changed between two versions of a folder, and what was not read? | `discoverGraph`, `compareDirectories`, `open-evidence-graph compare` |
 
 An explorer under `demo/` shows all of it in a browser, locally. It can also edit a copy of a snapshot, to see what a change would do. The copy is not a record of anything.
 
@@ -48,4 +50,4 @@ An explorer under `demo/` shows all of it in a browser, locally. It can also edi
 
 ## Status
 
-Version `0.4.0`, tickets EG-01 to EG-16 plus long-lived host hardening. MIT licensed. The package is marked `private` so it cannot be published by accident; nothing is on a registry. See the [handoff](https://github.com/phil8-li/open-evidence-graph/blob/main/docs/HANDOFF.md) for the current state and limits, and the [roadmap](ROADMAP.md) for open tickets.
+Version `0.4.0`, tickets EG-01 to EG-24 plus long-lived host hardening (396 tests, 0 runtime dependencies). MIT licensed. The package is marked `private` so it cannot be published by accident; nothing is on a registry. See the [handoff](https://github.com/phil8-li/open-evidence-graph/blob/main/docs/HANDOFF.md) for the current state and limits, [docs/REAL-FILES.md](REAL-FILES.md) for the 30-file real-world corpus audit, and the [roadmap](ROADMAP.md) for open checks.

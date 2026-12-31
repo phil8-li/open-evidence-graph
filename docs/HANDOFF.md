@@ -1,10 +1,11 @@
 # Open Evidence Graph — engineering handoff
 
-**State.** EG-01 through EG-16 plus 0.4.0 long-lived host hardening are implemented. Package version `0.4.0`. Zero runtime dependencies; modular ESM under `src/` (including browser-safe pure-JS SHA-256 in `src/digest.js`), re-exported by [index.js](../index.js), with strict NodeNext declarations in [index.d.ts](../index.d.ts), plus the optional Node-only subpath export `open-evidence-graph/ledger-file` in [ledger-file.js](../ledger-file.js) and [ledger-file.d.ts](../ledger-file.d.ts). `main` includes the unreleased 0.4.0 changes and the static site. No tag was made after `v0.1.0`, and nothing is published.
+**State.** EG-01 through EG-24 plus 0.4.0 long-lived host hardening are implemented (396 tests across 23 files). Package version `0.4.0`. Zero runtime dependencies; modular ESM under `src/` (including browser-safe pure-JS SHA-256 in `src/digest.js`), re-exported by [index.js](../index.js), with strict NodeNext declarations in [index.d.ts](../index.d.ts), plus optional Node-only subpath exports `open-evidence-graph/ledger-file` ([ledger-file.js](../ledger-file.js), [ledger-file.d.ts](../ledger-file.d.ts)) and `open-evidence-graph/discover` ([discover.js](../discover.js), [discover.d.ts](../discover.d.ts)) and CLI ([cli.js](../cli.js)). `main` includes the unreleased 0.4.0 changes and the static site. No tag was made after `v0.1.0`, and nothing is published.
 
 | Branch | Base | Contents |
 | --- | --- | --- |
-| `main` | | EG-01..EG-16, 0.4 hardening and static site, version `0.4.0` |
+| `main` | | EG-01..EG-21, 0.4 hardening and static site, version `0.4.0` |
+| `feat/real-files-corpus` | `main` | EG-22..EG-24 (two-folder `compare`, `unread` scanner honesty, 30-file real corpus, onboarding docs & site sync), version `0.4.0` |
 | `feat/eg-14-per-node-evidence-and-lineage` | `main` | EG-14b, then EG-14, version `0.3.0` |
 | `feat/eg-15-16-ledger-adapter-and-explorer` | `feat/eg-14-per-node-evidence-and-lineage` | EG-15 (optional append-only ledger file adapter), then EG-16 (explorer review pass and editable preview), version `0.3.0` |
 
@@ -31,8 +32,11 @@ node demo/serve.mjs
 | `src/alternatives.js` | `evaluateAlternatives`: both fixed points, proven-invalid, grounding (EG-06, 08, 09, 10) |
 | `src/explain.js` | `iterateCausalPaths`, `explainImpact` (EG-07, 08, 09) |
 | `src/lifecycle.js` | Working snapshots; `applyDeletion`, `applyChanges`, `reverifyInputs`, `rewireInputs`, `migrateToTombstoneSnapshot`; the lineage rules (EG-14b) |
-| `src/history.js`, `src/digest.js` | Ledger, as-of reconstruction, comparison, correction replay, verification (EG-13); migration of 0.2 ledgers (EG-14b); correction-safe `reverify`/`coverage`, `computeLedgerDigest`, and browser-safe SHA-256 integrity chains (0.4) |
+| `src/history.js`, `src/digest.js`, `src/verify-ledger.js` | Ledger, as-of reconstruction, comparison, correction replay, independent verification (EG-13, EG-19); migration of 0.2 ledgers (EG-14b); correction-safe `reverify`/`coverage`, `computeLedgerDigest`, and browser-safe SHA-256 integrity chains (0.4) |
+| `src/checklist.js`, `src/review-order.js` | Review checklist planner `planReview` and upstream-first ordering with `inferredInputs` certification withholding (EG-17, EG-23) |
+| `src/incremental.js`, `src/incremental-lfp.js` | Browser-safe incremental graph evaluator `createIncrementalGraph` (EG-18) |
 | `ledger-file.js`, `ledger-file.d.ts` | Optional Node-only subpath (`open-evidence-graph/ledger-file`): append-only file adapter, hash chain, recovery, locking, idempotency, prefix replay (EG-15) |
+| `discover.js`, `discover.d.ts`, `cli.js` | Optional Node-only workspace scanner (`discoverGraph`, `confirmInferredEdges`, `compareDirectories`) and CLI (`checklist`, `compare`) with `unread` honesty (EG-20, EG-22, EG-23, EG-24) |
 | `demo/` | Explorer (EG-11, EG-16). `demo/model.js` (views) and `demo/preview.js` (the editable copy) are DOM-free and tested in Node. `demo/app.js` and `demo/edit-panel.js` draw them |
 | `scripts/browser-check.mjs` | Drives the explorer in real browsers (EG-16). Not packed |
 | `prototypes/` | The rejected design and the experiment script (EG-12). Not packed, not imported by `src/` |

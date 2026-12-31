@@ -8,7 +8,7 @@
 | `0.1.0` (unreleased) | `c232beb` on `main`, no tag | EG-05..EG-07 were merged without a version bump |
 | `0.2.0` | `3ec04fd` on `main`, no tag | EG-05..EG-13 |
 | `0.3.0` | `7717a3a` | EG-14b, EG-14, EG-15, EG-16 |
-| `0.4.0` | not tagged yet | Long-lived host hardening (correction-safe reverify/coverage, causal witnesses, `strictApprovals`, browser-safe ledger integrity, `preserveConfirmedAbsences`, append performance, explorer preview fixes) |
+| `0.4.0` | not tagged yet | Long-lived host hardening (correction-safe reverify/coverage, causal witnesses, `strictApprovals`, browser-safe ledger integrity, `preserveConfirmedAbsences`, append performance, explorer preview fixes), EG-17..EG-24 (checklist planner, incremental evaluator, fast verify, workspace discovery, onboarding/packaging, folder comparison, scanner honesty, 30-file real corpus) |
 
 `package.json` said `0.1.0` both at the tag and two commits later, with five more exports. `0.2.0` ends that ambiguity: the tag `v0.1.0` stays where it is, no history is rewritten, and everything after it is `0.2.0`. A maintainer creates the tag `v0.2.0` at release.
 
@@ -27,6 +27,12 @@
    - In both `evaluateAlternatives` and `validateSnapshot`, every `provenInvalid: true` entry now traces `via` exclusively through `provenInvalid: true` predecessors.
    - In `evaluateAlternatives`, unresolved cycles seed source SCC members before nodes downstream of the cycle, eliminating orphan `via: null, origin: null` roots on incomplete manifests and disconnected roots on reverse-ordered cycles (applies to 0.1-shaped cyclic calls as well).
 3. **Strict ledger top-level keys and no-aliasing.** Unknown top-level keys on a stored ledger now throw `invalid ledger`. `appendHistory(deserialized, [])`, `replayCorrections(deserialized, [])`, and `migrateHistoryLedger(deserializedV2)` now return frozen copies rather than the caller's mutable object reference.
+4. **Scanner honesty (`unread` and strict completeness) and `make-rule` edges (EG-23).**
+   - `discoverGraph` now returns `unread: readonly { file: string; kind: 'unsupported-format' | 'not-text' | 'symlink' }[]` listing every scanned file or symlink that no parser read. Under strict completeness, **any** `unread` entry keeps `graph.complete` `false`, even when `{ assumeComplete: true }` is passed — fixing false certification of folders containing binary, non-text, symlinked, or unsupported-format files.
+   - `confirmInferredEdges` validates and copies `unread` when present, and accepts saved discovery results without `unread` (`SavedDiscoveryResult`) without inventing an empty `unread` list.
+   - `discoverGraph` also adds the explicit edge kind `'make-rule'` from a `Makefile` to each file its recipes build, so editing a Makefile flags its generated outputs.
+   - In `planReview`, an explicit non-`mustCheck` item whose `inferredInputs` includes a changed or affected file (and every non-`mustCheck` item downstream of it) withholds `clearance: 'certified'` (`clearsIfUnchanged: false`), without changing tier, witness, or action.
+   - Additive export in `'open-evidence-graph/discover'`: `compareDirectories(oldDir, newDir, options?)` (and `open-evidence-graph compare <old-dir> <new-dir>` in `cli.js`, EG-22).
 
 ### Opt-in additions (off by default)
 
@@ -62,10 +68,11 @@ These assertions in this repository pinned the old defective behavior or a wall-
 | `test/eg-11-demo.test.js`, `as-recorded and as-corrected views` | `corrected.explanation.status === 'fresh'` for `billing` in `correction` scenario | `'possible'` (revision 2 re-verified `dedupe` against `raw-events@2`, which is now stale against `raw-events@1` after revision 1 is corrected) |
 | `test/eg-review-04-regressions.test.js`, witness oracle rule 3 & `EG-R1-04` | exempted `n.version === null` as a genuine orphan root; asserted wall-clock `< 250 ms` on 2k/5k appends | removed `n.version === null` exemption (EG-A1-03); asserts deterministic countable head-pin (`0` events replayed), skipped checkpoints (`0`), and `ledger-file` prefix-cache record parses (`0` warm, `1` delta) |
 | `test/eg-review-04-regressions.test.js`, `EG-A2-01` verify replay bound | `_replayStats.eventsReplayed <= 250_000` (`~30 * R^2` for 91 events, hiding unshared scratch memos in `verifyHistoryLedger`) | tightened to `<= 3 * head * head` (`24,843` for 91 events; EG-A3-01) |
+| `test/eg-20-discover.test.js:378`, `EG-20: ignores dot-dirs, node_modules, symlinks, binary noise, and honors budgets` | asserted `full.graph.complete === true` under `{ assumeComplete: true }` for a folder containing `binary.md` (NUL byte) and three symlinks | updated to `false`, asserting all four unread entries (`binary.md` as `'not-text'`, three symlinks as `'symlink'`) under EG-23 strict completeness |
 
 ### Fixtures
 
-[`test/eg-review-04-regressions.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-review-04-regressions.test.js) and the added check in [`scripts/browser-check.mjs`](https://github.com/phil8-li/open-evidence-graph/blob/main/scripts/browser-check.mjs).
+[`test/eg-review-04-regressions.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-review-04-regressions.test.js), [`test/eg-22-compare.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-22-compare.test.js), [`test/eg-23-scan-honesty.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-23-scan-honesty.test.js), [`test/eg-24-real-files.test.js`](https://github.com/phil8-li/open-evidence-graph/blob/main/test/eg-24-real-files.test.js), and the added check in [`scripts/browser-check.mjs`](https://github.com/phil8-li/open-evidence-graph/blob/main/scripts/browser-check.mjs).
 
 ## 0.2 to 0.3: dependencies of a node that comes back (EG-14b)
 
