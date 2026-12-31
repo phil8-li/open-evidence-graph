@@ -14,7 +14,7 @@
 
 For data pipeline engineers, build engineers, and audit system builders tracking approvals, deletions, and dependency lineage across versioned artifacts.
 
-The suite contains **396 tests**. Verified facts (2026-12-31): **0 runtime dependencies**, **20,000-node iterative traversal** (54.42 ms cold `impact` benchmark), **21 browser-safe core exports (20 functions and one limits object)**, and **6 optional Node-only `ledger-file` exports**.
+The suite contains **418 tests**. Verified facts (2026-12-31): **0 runtime dependencies**, **20,000-node iterative traversal** (54.42 ms cold `impact` benchmark), **21 browser-safe core exports (20 functions and one limits object)**, and **6 optional Node-only `ledger-file` exports**.
 
 ## Core capabilities
 

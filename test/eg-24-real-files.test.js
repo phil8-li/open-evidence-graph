@@ -145,7 +145,7 @@ test('EG-24: the public Makefile, README and package.json report what they canno
   // Two export targets and three import targets.
   assert.deepEqual(lines('pkg/package.json').map((s) => s.split(':')[1]), Array(5).fill('missing-target'))
   const make = lines('make/Makefile')
-  assert.equal(make.length, 17)
+  assert.equal(make.length, 39)
   assert.ok(make.includes('82:unsupported-syntax'), 'the suffix rule .c.o is reported')
 })
 

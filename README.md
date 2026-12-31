@@ -26,21 +26,21 @@ Example output:
 
 ```text
 Changed: 1 file
-  "readings.csv"
+  "prices.csv"
 Added: 1 file
-  "field-note.md"
+  "change-log.md"
 Removed: 0 files
 
 Needs review: 2 to check first, 4 after that
-mustCheck: "totals.csv" — reverify; staleEdge; "readings.csv" -> "totals.csv"; downstream: 4; it did not change although "readings.csv" did: it may be out of date
-mustCheck: "field-note.md" (needs confirmation) — confirmInput; staleEdge, inferredDependency; "readings.csv" -> "field-note.md"; downstream: 0; confirm that it uses "readings.csv"
-afterUpstream: "summary.md" — none; transitive; "readings.csv" -> "totals.csv" -> "summary.md"; downstream: 1; check only if an item before it changes; not certified; it did not change although "readings.csv" did: it may be out of date
+mustCheck: "rollup.csv" — reverify; staleEdge; "prices.csv" -> "rollup.csv"; downstream: 4; it did not change although "prices.csv" did: it may be out of date
+mustCheck: "change-log.md" (needs confirmation) — confirmInput; staleEdge, inferredDependency; "prices.csv" -> "change-log.md"; downstream: 0; confirm that it uses "prices.csv"
+afterUpstream: "quarterly.md" — none; transitive; "prices.csv" -> "rollup.csv" -> "quarterly.md"; downstream: 1; check only if an item before it changes; not certified; it did not change although "prices.csv" did: it may be out of date
 ...
 
-Not read, so not checked: 2 files ("briefing.docx", "chart.png"). They may also depend on the change.
+Not read, so not checked: 2 files ("slides.docx", "trend.png"). They may also depend on the change.
 ```
 
-`compare` hashes every scanned file with SHA-256, plans review on the old folder's links, treats removed files as lost access (`loseVisibility`, never an assumed deletion), flags unchanged derived files as possibly out of date, marks new-folder-only links as needing confirmation, and never assumes complete coverage (`--assume-complete` is refused).
+`compare` lists which files changed by SHA-256 content hash — it does not show line-by-line edits inside a file (use `diff` to inspect content changes). It plans review on the old folder's links, lists files that one or both scans could not read under `Not compared` rather than calling them unchanged, treats removed files as lost access (`loseVisibility`, never an assumed deletion), flags unchanged derived files as possibly out of date, marks new-folder-only links as needing confirmation, and never assumes complete coverage (`--assume-complete` is refused).
 
 ### Check a single folder (`checklist`)
 
@@ -48,10 +48,10 @@ Use `checklist` when you already know which file changed (pass its path relative
 
 ```bash
 # Installed package
-npx --no-install open-evidence-graph checklist ./dir --changed readings.csv
+npx --no-install open-evidence-graph checklist ./dir --changed prices.csv
 
 # Directly from a git clone
-node cli.js checklist ./dir --changed readings.csv
+node cli.js checklist ./dir --changed prices.csv
 ```
 
 If you omit `--changed` and `--changes`, the CLI tells you no changed file was given instead of showing an all-clear. If no link points to the changed file, it prints `No link to the changed file was found. This does not prove that nothing uses it.` followed by any unread files.
@@ -63,7 +63,7 @@ If you omit `--changed` and `--changes`, the CLI tells you no changed file was g
 | `--changed <file>` | `checklist` | Changed file path relative to the folder (or a snapshot node ID). Repeatable. |
 | `--changes <file>` | `checklist` | Path to a JSON array of exact change records (updates, deletions, restorations). |
 | `--confirmations <file>` | `checklist`, `compare` | Path to a JSON object confirming or rejecting guessed links (`from` -> `to`). |
-| `--assume-complete` | `checklist` only | Assert no dependencies exist outside the folder. Has no effect while any file is unread or any link is unresolved. Refused by `compare`. |
+| `--assume-complete` | `checklist` only | Assert no dependencies exist outside the folder, in skipped dot-folders/`node_modules`, in fenced code blocks, or in prose filenames with spaces. Has no effect while any file is unread or any link is unresolved. Refused by `compare`. |
 | `--json` | `checklist`, `compare` | Print the full machine-readable JSON result (including the complete `unread` list). |
 | `--help`, `-h` | all | Print usage, flag reference, and output glossary; exits `0`. |
 
@@ -73,7 +73,7 @@ JSON shape for `--changes` (array of change records):
 [
   {
     "scope": "workspace",
-    "id": "readings.csv",
+    "id": "prices.csv",
     "from": "<old-sha256-or-version>",
     "to": "<new-sha256-or-version>"
   }
@@ -84,8 +84,8 @@ JSON shape for `--confirmations` (`from` is the input/source; `to` is the file t
 
 ```json
 {
-  "confirm": [{ "from": "readings.csv", "to": "field-note.md" }],
-  "reject": [{ "from": "totals.csv", "to": "Makefile#clean" }]
+  "confirm": [{ "from": "prices.csv", "to": "change-log.md" }],
+  "reject": [{ "from": "rollup.csv", "to": "Makefile#clean" }]
 }
 ```
 
@@ -94,11 +94,13 @@ JSON shape for `--confirmations` (`from` is the input/source; `to` is the file t
 | Term | Meaning |
 | --- | --- |
 | `mustCheck` | Check this item first. Something it directly uses changed or disappeared. |
-| `afterUpstream` | Wait for upstream. Its `action: none` means "do not act yet — check this item only if an upstream item changes, then re-run". |
+| `afterUpstream` | Wait for upstream. Usually shows `action: none` (do not act yet — check only if an upstream item changes, then re-run) or `action: confirmInput` when reached through a guessed link. |
 | `blocked` | Re-verifying the `mustCheck` frontier alone cannot clear this item (for example, an ungrounded cycle or unresolved lineage). |
+| `staleEdge` | An input changed or is out of date relative to what was last checked. |
+| `transitive` | Reached indirectly through an upstream item on the checklist. |
 | `needs confirmation` | The link is a heuristic guess (such as a filename mentioned in prose or a Makefile recipe). Open the file and confirm or reject it with `--confirmations`. |
 | `not certified` | Nothing proves this item is up to date if upstream stays unchanged — coverage is incomplete (`complete: false`), unread files exist, or an unconfirmed guess touches it. |
-| `Not read, so not checked` | Files the scanner hashed (so links *to* them resolve) but could not parse for outgoing links (Word, Excel, PDF, HTML, images, CSV, code, binary files, symlinks). Check them by hand; use `--json` for the full list when truncated to 5 names. |
+| `Not read, so not checked` | Files the scanner hashed (so links *to* them resolve) but could not parse for outgoing links (Word, Excel, PDF, HTML, images, CSV, code, binary files, symlinks). The text footer omits files already named as `--changed` (or `Changed`/`Removed`/`Not compared`) or already listed on the checklist, and shows up to 5 names; pass `--json` (`discovery.unread` for `checklist`, `unread` or `discovery.old.unread`/`discovery.new.unread` for `compare`) to see every unread file in the folder. |
 | `Makefile#target` | A virtual Makefile target node (such as `Makefile#all` or `Makefile#clean`), not a file on disk. |
 
 ## Run locally
@@ -327,7 +329,7 @@ result.uncertifiedNodes // -> ['dark']
 
 ## Maturity and limitations
 
-Version `0.4.0` (unreleased and untagged on `main`; `v0.1.0` tagged; EG-01 through EG-24 plus 0.4 long-lived host hardening implemented; `"private": true`, 396 tests and 0 runtime dependencies).
+Version `0.4.0` (unreleased and untagged on `main`; `v0.1.0` tagged; EG-01 through EG-24 plus 0.4 long-lived host hardening implemented; `"private": true`, 418 tests and 0 runtime dependencies).
 
 - Pure JSON evidence computation in the core entry point: does not watch files, fetch remote inputs, run tasks, or authorize actions.
 - Optional workspace discovery (`open-evidence-graph/discover` and CLI) reads Markdown, `package.json`, and Makefiles only; every other file format is hashed and listed in `unread`, and dot-folders (`.git`, `.github`) and `node_modules` are skipped.
