@@ -375,7 +375,13 @@ test('EG-20: ignores dot-dirs, node_modules, symlinks, binary noise, and honors 
       fs.symlinkSync(dir, path.join(dir, 'sym-loop'))
 
       const full = discoverGraph(dir, { assumeComplete: true })
-      assert.equal(full.graph.complete, true)
+      assert.equal(full.graph.complete, false)
+      assert.deepEqual(full.unread, [
+        { file: 'binary.md', kind: 'not-text' },
+        { file: 'sym-dir', kind: 'symlink' },
+        { file: 'sym-file.md', kind: 'symlink' },
+        { file: 'sym-loop', kind: 'symlink' },
+      ])
       assert.deepEqual(
         full.graph.nodes.map((n) => n.id),
         ['__proto__.md', 'a.md', 'b.md', 'binary.md', 'constructor.md'],

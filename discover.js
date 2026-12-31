@@ -6,12 +6,16 @@
 // recipes) are returned separately in `inferredEdges` and never enter `graph`
 // until a caller explicitly passes them to `confirmInferredEdges`.
 //
+// Coverage: every scanned file that no parser read is listed in `unread` and
+// keeps `graph.complete` false. EG-22 compares two folders with the same scan.
+//
 // Trust boundary: error messages are fixed strings and never contain caller
 // paths, file names, node IDs, versions, scopes, option keys, or OS details.
 
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { planReview } from './src/checklist.js'
 import { readSnapshot, writeSnapshot } from './src/lifecycle.js'
 import { isBudgetInteger, isNonEmptyCode, isRecord, readArray } from './src/validation.js'
 
@@ -21,10 +25,13 @@ const DEFAULT_MAX_FILE_BYTES = 5 * 1024 * 1024
 const NOFOLLOW_FLAG = typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0
 
 const DISCOVER_OPTION_KEYS = new Set(['maxFiles', 'maxFileBytes', 'assumeComplete'])
-const DISCOVERY_KEYS = new Set(['graph', 'explicitEdges', 'inferredEdges', 'unresolved', 'truncated'])
+const COMPARE_OPTION_KEYS = new Set(['maxFiles', 'maxFileBytes', 'confirmations'])
+const DISCOVERY_KEYS = new Set(['graph', 'explicitEdges', 'inferredEdges', 'unresolved', 'truncated', 'unread'])
 const TRUNCATED_KEYS = new Set(['files', 'bytes'])
 const EDGE_KEYS = new Set(['from', 'to', 'kind', 'line'])
 const UNRESOLVED_KEYS = new Set(['file', 'line', 'kind'])
+const UNREAD_KEYS = new Set(['file', 'kind'])
+const UNREAD_KINDS = new Set(['unsupported-format', 'not-text', 'symlink'])
 const CONFIRM_OPTION_KEYS = new Set(['confirm', 'reject'])
 
 const MARKDOWN_EXTENSIONS = new Set(['.md', '.markdown', '.mdx', '.mkd'])
@@ -49,13 +56,8 @@ const SPECIAL_MAKE_TARGETS = new Set([
   '.NOEXPORT',
   '.MAKE',
 ])
+const MAKE_CONDITIONALS = new Set(['ifeq', 'ifneq', 'ifdef', 'ifndef', 'else', 'endif'])
 const MAKE_DIRECTIVES = new Set([
-  'ifeq',
-  'ifneq',
-  'ifdef',
-  'ifndef',
-  'else',
-  'endif',
   'define',
   'endef',
   'undefine',
@@ -65,12 +67,22 @@ const MAKE_DIRECTIVES = new Set([
   'private',
 ])
 const MAKE_INCLUDES = new Set(['include', '-include', 'sinclude'])
+// The suffixes that GNU Make knows before any `.SUFFIXES` line.
+const MAKE_SUFFIXES = ('.out .a .ln .o .c .cc .C .cpp .p .f .F .m .r .y .l .ym .yl .s .S .mod .sym .def .h .info .dvi .tex ' +
+  '.texinfo .texi .txinfo .w .ch .web .sh .elc .el').split(' ')
 const DEP_SECTIONS = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']
 
 const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/
 const URL_IN_TEXT_RE = /\b(?:https?|ftp|mailto|file|data):[^\s<>'"`)\]]+/gi
 const PATH_TOKEN_RE = /[A-Za-z0-9._~/@+-]+/g
-const HAS_EXTENSION_RE = /\/?[^/]+\.[A-Za-z0-9]{1,16}$/
+const UNICODE_PATH_TOKEN_RE = /[\p{L}\p{M}\p{N}._~/@+-]+/gu
+// A `file:` URL or a drive letter is a local file outside the scanned folder.
+const LOCAL_SCHEME_RE = /^(?:file|[a-z]):/i
+const FILE_AUTOLINK_RE = /<file:[^<>\s]*>/i
+const HTML_TAG_RE = /<[A-Za-z][A-Za-z0-9:-]*(?=[\s/>]|$)/g
+const HTML_ATTRIBUTE_RE = /[\s/]*([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/y
+const HTML_TARGETS = new Set(['href', 'src', 'srcset'])
+const MAX_REFERENCE_LABEL = 999
 const REF_DEF_RE = /^ {0,3}\[([^\]]+)\]:[ \t]*(?:<([^>\n]*)>|(\S+))/
 const FRONTMATTER_KEY_RE = /^([A-Za-z0-9_.-]+)\s*:(.*)$/
 const MAKE_VAR_ASSIGN_RE = /^([^:=\s][^:=]*?)\s*(?::::=|::=|:=|\+=|\?=|!=|=)/
@@ -164,16 +176,24 @@ function readFileNoFollow(fullPath, maxFileBytes) {
 }
 
 function scanDirectory(rootDir, maxFiles, maxFileBytes, collector) {
-  const unreadable = rel => collector.addUnresolved(rel || '.', 1, 'unreadable')
+  const unreadable = rel => {
+    seen.add(rel || '.')
+    collector.addUnresolved(rel || '.', 1, 'unreadable')
+  }
   const files = []
   const truncated = { files: false, bytes: false }
+  const unread = []
+  // Entries that exist here but were not read as files. A comparison must not
+  // call them removed.
+  const seen = new Set()
+  const done = () => ({ files, truncated, unread, seen })
   let rootStat
   try {
     rootStat = fs.lstatSync(rootDir)
   } catch (err) {
     if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') {
       unreadable('.')
-      return { files, truncated }
+      return done()
     }
     throw new Error('invalid path')
   }
@@ -189,15 +209,17 @@ function scanDirectory(rootDir, maxFiles, maxFileBytes, collector) {
     if (current.kind === 'file') {
       if (files.length >= maxFiles) {
         truncated.files = true
-        return { files, truncated }
+        return done()
       }
       if (current.size > maxFileBytes) {
         truncated.bytes = true
+        seen.add(current.rel)
         continue
       }
       const read = readFileNoFollow(current.abs, maxFileBytes)
       if (read.status === 'too-large') {
         truncated.bytes = true
+        seen.add(current.rel)
         continue
       }
       if (read.status !== 'ok') {
@@ -224,7 +246,11 @@ function scanDirectory(rootDir, maxFiles, maxFileBytes, collector) {
     const pending = []
     for (let i = 0; i < names.length; i++) {
       const name = names[i]
-      if (name.includes('\0') || name.trim().length === 0) continue
+      if (name.includes('\0') || name.trim().length === 0) {
+        // A blank name cannot be a node id. Report the folder that holds it.
+        unreadable(current.rel)
+        continue
+      }
       const childRel = current.rel === '' ? name : `${current.rel}/${name}`
       const childAbs = path.join(current.abs, name)
       let st
@@ -234,7 +260,11 @@ function scanDirectory(rootDir, maxFiles, maxFileBytes, collector) {
         unreadable(childRel)
         continue
       }
-      if (st.isSymbolicLink()) continue
+      if (st.isSymbolicLink()) {
+        seen.add(childRel)
+        unread.push({ file: childRel, kind: 'symlink' })
+        continue
+      }
       if (st.isDirectory()) {
         if (name.startsWith('.') || name === 'node_modules') continue
         pending.push({ kind: 'dir', abs: childAbs, rel: childRel })
@@ -249,15 +279,40 @@ function scanDirectory(rootDir, maxFiles, maxFileBytes, collector) {
     }
   }
 
-  return { files, truncated }
+  return done()
 }
 
-function isBinaryBuffer(buffer) {
-  const limit = Math.min(buffer.length, 8192)
-  for (let i = 0; i < limit; i++) {
-    if (buffer[i] === 0) return true
+// Name the UTF-16 byte order of a file without a byte-order mark: ASCII text
+// has a NUL in more than 30% of the bytes of one parity and in none of the other.
+function utf16WithoutMark(buffer) {
+  if (buffer.length === 0 || buffer.length % 2 !== 0) return null
+  const nuls = [0, 0]
+  for (let i = 0; i < buffer.length; i++) if (buffer[i] === 0) nuls[i & 1]++
+  const threshold = (buffer.length / 2) * 0.3
+  if (nuls[0] === 0 && nuls[1] > threshold) return 'utf-16le'
+  if (nuls[1] === 0 && nuls[0] > threshold) return 'utf-16be'
+  return null
+}
+
+// Decode a supported text file, or return `null`. The raw buffer is only read:
+// versions hash its bytes.
+function decodeText(buffer) {
+  let text
+  if (buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf) {
+    text = buffer.toString('utf8', 3)
+  } else {
+    const encoding = buffer[0] === 0xff && buffer[1] === 0xfe ? 'utf-16le'
+      : buffer[0] === 0xfe && buffer[1] === 0xff ? 'utf-16be'
+        : buffer.includes(0) ? utf16WithoutMark(buffer) : 'utf-8'
+    if (encoding === null) return null
+    try {
+      // An odd length or a lone surrogate is not UTF-16 text. The mark is dropped.
+      text = encoding === 'utf-8' ? buffer.toString('utf8') : new TextDecoder(encoding, { fatal: true }).decode(buffer)
+    } catch {
+      return null
+    }
   }
-  return false
+  return text.includes('\0') ? null : text
 }
 
 function fileCategory(rel) {
@@ -380,11 +435,16 @@ function createCollector() {
   }
 }
 
+function hasExtension(token) {
+  const dot = token.lastIndexOf('.')
+  return dot > 0 && token[dot - 1] !== '/' && /^[A-Za-z0-9]{1,16}$/.test(token.slice(dot + 1))
+}
+
 // Resolve a heuristic file token in prose, front matter, code spans, scripts, or recipes.
 function resolveHeuristicToken(token, baseDir, ctx) {
   const cleaned = trimTokenPunctuation(stripFragmentAndQuery(token))
   if (cleaned.length === 0 || cleaned.includes('://') || cleaned.startsWith('/')) return null
-  if (!cleaned.includes('/') && !HAS_EXTENSION_RE.test(cleaned)) return null
+  if (!cleaned.includes('/') && !hasExtension(cleaned)) return null
 
   const rel = resolveInsideRoot(baseDir, cleaned)
   if (rel.status === 'ok' && rel.rel !== '.' && ctx.fileSet.has(rel.rel)) return rel.rel
@@ -405,12 +465,15 @@ function resolveHeuristicToken(token, baseDir, ctx) {
 function scanTextForInferredPaths(text, fileRel, baseDir, line, kind, ctx, collector) {
   if (text.length === 0) return
   const withoutUrls = text.replace(URL_IN_TEXT_RE, ' ')
-  PATH_TOKEN_RE.lastIndex = 0
-  let match
-  while ((match = PATH_TOKEN_RE.exec(withoutUrls)) !== null) {
-    const resolved = resolveHeuristicToken(match[0], baseDir, ctx)
-    if (resolved !== null && resolved !== fileRel) {
-      collector.addInferred(resolved, fileRel, kind, line)
+  // Text without spaces can join a name to the words around it, so names with
+  // other letters are a second reading, not a replacement for the first.
+  const patterns = /[^\0-\x7f]/.test(withoutUrls) ? [PATH_TOKEN_RE, UNICODE_PATH_TOKEN_RE] : [PATH_TOKEN_RE]
+  for (const pattern of patterns) {
+    for (const [token] of withoutUrls.matchAll(pattern)) {
+      const resolved = resolveHeuristicToken(token, baseDir, ctx)
+      if (resolved !== null && resolved !== fileRel) {
+        collector.addInferred(resolved, fileRel, kind, line)
+      }
     }
   }
 }
@@ -441,7 +504,7 @@ function stripCommentsAndCodeSpans(line, inComment, codeSpans, lineNum) {
       const close = line.indexOf('-->', i)
       if (close === -1) {
         maskRange(chars, i, len)
-        return { prose: chars.join(''), inComment: true }
+        return { prose: chars.join(''), inComment: true, opened: null }
       }
       maskRange(chars, i, close + 3)
       inComment = false
@@ -453,10 +516,12 @@ function stripCommentsAndCodeSpans(line, inComment, codeSpans, lineNum) {
       continue
     }
     if (line.startsWith('<!--', i)) {
-      const close = line.indexOf('-->', i + 4)
+      // `<!-->` and `<!--->` are complete comments.
+      const close = line.indexOf('-->', i + 2)
       if (close === -1) {
+        const block = /^(?:[\s>*+-]|\d{1,9}[.)])*$/.test(chars.slice(0, i).join(''))
         maskRange(chars, i, len)
-        return { prose: chars.join(''), inComment: true }
+        return { prose: chars.join(''), inComment: true, opened: block ? 'block' : 'inline' }
       }
       maskRange(chars, i, close + 3)
       i = close + 3
@@ -496,113 +561,152 @@ function stripCommentsAndCodeSpans(line, inComment, codeSpans, lineNum) {
     i++
   }
 
-  return { prose: chars.join(''), inComment }
+  return { prose: chars.join(''), inComment, opened: null }
 }
 
 function stripLinkSyntaxForCodeSpan(text) {
   // Links written inside code spans (e.g. `[label](file.md)` or `[[page]]`) are
-  // documentation examples of link syntax, not path tokens.
-  return text
-    .replace(/!?\[[^\]]*\]\([^)]*\)/g, ' ')
-    .replace(/!?\[[^\]]*\]\[[^\]]*\]/g, ' ')
-    .replace(/!?\[\[[^\]]*\]\]/g, ' ')
-}
-
-function findMatchingBracket(line, openIdx) {
-  let depth = 0
-  for (let i = openIdx; i < line.length; i++) {
-    if (line[i] === '\\') {
-      i++
-      continue
+  // documentation examples of link syntax, not path tokens. Every `[` before one
+  // `]` shares that closer, so each step can go on after it.
+  let out = ''
+  let kept = 0
+  let at = 0
+  let noParen = false
+  while (true) {
+    let open = text.indexOf('[', at)
+    const close = open === -1 ? -1 : text.indexOf(']', open)
+    if (close === -1) return out + text.slice(kept)
+    let end = -1
+    if (text[close + 1] === '(' && !noParen) {
+      end = text.indexOf(')', close + 2)
+      noParen = end === -1
+    } else if (text[close + 1] === '[') {
+      end = text.indexOf(']', close + 2)
+      if (end === -1) return out + text.slice(kept)
+      // In `[a][b](c)`, the link is the second part.
+      if (text[end + 1] === '(') end = -1
+    } else if (text[close + 1] === ']') {
+      const pair = text.indexOf('[[', open)
+      if (pair !== -1 && pair < close) {
+        open = pair
+        end = close + 1
+      }
     }
-    if (line[i] === '[') depth++
-    else if (line[i] === ']') {
-      depth--
-      if (depth === 0) return i
+    at = end === -1 ? close + 1 : end + 1
+    if (end !== -1) {
+      out += `${text.slice(kept, open)} `
+      kept = at
     }
   }
+}
+
+// Index one line in a single right-to-left pass, so that no later lookup has to
+// scan the rest of the line again. For `[` and `(`, `close*` is the first closer
+// that is not paired with an opener in between, or -1. `next*` is the first
+// position at or after an index, or the line length.
+function indexLine(line) {
+  const n = line.length
+  const escaped = new Uint8Array(n + 1)
+  for (let i = 0; i < n; i++) if (line[i] === '\\') escaped[++i] = 1
+  const index = {
+    closeBracket: new Int32Array(n).fill(-1),
+    closeParen: new Int32Array(n).fill(-1),
+    nextSpace: new Int32Array(n + 1).fill(n),
+    nextOpen: new Int32Array(n + 1).fill(n),
+    nextPair: new Int32Array(n + 1).fill(n),
+    noCloserFrom: new Map(),
+  }
+  const brackets = []
+  const parens = []
+  for (let i = n - 1; i >= 0; i--) {
+    const ch = line[i]
+    const plain = escaped[i] === 0
+    index.nextSpace[i] = plain && (ch === ' ' || ch === '\t') ? i : index.nextSpace[i + 1]
+    index.nextOpen[i] = ch === '[' ? i : index.nextOpen[i + 1]
+    index.nextPair[i] = ch === ']' && line[i + 1] === ']' ? i : index.nextPair[i + 1]
+    // An escaped `[` pairs with a closer for masking, but does not consume it.
+    if (ch === '[') index.closeBracket[i] = (plain ? brackets.pop() : brackets.at(-1)) ?? -1
+    else if (!plain) continue
+    else if (ch === ']') brackets.push(i)
+    else if (ch === ')') parens.push(i)
+    else if (ch === '(') index.closeParen[i] = parens.pop() ?? -1
+  }
+  return index
+}
+
+// Find an unescaped closing character. A failed search is remembered, so many
+// openers without a closer cost one scan.
+function findCloser(line, from, closer, index) {
+  if (from >= (index.noCloserFrom.get(closer) ?? Infinity)) return -1
+  for (let i = from; i < line.length; i++) {
+    if (line[i] === '\\') i++
+    else if (line[i] === closer) return i
+  }
+  index.noCloserFrom.set(closer, from)
   return -1
 }
 
-function parseInlineDestination(line, openParen) {
-  let i = openParen + 1
-  const len = line.length
-  while (i < len && (line[i] === ' ' || line[i] === '\t')) i++
-  if (i >= len) return null
+function skipSpaces(line, from, end) {
+  let i = from
+  while (i < end && (line[i] === ' ' || line[i] === '\t')) i++
+  return i
+}
+
+// Read `(destination "title")` inside `line.slice(0, end)`. Returns the link, or
+// `{ dest: null, close, bare }` when the parentheses are closed but hold no valid
+// link. `bare` marks a destination with an unencoded space.
+function parseInlineDestination(line, openParen, end, index) {
+  const close = index.closeParen[openParen]
+  const invalid = (bare) => (close === -1 || close >= end ? null : { dest: null, close, bare })
+  let i = skipSpaces(line, openParen + 1, end)
+  if (i >= end) return null
 
   let dest
-  if (line[i] === '<') {
-    i++
-    const start = i
-    while (i < len && line[i] !== '>') {
-      if (line[i] === '\\') i++
-      i++
-    }
-    if (i >= len || line[i] !== '>') return null
-    dest = line.slice(start, i)
-    i++
+  const angle = line[i] === '<'
+  if (angle) {
+    const stop = findCloser(line, i + 1, '>', index)
+    if (stop === -1 || stop >= end) return invalid(false)
+    dest = line.slice(i + 1, stop)
+    i = stop + 1
   } else {
-    const start = i
-    let parenDepth = 0
-    while (i < len) {
-      const ch = line[i]
-      if (ch === '\\') {
-        i += 2
-        continue
-      }
-      if (ch === '(') parenDepth++
-      else if (ch === ')') {
-        if (parenDepth === 0) break
-        parenDepth--
-      } else if (ch === ' ' || ch === '\t') {
-        break
-      }
-      i++
-    }
-    dest = line.slice(start, i)
+    const stop = Math.min(close === -1 ? end : close, index.nextSpace[i], end)
+    dest = line.slice(i, stop)
+    i = stop
   }
 
-  while (i < len && (line[i] === ' ' || line[i] === '\t')) i++
-  if (i < len && line[i] !== ')') {
-    const quote = line[i]
-    if (quote === '"' || quote === "'" || quote === '(') {
-      const closeQuote = quote === '(' ? ')' : quote
-      i++
-      while (i < len && line[i] !== closeQuote) {
-        if (line[i] === '\\') i++
-        i++
-      }
-      if (i >= len) return null
-      i++
-      while (i < len && (line[i] === ' ' || line[i] === '\t')) i++
-    }
+  i = skipSpaces(line, i, end)
+  const quote = i < end ? line[i] : null
+  if (quote === '"' || quote === "'" || quote === '(') {
+    const stop = findCloser(line, i + 1, quote === '(' ? ')' : quote, index)
+    if (stop === -1 || stop >= end) return invalid(false)
+    i = skipSpaces(line, stop + 1, end)
   }
-  if (i >= len || line[i] !== ')') return null
+  if (i >= end || line[i] !== ')') return invalid(!angle && quote !== '"' && quote !== "'")
   return { dest, end: i + 1 }
 }
 
-function resolveMarkdownLink(rawTarget, fileRel, baseDir, line, kind, ctx, collector) {
+// `external` targets need no report. A local target is a scanned file or the
+// kind of its problem.
+function resolveLocalTarget(rawTarget, baseDir, ctx) {
   const trimmed = rawTarget.trim()
+  if (LOCAL_SCHEME_RE.test(trimmed)) return { problem: 'outside-root' }
   if (trimmed.length === 0 || trimmed.startsWith('#') || trimmed.startsWith('//') || URL_SCHEME_RE.test(trimmed)) {
-    return
+    return { external: true }
   }
   const stripped = stripFragmentAndQuery(trimmed)
-  if (stripped.length === 0) return
+  if (stripped.length === 0) return { external: true }
   const decoded = safeDecodeUri(stripped)
-  if (decoded === null || decoded.includes('\0')) {
-    collector.addUnresolved(fileRel, line, 'invalid-target')
-    return
-  }
+  if (decoded === null || decoded.includes('\0')) return { problem: 'invalid-target' }
   const resolved = resolveInsideRoot(baseDir, decoded)
-  if (resolved.status === 'outside') {
-    collector.addUnresolved(fileRel, line, 'outside-root')
-    return
-  }
-  if (resolved.status !== 'ok' || resolved.rel === '.' || !ctx.fileSet.has(resolved.rel)) {
-    collector.addUnresolved(fileRel, line, 'missing-target')
-    return
-  }
-  collector.addExplicit(resolved.rel, fileRel, kind, line)
+  if (resolved.status === 'outside') return { problem: 'outside-root' }
+  if (resolved.status !== 'ok' || resolved.rel === '.' || !ctx.fileSet.has(resolved.rel)) return { problem: 'missing-target' }
+  return { rel: resolved.rel }
+}
+
+function resolveMarkdownLink(rawTarget, fileRel, baseDir, line, kind, ctx, collector) {
+  const { rel, problem } = resolveLocalTarget(rawTarget, baseDir, ctx)
+  if (problem !== undefined) collector.addUnresolved(fileRel, line, problem)
+  else if (rel !== undefined) collector.addExplicit(rel, fileRel, kind, line)
 }
 
 function lookupMarkdownPath(baseDir, target, ctx) {
@@ -629,6 +733,10 @@ function resolveWikilink(rawInner, fileRel, baseDir, line, ctx, collector) {
   const pipe = rawInner.indexOf('|')
   const beforeAlias = pipe === -1 ? rawInner : rawInner.slice(0, pipe).replace(/\\$/, '')
   const target = stripFragmentAndQuery(beforeAlias).trim()
+  if (LOCAL_SCHEME_RE.test(target)) {
+    collector.addUnresolved(fileRel, line, 'outside-root')
+    return
+  }
   if (target.length === 0 || URL_SCHEME_RE.test(target)) return
   const decoded = safeDecodeUri(target)
   if (decoded === null || decoded.includes('\0')) {
@@ -670,128 +778,156 @@ function resolveWikilink(rawInner, fileRel, baseDir, line, ctx, collector) {
   }
 }
 
-function parseMarkdownLinksInLine(prose, fileRel, baseDir, lineNum, refDefs, ctx, collector, isRefDef) {
+// Read every link on one line. Labels are pushed on a stack instead of read
+// recursively, so nesting depth cannot exhaust the call stack. Returns the text
+// with complete links blanked, and whether a closed link was not valid.
+function parseMarkdownLinksInLine(prose, fileRel, baseDir, lineNum, refDefs, ctx, collector) {
+  if (!prose.includes('[')) return { remainder: prose, broken: false }
   const masked = prose.split('')
-  if (isRefDef) {
-    return ''
+  const index = indexLine(prose)
+  let broken = false
+  let maskedTo = 0
+  const segments = [{ i: 0, end: prose.length, top: true }]
+
+  const addLink = (dest, isImage, kind) => {
+    resolveMarkdownLink(dest, fileRel, baseDir, lineNum, isImage ? 'markdown-image' : kind, ctx, collector)
   }
 
-  const len = prose.length
-  let i = 0
-  while (i < len) {
-    if (prose[i] === '\\') {
-      // Mask escaped markdown link/wikilink syntax so prose scanning does not
-      // treat literal examples like `\[text](file.md)` as file mentions.
-      if (prose[i + 1] === '[' || (prose[i + 1] === '!' && prose[i + 2] === '[')) {
-        const open = prose[i + 1] === '!' ? i + 2 : i + 1
-        if (prose[open + 1] === '[') {
-          const close = prose.indexOf(']]', open + 2)
-          if (close !== -1 && !prose.slice(open + 2, close).includes('[')) {
-            maskRange(masked, i, close + 2)
-            i = close + 2
-            continue
-          }
-        }
-        const close = findMatchingBracket(prose, open)
-        if (close !== -1 && prose[close + 1] === '(') {
-          const parsed = parseInlineDestination(prose, close + 1)
-          if (parsed !== null) {
-            maskRange(masked, i, parsed.end)
-            i = parsed.end
-            continue
-          }
-        }
-      }
-      i += 2
-      continue
+  while (segments.length > 0) {
+    let { i, end, top } = segments.pop()
+    // Blank a finished link, then read its label before the text after it.
+    const finish = (stop, open, close, isImage) => {
+      if (top) maskRange(masked, i, stop)
+      segments.push({ i: stop, end, top })
+      if (!isImage) segments.push({ i: open + 1, end: close, top: false })
     }
-    const isImage = prose[i] === '!' && prose[i + 1] === '['
-    if (isImage || prose[i] === '[') {
+    while (i < end) {
+      if (prose[i] === '\\') {
+        // Mask escaped markdown link/wikilink syntax so prose scanning does not
+        // treat literal examples like `\[text](file.md)` as file mentions.
+        const open = prose[i + 1] === '!' ? i + 2 : i + 1
+        if (open < end && prose[open] === '[') {
+          let stop = -1
+          const pair = index.nextPair[Math.min(open + 2, prose.length)]
+          if (prose[open + 1] === '[' && pair + 2 <= end && index.nextOpen[open + 2] >= pair) stop = pair + 2
+          else {
+            const close = index.closeBracket[open]
+            const parsed = close !== -1 && close + 1 < end && prose[close + 1] === '('
+              ? parseInlineDestination(prose, close + 1, end, index)
+              : null
+            if (parsed !== null && parsed.dest !== null) stop = parsed.end
+          }
+          if (stop !== -1) {
+            if (top) maskRange(masked, i, stop)
+            i = stop
+            continue
+          }
+        }
+        i += 2
+        continue
+      }
+      const isImage = prose[i] === '!' && prose[i + 1] === '['
       const open = isImage ? i + 1 : i
+      if (open >= end || prose[open] !== '[') {
+        i++
+        continue
+      }
       // Wikilink `[[...]]` or `![[...]]` (avoid matching `[[1]](url)`).
       if (prose[open + 1] === '[') {
-        const close = prose.indexOf(']]', open + 2)
-        if (close !== -1 && prose[close + 2] !== '(' && !prose.slice(open + 2, close).includes('[')) {
-          const inner = prose.slice(open + 2, close)
-          resolveWikilink(inner, fileRel, baseDir, lineNum, ctx, collector)
-          maskRange(masked, i, close + 2)
-          i = close + 2
+        const pair = index.nextPair[open + 2]
+        if (pair + 2 <= end && (pair + 2 === end || prose[pair + 2] !== '(') && index.nextOpen[open + 2] >= pair) {
+          resolveWikilink(prose.slice(open + 2, pair), fileRel, baseDir, lineNum, ctx, collector)
+          if (top) maskRange(masked, i, pair + 2)
+          i = pair + 2
           continue
         }
       }
-      const close = findMatchingBracket(prose, open)
-      if (close !== -1) {
-        const label = prose.slice(open + 1, close)
-        const next = close + 1
-        if (prose[next] === '(') {
-          const parsed = parseInlineDestination(prose, next)
-          if (parsed !== null) {
-            resolveMarkdownLink(
-              parsed.dest,
-              fileRel,
-              baseDir,
-              lineNum,
-              isImage ? 'markdown-image' : 'markdown-link',
-              ctx,
-              collector,
-            )
-            // Also extract nested image links like `[![alt](img.png)](page.md)`.
-            if (!isImage && label.includes('![')) {
-              parseMarkdownLinksInLine(label, fileRel, baseDir, lineNum, refDefs, ctx, collector, false)
-            }
-            maskRange(masked, i, parsed.end)
-            i = parsed.end
-            continue
-          }
-        } else if (prose[next] === '[') {
-          const refClose = findMatchingBracket(prose, next)
-          if (refClose !== -1) {
-            const rawRef = prose.slice(next + 1, refClose)
-            const key = normalizeRefLabel(rawRef.length === 0 ? label : rawRef)
-            const def = refDefs.get(key)
-            if (def !== undefined) {
-              resolveMarkdownLink(
-                def.dest,
-                fileRel,
-                baseDir,
-                lineNum,
-                isImage ? 'markdown-image' : 'markdown-reference-link',
-                ctx,
-                collector,
-              )
-              if (!isImage && label.includes('![')) {
-                parseMarkdownLinksInLine(label, fileRel, baseDir, lineNum, refDefs, ctx, collector, false)
-              }
-              maskRange(masked, i, refClose + 1)
-              i = refClose + 1
-              continue
-            }
-          }
-        } else if (prose[next] !== ':') {
-          // Shortcut reference link `[label]` (if defined).
-          const key = normalizeRefLabel(label)
-          const def = refDefs.get(key)
-          if (def !== undefined) {
-            resolveMarkdownLink(
-              def.dest,
-              fileRel,
-              baseDir,
-              lineNum,
-              isImage ? 'markdown-image' : 'markdown-reference-link',
-              ctx,
-              collector,
-            )
-            maskRange(masked, i, close + 1)
-            i = close + 1
-            continue
+      const close = index.closeBracket[open]
+      if (close === -1 || close >= end) {
+        i++
+        continue
+      }
+      const next = close + 1
+      const after = next < end ? prose[next] : ''
+      const reference = (from, to) => (to - from > MAX_REFERENCE_LABEL ? undefined : refDefs.get(normalizeRefLabel(prose.slice(from, to))))
+      if (after === '(') {
+        const parsed = parseInlineDestination(prose, next, end, index)
+        if (parsed !== null && parsed.dest !== null) {
+          addLink(parsed.dest, isImage, 'markdown-link')
+          finish(parsed.end, open, close, isImage)
+          break
+        }
+        if (parsed !== null) {
+          broken = true
+          // Part of a name with a space can be the name of another file.
+          if (parsed.bare && top) {
+            maskRange(masked, Math.max(next, maskedTo), parsed.close + 1)
+            maskedTo = Math.max(maskedTo, parsed.close + 1)
           }
         }
+      } else if (after === '[') {
+        const refClose = index.closeBracket[next]
+        if (refClose !== -1 && refClose < end) {
+          const def = refClose === next + 1 ? reference(open + 1, close) : reference(next + 1, refClose)
+          if (def !== undefined) {
+            addLink(def.dest, isImage, 'markdown-reference-link')
+            finish(refClose + 1, open, close, isImage)
+            break
+          }
+        }
+      } else if (after !== ':') {
+        // Shortcut reference link `[label]` (if defined).
+        const def = reference(open + 1, close)
+        if (def !== undefined) {
+          addLink(def.dest, isImage, 'markdown-reference-link')
+          if (top) maskRange(masked, i, close + 1)
+          i = close + 1
+          continue
+        }
       }
+      i++
     }
-    i++
   }
 
-  return masked.join('')
+  return { remainder: masked.join(''), broken }
+}
+
+// Read `href`, `src` and `srcset` in the HTML tags of one line. A tag can go on
+// over several lines; `inTag` carries that state. Returns the state and the
+// ranges whose text must not be read again as prose.
+function scanHtmlTargets(prose, inTag, onTarget) {
+  const ranges = []
+  let at = 0
+  while (at < prose.length) {
+    if (!inTag) {
+      HTML_TAG_RE.lastIndex = at
+      const tag = HTML_TAG_RE.exec(prose)
+      if (tag === null) break
+      at = HTML_TAG_RE.lastIndex
+      if (isEscaped(prose, tag.index)) continue
+      inTag = true
+    }
+    HTML_ATTRIBUTE_RE.lastIndex = at
+    const attribute = HTML_ATTRIBUTE_RE.exec(prose)
+    if (attribute === null) {
+      // Skip spaces and stray quotes; stop at the end of the tag or at a new one.
+      while (at < prose.length && /[\s/"'=`]/.test(prose[at])) at++
+      if (at < prose.length && (prose[at] === '>' || prose[at] === '<')) {
+        inTag = false
+        if (prose[at] === '>') at++
+      }
+      continue
+    }
+    at = HTML_ATTRIBUTE_RE.lastIndex
+    const name = attribute[1].toLowerCase()
+    const value = attribute[2] ?? attribute[3] ?? attribute[4]
+    if (value === undefined || !HTML_TARGETS.has(name)) continue
+    const targets = name === 'srcset' ? value.split(/,\s+/).map((part) => part.trim().split(/\s/, 1)[0].replace(/,$/, '')) : [value]
+    let blank = /[\s%]/.test(value) && name !== 'srcset'
+    for (const target of targets) if (onTarget(target)) blank = true
+    if (blank) ranges.push([attribute.index, at])
+  }
+  return { inTag, ranges }
 }
 
 // Check only for unfinished syntax. Never consume text from the next line
@@ -849,12 +985,55 @@ function hasOpenMarkdown(prose, remainder) {
   return brackets > 0 || parens > 0
 }
 
+// Read the indentation, the list markers and a possible fence at the start of a
+// line. `base` is the column where the text of the innermost list item starts:
+// `listBase` when the line continues an open item, else 0.
+function readLineStart(line, listBase) {
+  let i = 0
+  let col = 0
+  const skip = () => {
+    while (i < line.length && (line[i] === ' ' || line[i] === '\t')) {
+      col += line[i] === '\t' ? 4 - (col % 4) : 1
+      i++
+    }
+  }
+  skip()
+  const start = { blank: i === line.length, indent: col, base: col >= listBase ? listBase : 0, marker: false, fence: null }
+  while (col - start.base <= 3) {
+    const marker = /^(?:[-*+]|\d{1,9}[.)])(?=[ \t])/.exec(line.slice(i, i + 11))
+    if (marker === null) break
+    i += marker[0].length
+    col += marker[0].length
+    const textCol = col + 1
+    skip()
+    start.marker = true
+    // Five or more spaces after a marker start indented code, not a fence.
+    start.base = col - textCol >= 4 ? textCol : col
+  }
+  if (col - start.base > 3 || (line[i] !== '`' && line[i] !== '~')) return start
+  let end = i
+  while (line[end] === line[i]) end++
+  if (end - i < 3) return start
+  const info = line.slice(end)
+  start.fence = {
+    char: line[i],
+    length: end - i,
+    closes: !start.marker && info.trim().length === 0,
+    opens: line[i] === '~' || !info.includes('`'),
+    base: start.base,
+    // CommonMark allows 3 columns; an item's own opener can sit further right.
+    limit: start.base === 0 ? 3 : col + 3,
+  }
+  return start
+}
+
 function parseMarkdown(fileRel, text, ctx, collector) {
   const baseDir = dirOf(fileRel)
   const lines = text.split(/\r?\n/)
   const stripped = []
   const codeSpans = []
   const frontMatter = []
+  const unsupported = (line) => collector.addUnresolved(fileRel, line, 'unsupported-syntax')
 
   let idx = 0
   if (lines.length > 0 && /^---[ \t]*$/.test(lines[0])) {
@@ -873,43 +1052,55 @@ function parseMarkdown(fileRel, text, ctx, collector) {
     }
   }
 
-  let fenceChar = null
-  let fenceLen = 0
-  let inComment = false
+  let fence = null
+  let listBase = 0
+  let comment = null
 
   for (; idx < lines.length; idx++) {
     const line = lines[idx]
     const lineNum = idx + 1
-    if (!inComment) {
-      if (fenceChar === null) {
-        const openFence = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/)
-        if (openFence !== null) {
-          const marker = openFence[1]
-          const info = openFence[2]
-          if (marker[0] === '~' || !info.includes('`')) {
-            fenceChar = marker[0]
-            fenceLen = marker.length
-            continue
-          }
+    if (comment !== null && comment.inline && line.trim().length === 0) {
+      // A comment inside a paragraph cannot cross a blank line, so it is text.
+      unsupported(comment.line)
+      comment = null
+    }
+    if (comment === null) {
+      const start = readLineStart(line, fence === null ? listBase : 0)
+      if (fence !== null) {
+        const mark = start.fence ?? readLineStart(line.trimStart(), 0).fence
+        if (mark !== null && mark.closes && mark.char === fence.char && mark.length >= fence.length && start.indent <= fence.limit) {
+          fence = null
+          continue
+        }
+        // Text left of a list item ends the item and its fence, but writers also
+        // paste code there. Read such lines, and report the fence once.
+        if (start.blank || start.indent >= fence.base) continue
+        if (!fence.reported) {
+          fence.reported = true
+          unsupported(fence.line)
+        }
+        if (start.fence !== null && start.fence.opens && !start.fence.closes) {
+          fence = { ...start.fence, line: lineNum, reported: false }
+          continue
         }
       } else {
-        const trimmed = line.replace(/^ {0,3}/, '').trimEnd()
-        if (
-          trimmed.length >= fenceLen &&
-          trimmed[0] === fenceChar &&
-          [...trimmed].every((ch) => ch === fenceChar)
-        ) {
-          fenceChar = null
-          fenceLen = 0
+        if (start.fence !== null && start.fence.opens) {
+          fence = { ...start.fence, line: lineNum, reported: false }
+          if (start.marker) listBase = start.base
+          continue
         }
-        continue
+        if (start.marker) listBase = start.base
+        else if (!start.blank) listBase = Math.min(listBase, start.indent)
       }
     }
 
-    const res = stripCommentsAndCodeSpans(line, inComment, codeSpans, lineNum)
-    inComment = res.inComment
-    stripped.push({ prose: res.prose, line: lineNum, isRefDef: false })
+    const res = stripCommentsAndCodeSpans(line, comment !== null, codeSpans, lineNum)
+    if (!res.inComment) comment = null
+    else if (res.opened !== null) comment = { line: lineNum, inline: res.opened === 'inline' }
+    stripped.push({ prose: res.prose, line: lineNum, isRefDef: false, spacedDef: false, brokenDef: false })
   }
+  if (fence !== null && !fence.reported) unsupported(fence.line)
+  if (comment !== null) unsupported(comment.line)
 
   // Pass 1: collect reference link definitions.
   const refDefs = new Map()
@@ -919,35 +1110,78 @@ function parseMarkdown(fileRel, text, ctx, collector) {
     if (m === null) continue
     const key = normalizeRefLabel(m[1])
     if (key.length === 0 || key.startsWith('^')) continue
+    const tail = entry.prose.slice(m[0].length).trim()
+    if (m[2] === undefined && !m[3].startsWith('<') && /^[^"'(]/.test(tail)) {
+      // Not a definition: a note in brackets, a name with a bare space, or a
+      // target with text after it. Report the last two.
+      entry.spacedDef = !tail.includes('[') && hasExtension(tail)
+      entry.brokenDef = entry.spacedDef || (!URL_SCHEME_RE.test(m[3]) && hasExtension(m[3]))
+      continue
+    }
     entry.isRefDef = true
     if (!refDefs.has(key)) {
       refDefs.set(key, { dest: m[2] !== undefined ? m[2] : m[3], line: entry.line })
     }
   }
 
-  // Pass 2: explicit links, images, wikilinks, then inferred prose paths.
+  // Pass 2: explicit links, images, wikilinks, then inferred HTML targets and prose paths.
+  let inTag = false
   for (const entry of stripped) {
-    const remainder = parseMarkdownLinksInLine(
-      entry.prose,
-      fileRel,
-      baseDir,
-      entry.line,
-      refDefs,
-      ctx,
-      collector,
-      entry.isRefDef,
-    )
-    if (hasOpenMarkdown(entry.prose, remainder)) {
-      collector.addUnresolved(fileRel, entry.line, 'unsupported-syntax')
+    const { prose, line } = entry
+    if (prose.trim().length === 0) {
+      inTag = false
+      continue
     }
-    scanTextForInferredPaths(remainder, fileRel, baseDir, entry.line, 'markdown-prose', ctx, collector)
+    const reported = new Set()
+    const lineCollector = {
+      ...collector,
+      addUnresolved(file, at, kind) {
+        reported.add(kind)
+        collector.addUnresolved(file, at, kind)
+      },
+    }
+    const reportOnce = (kind) => {
+      if (!reported.has(kind)) lineCollector.addUnresolved(fileRel, line, kind)
+    }
+    let { remainder, broken } = entry.isRefDef || entry.spacedDef
+      ? { remainder: '', broken: false }
+      : parseMarkdownLinksInLine(prose, fileRel, baseDir, line, refDefs, ctx, lineCollector)
+    if (entry.brokenDef || hasOpenMarkdown(prose, remainder)) broken = true
+    if (remainder.length > 0) {
+      const html = scanHtmlTargets(prose, inTag, (target) => {
+        const { rel, problem } = resolveLocalTarget(target, baseDir, ctx)
+        if (problem !== undefined) reportOnce(problem)
+        else if (rel !== undefined) collector.addInferred(rel, fileRel, 'markdown-prose', line)
+        return rel !== undefined
+      })
+      inTag = html.inTag
+      if (html.ranges.length > 0) {
+        const chars = remainder.split('')
+        for (const [from, to] of html.ranges) maskRange(chars, from, to)
+        remainder = chars.join('')
+      }
+      if (FILE_AUTOLINK_RE.test(remainder)) reportOnce('outside-root')
+    }
+    if (broken) reportOnce('unsupported-syntax')
+    scanTextForInferredPaths(remainder, fileRel, baseDir, line, 'markdown-prose', ctx, collector)
   }
 
-  // Front matter inferred paths.
+  // Front matter links and paths are all inferred.
   for (const entry of frontMatter) {
     const m = entry.text.match(FRONTMATTER_KEY_RE)
     const valueText = m === null ? entry.text : m[2]
-    scanTextForInferredPaths(valueText, fileRel, baseDir, entry.line, 'markdown-frontmatter', ctx, collector)
+    // Without quotes, `[[1, 2]]` is a YAML list, so a miss proves nothing.
+    const isLink = /["']|\]\(/.test(valueText)
+    const guess = (from, to, _kind, line) => collector.addInferred(from, to, 'markdown-frontmatter', line)
+    const { remainder, broken } = parseMarkdownLinksInLine(valueText, fileRel, baseDir, entry.line, new Map(), ctx, {
+      addExplicit: guess,
+      addInferred: guess,
+      addUnresolved: (file, line, kind) => {
+        if (isLink) collector.addUnresolved(file, line, kind)
+      },
+    })
+    if (broken) unsupported(entry.line)
+    scanTextForInferredPaths(remainder, fileRel, baseDir, entry.line, 'markdown-frontmatter', ctx, collector)
   }
 
   // Code span inferred paths (ignoring markdown link syntax written as examples).
@@ -990,18 +1224,25 @@ function matchWorkspacePattern(pkgRel, rootBaseDir, pattern) {
   return exact.rel === '.' ? pkgDir === '' : pkgDir === exact.rel
 }
 
-function resolvePackageEntry(baseDir, rawTarget, kind, ctx) {
+// `exports`, `imports` and `style` name exact files. The other fields can leave
+// out an extension or name a folder.
+const EXACT_ENTRY_FIELDS = new Set(['exports', 'imports', 'style'])
+
+function resolvePackageEntry(baseDir, rawTarget, field, ctx) {
   const resolved = resolveInsideRoot(baseDir, rawTarget)
-  if (resolved.status !== 'ok' || resolved.rel === '.') return resolved
-  if (ctx.fileSet.has(resolved.rel)) return resolved
-  if (kind !== 'exports' && path.posix.extname(resolved.rel) === '') {
-    const exts = kind === 'types' ? ['.d.ts', '/index.d.ts'] : ['.js', '.mjs', '.cjs', '/index.js']
-    for (const ext of exts) {
-      const candidate = `${resolved.rel}${ext}`
-      if (ctx.fileSet.has(candidate)) return { status: 'ok', rel: candidate }
-    }
-  }
-  return { status: 'missing' }
+  if (resolved.status !== 'ok') return resolved
+  const { rel } = resolved
+  if (rel !== '.' && ctx.fileSet.has(rel)) return resolved
+  if (EXACT_ENTRY_FIELDS.has(field)) return { status: 'missing' }
+  const types = field === 'types' || field === 'typings'
+  const candidates = [`${rel === '.' ? '' : `${rel}/`}${types ? 'index.d.ts' : 'index.js'}`]
+  // `.` and `./lib/` are folders, so a sibling such as `lib.js` is not a match.
+  const isFolder = rel === '.' || rel === baseDir || /(?:^|\/)\.{0,2}$/.test(rawTarget)
+  if (!isFolder && path.posix.extname(rel) === '') {
+    candidates.unshift(...(types ? ['.d.ts'] : ['.js', '.mjs', '.cjs']).map((ext) => `${rel}${ext}`))
+  } else if (!isFolder) return { status: 'missing' }
+  const found = candidates.find((candidate) => ctx.fileSet.has(candidate))
+  return found === undefined ? { status: 'missing' } : { status: 'ok', rel: found }
 }
 
 function collectPackageIndex(packageFiles) {
@@ -1082,6 +1323,7 @@ function parsePackageJson(file, pkgIndex, ctx, collector) {
   if (typeof data.module === 'string') addEntryPath(data.module, 'module', 'package-module')
   if (typeof data.types === 'string') addEntryPath(data.types, 'types', 'package-types')
   if (typeof data.typings === 'string') addEntryPath(data.typings, 'typings', 'package-types')
+  if (typeof data.style === 'string') addEntryPath(data.style, 'style', 'package-style')
 
   if (typeof data.bin === 'string') {
     addEntryPath(data.bin, 'bin', 'package-bin')
@@ -1091,13 +1333,17 @@ function parsePackageJson(file, pkgIndex, ctx, collector) {
     }
   }
 
-  if (data.exports !== undefined) {
-    // The file byte budget bounds this iterative walk over parsed JSON.
-    const stack = [data.exports]
+  // The file byte budget bounds this iterative walk over parsed JSON.
+  const addTargets = (root, field, kind, onlyLocal) => {
+    const stack = [root]
     while (stack.length > 0) {
       const value = stack.pop()
       if (typeof value === 'string') {
-        addEntryPath(value, 'exports', 'package-export')
+        // Other values name a package, except that a target cannot leave its own.
+        if (!onlyLocal || value.startsWith('./')) addEntryPath(value, field, kind)
+        else if (value.startsWith('../') || value.startsWith('/')) {
+          collector.addUnresolved(fileRel, findJsonLine(lines, value, findJsonLine(lines, field, 1)), 'invalid-target')
+        }
       } else if (Array.isArray(value)) {
         for (let i = value.length - 1; i >= 0; i--) stack.push(value[i])
       } else if (isRecord(value)) {
@@ -1108,6 +1354,11 @@ function parsePackageJson(file, pkgIndex, ctx, collector) {
       }
     }
   }
+
+  if (data.exports !== undefined) addTargets(data.exports, 'exports', 'package-export', false)
+  if (data.imports !== undefined) addTargets(data.imports, 'imports', 'package-import', true)
+  if (typeof data.browser === 'string') addEntryPath(data.browser, 'browser', 'package-browser')
+  else if (isRecord(data.browser)) addTargets(data.browser, 'browser', 'package-browser', true)
 
   for (const section of DEP_SECTIONS) {
     const deps = data[section]
@@ -1193,6 +1444,19 @@ function findRuleColon(line) {
   return -1
 }
 
+// `$(call ...)` or `${eval ...}` that fills the whole line.
+function isMakeExpansion(line) {
+  if (line[0] !== '$' || (line[1] !== '(' && line[1] !== '{')) return false
+  const open = line[1]
+  const close = open === '(' ? ')' : '}'
+  let depth = 0
+  for (let i = 1; i < line.length; i++) {
+    if (line[i] === open) depth++
+    else if (line[i] === close && --depth === 0) return i === line.length - 1
+  }
+  return false
+}
+
 function splitLogicalMakeLines(text) {
   const rawLines = text.split(/\r?\n/)
   const out = []
@@ -1206,10 +1470,13 @@ function splitLogicalMakeLines(text) {
       inRecipeContinuation = current.endsWith('\\') && !isEscaped(current, current.length - 1)
     } else {
       inRecipeContinuation = false
+      const parts = []
       while (current.endsWith('\\') && !isEscaped(current, current.length - 1) && i + 1 < rawLines.length) {
         i++
-        current = `${current.slice(0, -1)} ${rawLines[i].trimStart()}`
+        parts.push(current.slice(0, -1))
+        current = rawLines[i].trimStart()
       }
+      if (parts.length > 0) current = `${parts.join(' ')} ${current}`
     }
     out.push({ text: current, line: startLine, isRecipe })
     i++
@@ -1225,6 +1492,21 @@ function parseMakefile(fileRel, text, ctx, collector, virtualNodes) {
   const targetMeta = new Map()
   const rules = []
   let currentTargets = []
+  const suffixes = new Set(MAKE_SUFFIXES)
+  const unsupported = (line) => {
+    collector.addUnresolved(fileRel, line, 'unsupported-syntax')
+    currentTargets = []
+  }
+
+  // `.c.o:` and `.c:` describe how to build every file with a suffix. A longer
+  // unknown pair such as `.md.html:` is read the same way, because naming it as
+  // a target would hide the files that it builds.
+  const isSuffixRule = (rawTarget) => {
+    const parts = /^(\.[^./\s]+)(\.[^./\s]+)?$/.exec(rawTarget)
+    if (parts === null || SPECIAL_MAKE_TARGETS.has(rawTarget)) return false
+    const resolved = resolveInsideRoot(baseDir, rawTarget)
+    return !ctx.fileSet.has(resolved.rel) && (parts[2] !== undefined || suffixes.has(parts[1]))
+  }
 
   const registerTarget = (rawTarget, headerText, line) => {
     if (SPECIAL_MAKE_TARGETS.has(rawTarget)) return null
@@ -1248,7 +1530,7 @@ function parseMakefile(fileRel, text, ctx, collector, virtualNodes) {
       return meta
     }
     const virtualId = `${fileRel}#${rawTarget}`
-    const meta = { nodeId: virtualId, virtual: !ctx.fileSet.has(virtualId), ruleParts: [headerText] }
+    const meta = { nodeId: virtualId, path: resolved.rel, virtual: !ctx.fileSet.has(virtualId), ruleParts: [headerText] }
     targetMeta.set(rawTarget, meta)
     return meta
   }
@@ -1260,7 +1542,9 @@ function parseMakefile(fileRel, text, ctx, collector, virtualNodes) {
       }
       if (rules.length > 0 && currentTargets.length > 0) {
         const recipeText = entry.text.startsWith('\t') ? entry.text.slice(1) : entry.text
-        rules[rules.length - 1].recipes.push({ text: recipeText, line: entry.line })
+        const rule = rules[rules.length - 1]
+        rule.recipes.push({ text: recipeText, line: entry.line })
+        if (recipeText.trim().length > 0) rule.builds = true
       }
       continue
     }
@@ -1269,24 +1553,26 @@ function parseMakefile(fileRel, text, ctx, collector, virtualNodes) {
     if (stripped.length === 0) continue
 
     const firstWord = stripped.split(/\s+/, 1)[0]
-    if (MAKE_INCLUDES.has(firstWord)) {
-      collector.addUnresolved(fileRel, entry.line, 'unsupported-syntax')
-      currentTargets = []
+    if (MAKE_INCLUDES.has(firstWord) || firstWord === 'vpath') {
+      unsupported(entry.line)
       continue
     }
-    if (firstWord === 'vpath') {
-      collector.addUnresolved(fileRel, entry.line, 'unsupported-syntax')
-      currentTargets = []
-      continue
-    }
+    // A condition can sit inside a recipe, so the rule goes on after it.
+    if (MAKE_CONDITIONALS.has(firstWord)) continue
     if (MAKE_DIRECTIVES.has(firstWord)) {
       currentTargets = []
       continue
     }
 
+    // An expansion can create rules that this parser cannot see.
+    if (isMakeExpansion(stripped) || /\$[({]eval\s/.test(stripped)) {
+      unsupported(entry.line)
+      continue
+    }
     const colon = findRuleColon(stripped)
     if (colon === -1) {
       if (MAKE_VAR_ASSIGN_RE.test(stripped)) currentTargets = []
+      else if (stripped.includes('$')) unsupported(entry.line)
       continue
     }
 
@@ -1317,8 +1603,13 @@ function parseMakefile(fileRel, text, ctx, collector, virtualNodes) {
     }
 
     const rawTargets = lhs.split(/\s+/).filter(Boolean)
+    if (lhs === '.SUFFIXES') for (const suffix of rhs.split(/\s+/)) suffixes.add(suffix)
+    if (rhs.length === 0 && rawTargets.some(isSuffixRule)) {
+      unsupported(entry.line)
+      continue
+    }
     const metas = []
-    for (const rawTarget of rawTargets) {
+    for (const rawTarget of new Set(rawTargets)) {
       const meta = registerTarget(rawTarget, stripped, entry.line)
       if (meta !== null) metas.push(meta)
     }
@@ -1327,13 +1618,14 @@ function parseMakefile(fileRel, text, ctx, collector, virtualNodes) {
 
     const prereqs = rhs.split(/\s+/).filter((tok) => tok.length > 0 && tok !== '|')
     const recipes = inlineRecipe !== null ? [{ text: inlineRecipe, line: entry.line }] : []
-    rules.push({ metas, prereqs, recipes, line: entry.line })
+    const builds = inlineRecipe !== null && inlineRecipe.trim().length > 0
+    rules.push({ metas, prereqs, recipes, line: entry.line, builds })
   }
 
   for (const meta of targetMeta.values()) {
     if (meta.virtual) {
       const version = sha256Hex(meta.ruleParts.join('\n'))
-      virtualNodes.set(meta.nodeId, version)
+      virtualNodes.set(meta.nodeId, { version, path: meta.path })
     }
   }
 
@@ -1366,6 +1658,16 @@ function parseMakefile(fileRel, text, ctx, collector, virtualNodes) {
       }
     }
 
+    // The recipe is part of the Makefile, so an edit there can change the file
+    // that it builds. A virtual target already hashes its own rule text.
+    if (rule.builds) {
+      for (const meta of rule.metas) {
+        if (meta.virtual) continue
+        if (meta.nodeId === fileRel) collector.addUnresolved(fileRel, rule.line, 'unsupported-syntax')
+        else collector.addExplicit(fileRel, meta.nodeId, 'make-rule', rule.line)
+      }
+    }
+
     for (const recipe of rule.recipes) {
       for (const meta of rule.metas) {
         scanTextForInferredPaths(recipe.text, meta.nodeId, baseDir, recipe.line, 'make-recipe', ctx, collector)
@@ -1378,9 +1680,14 @@ function parseMakefile(fileRel, text, ctx, collector, virtualNodes) {
 
 export function discoverGraph(dir, options) {
   const rootDir = validateDirPath(dir)
-  const { maxFiles, maxFileBytes, assumeComplete } = readDiscoverOptions(options)
+  return runDiscovery(rootDir, readDiscoverOptions(options)).discovery
+}
+
+// The public result, plus what a comparison needs to tell files, Make targets
+// and unread entries apart.
+function runDiscovery(rootDir, { maxFiles, maxFileBytes, assumeComplete }) {
   const collector = createCollector()
-  const { files, truncated } = scanDirectory(rootDir, maxFiles, maxFileBytes, collector)
+  const { files, truncated, unread, seen } = scanDirectory(rootDir, maxFiles, maxFileBytes, collector)
 
   const fileSet = new Set()
   const versions = new Map()
@@ -1401,8 +1708,10 @@ export function discoverGraph(dir, options) {
     }
 
     const cat = fileCategory(file.rel)
-    if (cat !== 'other' && !isBinaryBuffer(file.buffer)) {
-      const text = file.buffer.toString('utf8')
+    const text = cat === 'other' ? null : decodeText(file.buffer)
+    if (text === null) {
+      unread.push({ file: file.rel, kind: cat === 'other' ? 'unsupported-format' : 'not-text' })
+    } else {
       if (cat === 'markdown') markdownFiles.push({ rel: file.rel, text })
       else if (cat === 'package') packageFiles.push({ rel: file.rel, text })
       else if (cat === 'makefile') makeFiles.push({ rel: file.rel, text })
@@ -1430,11 +1739,12 @@ export function discoverGraph(dir, options) {
     parseMakefile(file.rel, file.text, ctx, collector, virtualNodes)
   }
 
-  for (const [id, version] of virtualNodes) {
+  for (const [id, { version }] of virtualNodes) {
     if (!versions.has(id)) versions.set(id, version)
   }
 
   const { explicitEdges, inferredEdges, unresolved } = collector.finalize()
+  unread.sort((a, b) => compareCodeUnits(a.file, b.file))
 
   const inputsByConsumer = new Map()
   for (const edge of explicitEdges) {
@@ -1464,17 +1774,20 @@ export function discoverGraph(dir, options) {
     }
   })
 
-  return deepFreeze({
+  const discovery = deepFreeze({
     graph: {
       scope: SCOPE,
-      complete: assumeComplete && !truncated.files && !truncated.bytes && unresolved.length === 0,
+      // A file that was not read can hold a dependency, so it blocks coverage.
+      complete: assumeComplete && !truncated.files && !truncated.bytes && unresolved.length === 0 && unread.length === 0,
       nodes,
     },
     explicitEdges,
     inferredEdges,
     unresolved,
     truncated,
+    unread,
   })
+  return { discovery, versions, fileSet, virtualNodes, seen }
 }
 
 function readEdgeRecord(raw) {
@@ -1499,6 +1812,16 @@ function readUnresolvedRecord(raw) {
     throw new Error('invalid options')
   }
   return { file, line, kind }
+}
+
+function readUnreadRecord(raw) {
+  if (!isRecord(raw)) throw new Error('invalid options')
+  for (const key of Object.keys(raw)) {
+    if (!UNREAD_KEYS.has(key)) throw new Error('invalid options')
+  }
+  const { file, kind } = raw
+  if (!isNonEmptyCode(file) || !UNREAD_KINDS.has(kind)) throw new Error('invalid options')
+  return { file, kind }
 }
 
 function readPairList(raw, targetSet, otherSet) {
@@ -1533,8 +1856,12 @@ export function confirmInferredEdges(discovery, request) {
     inferredEdges: rawInferred,
     unresolved: rawUnresolved,
     truncated: rawTruncated,
+    unread: rawUnread,
   } = discovery
 
+  // A result saved before EG-23 has no `unread`. Leave it out of the new result
+  // too: an empty list would claim that every file was read.
+  if (rawUnread !== undefined && !Array.isArray(rawUnread)) throw new Error('invalid options')
   if (!Array.isArray(rawExplicit) || !Array.isArray(rawInferred) || !Array.isArray(rawUnresolved) || !isRecord(rawTruncated)) {
     throw new Error('invalid options')
   }
@@ -1556,6 +1883,8 @@ export function confirmInferredEdges(discovery, request) {
   const explicitEdges = readArray(rawExplicit).map(readEdgeRecord)
   const inferredEdges = readArray(rawInferred).map(readEdgeRecord)
   const unresolved = readArray(rawUnresolved).map(readUnresolvedRecord)
+  const unread = rawUnread === undefined ? undefined : readArray(rawUnread).map(readUnreadRecord)
+  if (ws.complete && unread !== undefined && unread.length > 0) throw new Error('invalid options')
 
   const { confirm: rawConfirm, reject: rawReject } = request
   const confirmSet = new Set()
@@ -1625,5 +1954,151 @@ export function confirmInferredEdges(discovery, request) {
     inferredEdges: nextInferred,
     unresolved,
     truncated: { files: truncFiles, bytes: truncBytes },
+    ...(unread === undefined ? {} : { unread }),
+  })
+}
+
+// --- EG-22: compare two folders ---------------------------------------------
+
+function readCompareOptions(options) {
+  const confirm = new Set()
+  const reject = new Set()
+  if (options === undefined) return { limits: readDiscoverOptions(undefined), confirm, reject }
+  if (!isRecord(options)) throw new Error('invalid options')
+  for (const key of Object.keys(options)) {
+    if (!COMPARE_OPTION_KEYS.has(key)) throw new Error('invalid options')
+  }
+  const { maxFiles, maxFileBytes, confirmations } = options
+  if (confirmations !== undefined) {
+    if (!isRecord(confirmations)) throw new Error('invalid options')
+    for (const key of Object.keys(confirmations)) {
+      if (!CONFIRM_OPTION_KEYS.has(key)) throw new Error('invalid options')
+    }
+    const { confirm: rawConfirm, reject: rawReject } = confirmations
+    readPairList(rawConfirm, confirm, null)
+    readPairList(rawReject, reject, confirm)
+  }
+  return { limits: readDiscoverOptions({ maxFiles, maxFileBytes }), confirm, reject }
+}
+
+// A path that a scan met but could not read, or a path below one, is not absent.
+function isUnseen(id, scan) {
+  if (scan.discovery.truncated.files || scan.seen.has('.')) return true
+  for (let at = id; at !== ''; at = dirOf(at)) if (scan.seen.has(at)) return true
+  return false
+}
+
+// Pair removed and added files with the same content one to one, and prefer a
+// pair that keeps its file name.
+function findMoves(removed, added, before, after) {
+  const byVersion = new Map()
+  for (const id of added) addToIndex(byVersion, after.versions.get(id), id)
+  const moves = []
+  const used = new Set()
+  for (const sameName of [true, false]) {
+    for (const from of removed) {
+      const version = before.versions.get(from)
+      if (used.has(from)) continue
+      const candidates = byVersion.get(version) ?? []
+      const at = sameName
+        ? candidates.findIndex((to) => path.posix.basename(to) === path.posix.basename(from))
+        : candidates.length - 1
+      if (at < 0) continue
+      const [to] = candidates.splice(at, 1)
+      used.add(from)
+      moves.push({ from, to, version })
+    }
+  }
+  return moves.sort((a, b) => compareCodeUnits(a.from, b.from))
+}
+
+export function compareDirectories(oldDir, newDir, options) {
+  const oldRoot = validateDirPath(oldDir)
+  const newRoot = validateDirPath(newDir)
+  const { limits, confirm, reject } = readCompareOptions(options)
+  const before = runDiscovery(oldRoot, limits)
+  const after = runDiscovery(newRoot, limits)
+
+  const changed = []
+  const added = []
+  const removed = []
+  const notCompared = []
+  const changes = []
+  // Lost access is never a deletion: the file can have moved or be out of reach.
+  const lose = (id, from) => changes.push({ scope: SCOPE, id, kind: 'loseVisibility', from })
+
+  const nodes = []
+  const inputsOf = new Map()
+  const ids = [...new Set([...before.versions.keys(), ...after.versions.keys()])].sort(compareCodeUnits)
+  const oldNodes = new Map(before.discovery.graph.nodes.map((node) => [node.id, node]))
+  for (const id of ids) {
+    const from = before.versions.get(id)
+    const to = after.versions.get(id)
+    if (from !== undefined && to !== undefined) {
+      if (from !== to) {
+        changes.push({ scope: SCOPE, id, from, to })
+        if (before.fileSet.has(id) && after.fileSet.has(id)) changed.push({ id, oldVersion: from, newVersion: to })
+      }
+    } else if (to === undefined) {
+      if (before.fileSet.has(id)) {
+        (isUnseen(id, after) ? notCompared : removed).push(id)
+        lose(id, from)
+      } else if (!after.fileSet.has(before.virtualNodes.get(id).path)) {
+        // A Make target is gone. If its file exists now, the file replaces it.
+        lose(id, from)
+      }
+    } else if (after.fileSet.has(id)) {
+      if (isUnseen(id, before)) {
+        notCompared.push(id)
+        lose(id, to)
+      } else added.push(id)
+    }
+    // Start from the old folder, so every change has the version it started
+    // from. An entry that is gone needs no review itself; its readers do.
+    const inputs = from !== undefined && to !== undefined ? oldNodes.get(id).inputs.map((input) => ({ ...input })) : []
+    inputsOf.set(id, inputs)
+    nodes.push({ scope: SCOPE, id, version: from ?? to, inputs })
+  }
+
+  // Links that only the new folder has were never part of a reviewed state, so
+  // they ask for confirmation like any guess.
+  const candidates = new Map()
+  for (const edge of [...before.discovery.inferredEdges, ...after.discovery.explicitEdges, ...after.discovery.inferredEdges]) {
+    const { from, to } = edge
+    if (after.versions.has(to)) candidates.set(pairKey(from, to), { from, to })
+  }
+  for (const { from, to } of before.discovery.explicitEdges) candidates.delete(pairKey(from, to))
+  for (const key of [...confirm, ...reject]) if (!candidates.has(key)) throw new Error('invalid options')
+  const inferredEdges = []
+  for (const [key, { from, to }] of candidates) {
+    if (confirm.has(key)) {
+      inputsOf.get(to).push({ id: from, consumedVersion: before.versions.get(from) ?? after.versions.get(from) })
+    } else if (!reject.has(key)) inferredEdges.push({ from, to })
+  }
+
+  const plan = planReview({ scope: SCOPE, complete: false, nodes }, changes, { inferredEdges })
+  const unchangedDerived = plan.items
+    .map((item) => item.id)
+    .filter((id) => before.fileSet.has(id) && after.fileSet.has(id) && before.versions.get(id) === after.versions.get(id))
+
+  const unread = new Map()
+  for (const { discovery } of [before, after]) {
+    for (const { file, kind } of discovery.unread) unread.set(`${kind}:${file}`, { file, kind })
+  }
+  const coverage = ({ discovery }) => ({
+    truncated: { ...discovery.truncated },
+    unresolved: discovery.unresolved.map((entry) => ({ ...entry })),
+    unread: discovery.unread.map((entry) => ({ ...entry })),
+  })
+  return deepFreeze({
+    changed,
+    added,
+    removed,
+    possiblyMoved: findMoves(removed, added, before, after),
+    notCompared,
+    unchangedDerived,
+    plan,
+    unread: [...unread.values()].sort((a, b) => compareCodeUnits(a.file, b.file) || compareCodeUnits(a.kind, b.kind)),
+    discovery: { old: coverage(before), new: coverage(after) },
   })
 }

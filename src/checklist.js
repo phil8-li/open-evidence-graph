@@ -237,12 +237,21 @@ export function planReview(graph, changes = [], options = {}) {
   // Only new items can depend on guesses. Project them separately, then
   // link the combined list once for paths, ordering and the count budget.
   let tentative
+  const doubtful = new Set()
   if (inferred.size) {
     applyChangesInPlace(ws, effectiveChanges)
     const before = evaluate(ws)
     const candidates = reviewNodes(ws, before, explicit, inferred, indexes)
     tentative = simulate(ws, linkNodes(candidates), before)
-    for (const n of candidates) if (n.needsConfirmation) nodes.push(n)
+    const known = new Map(nodes.map(n => [n.id, n]))
+    for (const n of candidates) {
+      if (n.needsConfirmation) nodes.push(n)
+      else if (n.inferredInputs.length) {
+        const item = known.get(n.id)
+        item.inferredInputs = n.inferredInputs
+        if (!item.must) doubtful.add(item)
+      }
+    }
     nodes.sort((a, b) => a.index - b.index)
     for (const n of nodes) {
       n.parents = []
@@ -250,6 +259,8 @@ export function planReview(graph, changes = [], options = {}) {
       n.group = undefined
     }
     groups = linkNodes(nodes)
+    // An open question about an item is also open for everything after it.
+    for (const n of doubtful) for (const child of n.children) doubtful.add(child)
   }
   tracePaths(nodes, indexes)
   const { ordered, truncated } = reviewOrder(groups, nodes, maxDownstreamWork)
@@ -259,8 +270,9 @@ export function planReview(graph, changes = [], options = {}) {
     const { id, reasons, provenInvalid, needsConfirmation, inferredInputs } = n
     const after = needsConfirmation ? tentative : confirmed
     const waiting = !n.must && !after.affected.has(id)
-    const certified = waiting && !provenInvalid && !needsConfirmation &&
+    const clears = waiting && !provenInvalid && !needsConfirmation &&
       (shape === 'alternatives' ? after.fresh.has(id) : shape === 'versioned' && !unobserved.has(id))
+    const certified = clears && !doubtful.has(n)
     const path = pathFields(n, maxPathNodes)
     if (path.pathTruncated) paths = true
     if (certified) clearsIfUnchangedCount++
@@ -272,7 +284,7 @@ export function planReview(graph, changes = [], options = {}) {
       clearance: certified ? 'certified' : waiting ? 'uncertified' : null,
       reasons, ...path, downstreamAffected: n.group.count,
       assessment: provenInvalid ? 'provenInvalid' : 'possibleImpact',
-      provenInvalid, needsConfirmation, inferredInputs, action: action(n, after, certified),
+      provenInvalid, needsConfirmation, inferredInputs, action: action(n, after, clears),
     })
   }
   return {

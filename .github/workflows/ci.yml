@@ -71,7 +71,7 @@ jobs:
 
           cat > smoke.mjs <<'EOF'
           import assert from 'node:assert/strict'
-          import { mkdtempSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs'
+          import { mkdirSync, mkdtempSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs'
           import { tmpdir } from 'node:os'
           import { join } from 'node:path'
           import {
@@ -105,7 +105,7 @@ jobs:
             openLedgerFile,
             recoverLedgerFile,
           } from 'open-evidence-graph/ledger-file'
-          import { confirmInferredEdges, discoverGraph } from 'open-evidence-graph/discover'
+          import { compareDirectories, confirmInferredEdges, discoverGraph } from 'open-evidence-graph/discover'
 
           const node = (id, inputs = []) => ({ id, inputs, scope: 'demo', version: '1' })
           const graph = {
@@ -119,6 +119,8 @@ jobs:
           const inc = createIncrementalGraph(graph, { shape: 'standard' })
           assert.deepEqual(inc.evaluate([{ scope: 'demo', id: 'data', from: '1', to: '2' }]), r1)
           const discDir = mkdtempSync(join(tmpdir(), 'oeg-disc-'))
+          let discovery23
+          let comparison22
           try {
             writeFileSync(join(discDir, 'a.md'), '# A\n')
             writeFileSync(join(discDir, 'b.md'), 'See a.md\n')
@@ -126,6 +128,29 @@ jobs:
             assert.equal(disc.inferredEdges.length, 1)
             const confirmed = confirmInferredEdges(disc, { confirm: [disc.inferredEdges[0]] })
             assert.equal(confirmed.explicitEdges.length, 1)
+
+            // EG-23: a file that was not read is listed and blocks complete coverage.
+            assert.deepEqual(disc.unread, [])
+            assert.equal(discoverGraph(discDir, { assumeComplete: true }).graph.complete, true)
+            writeFileSync(join(discDir, 'data.csv'), 'x\n')
+            const partial = discoverGraph(discDir, { assumeComplete: true })
+            assert.deepEqual(partial.unread, [{ file: 'data.csv', kind: 'unsupported-format' }])
+            assert.equal(partial.graph.complete, false)
+
+            // EG-22: compare two versions of a folder.
+            mkdirSync(join(discDir, 'v1'))
+            mkdirSync(join(discDir, 'v2'))
+            for (const version of ['v1', 'v2']) {
+              writeFileSync(join(discDir, version, 'data.csv'), `${version}\n`)
+              writeFileSync(join(discDir, version, 'report.md'), '[data](data.csv)\n')
+            }
+            comparison22 = compareDirectories(join(discDir, 'v1'), join(discDir, 'v2'))
+            assert.deepEqual(comparison22.changed.map((c) => c.id), ['data.csv'])
+            assert.deepEqual(comparison22.plan.items.map((i) => i.id), ['report.md'])
+            assert.deepEqual(comparison22.unchangedDerived, ['report.md'])
+            assert.deepEqual(comparison22.unread, partial.unread)
+            assert.throws(() => compareDirectories(discDir, discDir, { assumeComplete: true }), { message: 'invalid options' })
+            discovery23 = partial
           } finally {
             rmSync(discDir, { recursive: true, force: true })
           }
@@ -453,6 +478,9 @@ jobs:
               "  LedgerRecordInfo,",
               "  LedgerRecoveryResult,",
               "} from 'open-evidence-graph/ledger-file'",
+              "import type { DirectoryComparisonResult, DiscoveryResult } from 'open-evidence-graph/discover'",
+              `export const dt1: DiscoveryResult = ${JSON.stringify(discovery23)}`,
+              `export const dt2: DirectoryComparisonResult = ${JSON.stringify(comparison22)}`,
               `export const rt1: ImpactResult = ${JSON.stringify(r1)}`,
               `export const rt2: SnapshotValidationResult = ${JSON.stringify(r2)}`,
               `export const rt3: AlternativeEvaluationResult = ${JSON.stringify(r3)}`,
@@ -551,6 +579,13 @@ jobs:
           printf 'Mentions source.md in prose.\n' > "$CLI_PROJ/memo.md"
           CLI_OUT="$(cd "$README_DIR" && ./node_modules/.bin/open-evidence-graph checklist "$CLI_PROJ" --changed source.md)"
           grep -q '(needs confirmation)' <<< "$CLI_OUT"
+          cp -R "$CLI_PROJ" "$WORK_DIR/cli-proj-v2"
+          printf '# Source, corrected\n' > "$WORK_DIR/cli-proj-v2/source.md"
+          printf 'x\n' > "$WORK_DIR/cli-proj-v2/data.csv"
+          COMPARE_OUT="$(cd "$README_DIR" && ./node_modules/.bin/open-evidence-graph compare "$CLI_PROJ" "$WORK_DIR/cli-proj-v2")"
+          grep -q '^Changed: 1 file$' <<< "$COMPARE_OUT"
+          grep -q '^mustCheck: "memo\.md" (needs confirmation)' <<< "$COMPARE_OUT"
+          grep -q '^Not read, so not checked: 1 file ("data\.csv")' <<< "$COMPARE_OUT"
 
           npm install --no-audit --no-fund --save-dev typescript@~5.8.0
           cat > tsconfig.json <<'EOF'
@@ -632,9 +667,14 @@ jobs:
             type LedgerRecoveryResult,
           } from 'open-evidence-graph/ledger-file'
           import {
+            compareDirectories,
             confirmInferredEdges,
             discoverGraph,
+            type DirectoryComparisonResult,
             type DiscoveryResult,
+            type SavedDiscoveryResult,
+            type UnreadFile,
+            type UnreadKind,
           } from 'open-evidence-graph/discover'
 
           // 0.1.0 baseline consumer compatibility (mutable baseline types)
@@ -854,7 +894,29 @@ jobs:
             const p = planReview(d2.graph, [], { inferredEdges: d2.inferredEdges })
             // @ts-expect-error bulk confirm flag is not allowed
             confirmInferredEdges(d, { confirmAll: true })
-            void p
+            // EG-23: unread files, also in a result saved before they were reported.
+            const unread: readonly UnreadFile[] = d.unread
+            const kinds: readonly UnreadKind[] = ['unsupported-format', 'not-text', 'symlink']
+            // @ts-expect-error not a kind of unread file
+            const badKind: UnreadKind = 'too-large'
+            const { unread: _dropped, ...older } = d
+            const saved: SavedDiscoveryResult = confirmInferredEdges(older, {})
+            // @ts-expect-error an older result can have no unread list
+            const savedUnread: readonly UnreadFile[] = saved.unread
+            // EG-22: compare two folders.
+            const c: DirectoryComparisonResult = compareDirectories('old', 'new', {
+              maxFiles: undefined,
+              maxFileBytes: undefined,
+              confirmations: { confirm: [{ from: 'a.md', to: 'b.md' }], reject: undefined },
+            })
+            const changedIds: string[] = c.changed.map((file) => file.id)
+            const firstTier: 'mustCheck' | 'afterUpstream' | 'blocked' | undefined = c.plan.items[0]?.tier
+            const oldGaps: number = c.discovery.old.unread.length + c.discovery.new.unresolved.length
+            // @ts-expect-error a comparison never assumes complete coverage
+            compareDirectories('old', 'new', { assumeComplete: true })
+            // @ts-expect-error the result is read-only
+            c.added.push('x')
+            void [p, unread, kinds, badKind, savedUnread, changedIds, firstTier, oldGaps, c.possiblyMoved, c.notCompared]
           }
           void checkDiscoverTypes
           void r1
