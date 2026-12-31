@@ -740,3 +740,17 @@ test('EG-23: --help states what the scan skips and what --assume-complete assert
   for (const text of ['Dot-folders and node_modules are skipped.', 'leaves out files that are already listed', 'discovery.unread lists every one',
     'fenced code', 'names with spaces']) assert.ok(help.includes(text), text)
 })
+
+test('EG-23: Make recipe wildcards and conditional shell calls block a complete graph', () => {
+  const files = { 'style.md': '# S', 'outline.md': '[s](style.md)', 'chapters/01.md': '# 1', 'chapters/02.md': '# 2', 'book.md': '' }
+  for (const recipe of ['cat chapters/*.md > book.md', 'cat chapters/0?.md > book.md', 'cat *.md > $@']) {
+    const result = scan({ ...files, Makefile: 'book.md: outline.md\n\t' + recipe + '\n' })
+    assert.deepEqual(issues(result), ['Makefile:2:unsupported-syntax'], recipe)
+    assert.equal(result.graph.complete, false, recipe)
+    const plan = planFor(result, 'chapters/01.md', 'style.md')
+    assert.ok(plan.items.every((i) => i.clearance !== 'certified'), recipe)
+  }
+  const cond = scan({ 'x.md': '1', 'mid.md': '', 'doc.md': '', Makefile: 'ifeq ($(shell cat x.md),1)\ndoc.md: mid.md\nendif\n' })
+  assert.deepEqual(issues(cond), ['Makefile:1:unsupported-syntax'])
+  assert.equal(cond.graph.complete, false)
+})

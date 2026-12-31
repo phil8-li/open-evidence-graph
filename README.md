@@ -329,7 +329,7 @@ result.uncertifiedNodes // -> ['dark']
 
 ## Maturity and limitations
 
-Version `0.4.0` (unreleased and untagged on `main`; `v0.1.0` tagged; EG-01 through EG-24 plus 0.4 long-lived host hardening implemented; `"private": true`, 418 tests and 0 runtime dependencies).
+Version `0.4.0` (unreleased and untagged on `main`; `v0.1.0` tagged; EG-01 through EG-24 plus 0.4 long-lived host hardening implemented; `"private": true`, 419 tests and 0 runtime dependencies).
 
 - Pure JSON evidence computation in the core entry point: does not watch files, fetch remote inputs, run tasks, or authorize actions.
 - Optional workspace discovery (`open-evidence-graph/discover` and CLI) reads Markdown, `package.json`, and Makefiles only; every other file format is hashed and listed in `unread`, and dot-folders (`.git`, `.github`) and `node_modules` are skipped.

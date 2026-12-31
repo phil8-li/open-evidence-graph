@@ -1603,7 +1603,10 @@ function parseMakefile(fileRel, text, ctx, collector, virtualNodes) {
       continue
     }
     // A condition can sit inside a recipe, so the rule goes on after it.
-    if (MAKE_CONDITIONALS.has(firstWord)) continue
+    if (MAKE_CONDITIONALS.has(firstWord)) {
+      if (assignsFromShell(stripped)) unsupported(entry.line)
+      continue
+    }
     if (MAKE_DIRECTIVES.has(firstWord)) {
       if (assignsFromShell(stripped)) unsupported(entry.line)
       currentTargets = []
@@ -1719,9 +1722,13 @@ function parseMakefile(fileRel, text, ctx, collector, virtualNodes) {
     }
 
     for (const recipe of rule.recipes) {
-      // The value of a variable is not known, so it can name a file that no rule
-      // declares. A recipe after `;` shares the line of the rule.
-      if (MAKE_EXPANSION_RE.test(withoutShellDollars(recipe.text)) && !(ruleReported && recipe.line === rule.line)) {
+      // The value of a variable or wildcard is not known, so it can name a file
+      // that no rule declares. A recipe after `;` shares the line of the rule.
+      const recipeWithoutAuto = recipe.text.replace(/\$(?:[*?]|[({][*?][DF]?[)}])/g, '')
+      if (
+        (MAKE_EXPANSION_RE.test(withoutShellDollars(recipe.text)) || /[*?]/.test(recipeWithoutAuto)) &&
+        !(ruleReported && recipe.line === rule.line)
+      ) {
         collector.addUnresolved(fileRel, recipe.line, 'unsupported-syntax')
       }
       for (const meta of rule.metas) {
